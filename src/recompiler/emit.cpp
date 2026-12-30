@@ -26,6 +26,7 @@ using flow::Node;
 using flow::RegSet;
 
 extern bool g_directMem1Only;  // main.cpp
+extern std::set<uint32_t> g_memoryOnly;
 namespace {
 
 std::string fmt(const char* f, ...) {
@@ -101,7 +102,9 @@ struct Text {
         case Addr::Direct: return 'D';
         case Addr::Vm: return 'V';
         // (the sound driver, MusyX, does not touch registers itself: its mixing loops are hot)
-        default: return n.pc >= 0x80000000u && !(g_directMem1Only && n.pc >= 0x80010000u && n.pc < 0x8002A000u) ? 'C' : 'A';
+        default: return n.pc >= 0x80000000u && !(g_directMem1Only && n.pc >= 0x80010000u && n.pc < 0x8002A000u) &&
+                        !(g_directMem1Only && g_memoryOnly.count(n.inlined ? n.inlined : fi.f->entry))
+                        ? 'C' : 'A';
         }
     }
     bool io() const { return n.cls == Addr::Io || n.cls == Addr::Pipe; }
@@ -185,6 +188,12 @@ struct Text {
         const char k = io() ? 'C' : cls();
         const std::string q = gqr ? fmt(", c.gqr[%u]", gqr) : "", z = gqr ? "q" : "";
         std::string s;
+        if (store && n.cls == Addr::Pipe && !gqr && g_directMem1Only) {
+            s = "gp32(fbits(" + (n.sD ? fl(D) : "float(" + F(D) + ")") + "));" + (one ? "" : " gp32(fbits(" + P(D) + "));");
+            if (upd) update(idx, s);
+            else out = s;
+            return;
+        }
         if (store)
             s = fmt("psqS%s%c(m, %s, %s%s, %s, %s);", z.c_str(), k, ea.c_str(), one ? "true" : "false", q.c_str(), (n.sD ? fl(D) : "float(" + F(D) + ")").c_str(),
                     one ? "0.0f" : ("float(" + P(D) + ")").c_str());

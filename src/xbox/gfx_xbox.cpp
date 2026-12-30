@@ -100,7 +100,7 @@ enum : u32 {
     kDAll = (1 << 15) - 1,
 };
 u32 s_dirty = kDAll;
-u64 s_mtxDirty = ~0ull;
+u32 s_mtxDirty[2] = {~0u, ~0u};
 u32 s_nrmDirty = ~0u;
 
 inline bool set(u32& reg, u32 v) {
@@ -741,38 +741,33 @@ void bindTextures(VpKey& k) {
 }
 
 void flushMatrices() {
-    if (s_mtxDirty) {
-        for (int i = 0; i < 64;) {
-            if (!(s_mtxDirty >> i & 1)) {
-                i++;
-                continue;
-            }
-            int n = 1;
-            while (n < 8 && i + n < 64 && (s_mtxDirty >> (i + n) & 1)) n++;
+    // runs of changed rows, no more than eight a method; bits [at, 32) of one word
+    const auto runs = [](u32 dirty, auto send) {
+        while (dirty) {
+            const u32 at = u32(__builtin_ctz(dirty)), rest = ~(dirty >> at);
+            const u32 n = std::min(8u, rest ? u32(__builtin_ctz(rest)) : 32u);
+            send(at, n);
+            dirty &= ~(((1u << n) - 1) << at);
+        }
+    };
+    for (u32 w = 0; w < 2; w++) {
+        runs(s_mtxDirty[w], [&](u32 at, u32 n) {
             u32* p = r2gpu_reserve(3 + 4 * n);
-            p = constants(p, kCMtx + i, n);
-            memcpy(p, &s_xf[4 * i], 16 * n);
+            p = constants(p, kCMtx + 32 * w + at, n);
+            const Word* from = &s_xf[4 * (32 * w + at)];
+            for (u32 i = 0; i < 4 * n; i++) p[i] = from[i].u;
             r2gpu_commit(p + 4 * n);
-            i += n;
-        }
-        s_mtxDirty = 0;
+        });
+        s_mtxDirty[w] = 0;
     }
-    if (s_nrmDirty) {
-        for (int i = 0; i < 32;) {
-            if (!(s_nrmDirty >> i & 1)) {
-                i++;
-                continue;
-            }
-            int n = 1;
-            while (n < 8 && i + n < 32 && (s_nrmDirty >> (i + n) & 1)) n++;
-            u32* p = r2gpu_reserve(3 + 4 * n);
-            p = constants(p, kCNrm + i, n);
-            for (int k = 0; k < n; k++, p += 4) memcpy(p, &s_xf[0x400 + 3 * (i + k)], 12), p[3] = 0;
-            r2gpu_commit(p);
-            i += n;
-        }
-        s_nrmDirty = 0;
-    }
+    runs(s_nrmDirty, [&](u32 at, u32 n) {
+        u32* p = r2gpu_reserve(3 + 4 * n);
+        p = constants(p, kCNrm + at, n);
+        const Word* from = &s_xf[0x400 + 3 * at];
+        for (; n; n--, p += 4, from += 3) p[0] = from[0].u, p[1] = from[1].u, p[2] = from[2].u, p[3] = 0;
+        r2gpu_commit(p);
+    });
+    s_nrmDirty = 0;
 }
 
 float fogFloat(u32 v) {  // 1.8.11
@@ -1839,7 +1834,7 @@ void xf(u32 at, const u8* d, u32 n) {
         const u32 v = gxBe32(d);
         if (at < 0x680) {
             if (!set(s_xf[at].u, v)) continue;
-            if (at < 0x100) s_mtxDirty |= 1ull << (at >> 2), s_dirty |= kDMtx;
+            if (at < 0x100) s_mtxDirty[at >> 7] |= 1u << (at >> 2 & 31), s_dirty |= kDMtx;
             else if (at >= 0x400 && at < 0x460) s_nrmDirty |= 1u << ((at - 0x400) / 3), s_dirty |= kDMtx;
             else if (at >= 0x500 && at < 0x600) s_dirty |= kDPost;
             else if (at >= 0x600) s_dirty |= kDLight | kDVp;

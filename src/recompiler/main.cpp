@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 
 #include "analysis.h"
@@ -20,6 +21,7 @@
 // --direct-mem1-only (the original Xbox build): only cached MEM1 constants are accessed directly;
 // the uncached mirror and the locked cache are not part of the host block there (memory_xbox.cpp)
 bool g_directMem1Only = false;
+std::set<uint32_t> g_memoryOnly;  // functions of the DOL that never touch a hardware register (<extra>/memory_only.txt)
 
 int main(int argc, char** argv) {
     if (argc < 4) {
@@ -49,6 +51,13 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!cfg.load(argv[2], extraDir)) return 1;
+    if (!extraDir.empty())
+        if (FILE* f = fopen((extraDir + "/memory_only.txt").c_str(), "r")) {
+            char line[256];
+            while (fgets(line, sizeof line, f))
+                if (line[0] != '#') g_memoryOnly.insert(uint32_t(strtoul(line, nullptr, 16)));
+            fclose(f);
+        }
     for (auto& n : cfg.notes) printf("  note: %s\n", n.c_str());
     for (uint32_t at : cfg.embedded) {
         if (!img.addEmbedded(at)) {
