@@ -46,4 +46,13 @@ void* memset(void* dst, int c, size_t n) {
     return dst;
 }
 
+int memcmp(const void* a, const void* b, size_t n) {
+    const unsigned char *p = static_cast<const unsigned char*>(a), *q = static_cast<const unsigned char*>(b);
+    for (; n >= 4; n -= 4, p += 4, q += 4)
+        if (*reinterpret_cast<const uint32_t*>(p) != *reinterpret_cast<const uint32_t*>(q)) break;
+    for (; n; n--, p++, q++)
+        if (*p != *q) return int(*p) - int(*q);
+    return 0;
+}
+
 }  // extern "C"

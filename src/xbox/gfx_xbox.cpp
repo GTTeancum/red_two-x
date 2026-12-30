@@ -1830,6 +1830,19 @@ void cp(u32 reg, u32 v) {
 }
 
 void xf(u32 at, const u8* d, u32 n) {
+    if (at + n <= 0x100) {  // matrix rows, nearly always whole ones
+        const u32 rows = ((2u << ((at + n - 1) >> 2 & 31)) - 1) & ~((1u << (at >> 2 & 31)) - 1);
+        if (!((at ^ (at + n - 1)) & 0x80)) {
+            u32 change = 0;
+            for (Word* w = &s_xf[at]; n; n--, w++, d += 4) {
+                const u32 v = gxBe32(d);
+                change |= w->u ^ v;
+                w->u = v;
+            }
+            if (change) s_mtxDirty[at >> 7] |= rows, s_dirty |= kDMtx;
+            return;
+        }
+    }
     for (; n; n--, at++, d += 4) {
         const u32 v = gxBe32(d);
         if (at < 0x680) {

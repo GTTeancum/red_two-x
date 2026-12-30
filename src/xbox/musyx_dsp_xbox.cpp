@@ -1,0 +1,438 @@
+// MusyX's DSP program for the original Xbox: what hw/musyx_dsp.cpp does (read that first: the
+// command list, the voices' parameter blocks, the buses), for the game's own stereo output only
+// and in a form a Pentium III gets through quickly. Two hundred lists a second, some forty voices
+// each, up to nine buses a voice: samples are decoded a run at a time, and resampled and mixed
+// with MMX. Volumes lose their lowest bit there, and a voice louder than 16 bits is clipped.
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include "hw/musyx_dsp.h"
+#include "runtime.h"
+
+namespace rt {
+namespace {
+
+constexpr int kN = 160;   // samples a list (5 ms at 32 kHz)
+constexpr int kSub = 32;  // samples a subframe
+constexpr u32 kAramMask = 0x00FFFFFF;
+
+// PB word indices (voice.h, MusyX <= 2.0.0)
+enum : int {
+    PB_SRC_SELECT = 4, PB_MIXER_CTRL = 6, PB_STATE = 7, PB_LOOP_TYPE = 8,
+    PB_VL = 9, PB_VR = 11, PB_VAL = 13, PB_VAR = 15, PB_VBL = 17, PB_VBR = 19, PB_VBS = 21, PB_VS = 23, PB_VAS = 25,
+    PB_UPD_NUM = 34, PB_UPD_HI = 39, PB_UPD_LO = 40,
+    PB_DPOP_L = 41, PB_DPOP_AL = 42, PB_DPOP_BL = 43, PB_DPOP_R = 44, PB_DPOP_AR = 45, PB_DPOP_BR = 46,
+    PB_DPOP_S = 47, PB_DPOP_AS = 48, PB_DPOP_BS = 49,
+    PB_VE_VOL = 50, PB_VE_DELTA = 51,
+    PB_LOOP_FLAG = 55, PB_FORMAT = 56, PB_LOOP_HI = 57, PB_LOOP_LO = 58, PB_END_HI = 59, PB_END_LO = 60,
+    PB_CUR_HI = 61, PB_CUR_LO = 62, PB_COEFS = 63, PB_GAIN = 79, PB_PS = 80, PB_YN1 = 81, PB_YN2 = 82,
+    PB_RATIO_HI = 83, PB_RATIO_LO = 84, PB_FRAC = 85, PB_LAST = 86,
+    PB_LOOP_PS = 90, PB_LOOP_YN1 = 91, PB_LOOP_YN2 = 92, PB_STREAM_LOOPS = 93,
+    PB_WORDS = 94,
+};
+
+enum { L = 0, R = 1, S = 2 };
+alignas(16) s32 s_main[3][kN], s_auxA[3][kN], s_auxB[3][kN];
+alignas(16) s32 s_out[3][kN];
+alignas(16) s16 s_poly[128][4];
+u64 s_lists = 0, s_voices = 0;
+
+u8* mem(u32 a, u32 len) { return physPtr(a & 0x01FFFFFF, len); }
+inline u16 be16(const u8* p) { return u16(p[0] << 8 | p[1]); }
+inline u32 be32(const u8* p) {
+    u32 v;
+    memcpy(&v, p, 4);
+    return __builtin_bswap32(v);
+}
+inline void put32(u8* p, u32 v) {
+    v = __builtin_bswap32(v);
+    memcpy(p, &v, 4);
+}
+inline s32 clamp16(s32 v) { return v < -32768 ? -32768 : v > 32767 ? 32767 : v; }
+inline u8 aramByte(u32 x) { return aramPiece(x & kAramMask)[x & 0xFFFF]; }
+
+void initPolyphase() {  // (as in hw/musyx_dsp.cpp)
+    constexpr double kPi = 3.14159265358979323846;
+    for (int p = 0; p < 128; p++) {
+        const double f = p / 128.0;
+        double w[4], sum = 0;
+        for (int k = 0; k < 4; k++) {
+            const double x = (k - 1) - f;
+            const double sinc = std::fabs(x) < 1e-9 ? 1.0 : std::sin(kPi * x) / (kPi * x);
+            const double win = std::fabs(x) < 2 ? std::cos(kPi * x / 4.0) : 0.0;
+            w[k] = sinc * win;
+            sum += w[k];
+        }
+        int acc = 0;
+        for (int k = 0; k < 3; k++) {
+            s_poly[p][k] = s16(std::lround(w[k] / sum * 32767.0));
+            acc += s_poly[p][k];
+        }
+        s_poly[p][3] = s16(32767 - acc);
+    }
+}
+
+// The next n samples of a voice from ARAM, advancing (and looping) its address
+void decode(u16* w, s16* out, u32 n) {
+    u32 a = u32(w[PB_CUR_HI]) << 16 | w[PB_CUR_LO];
+    const u32 end = u32(w[PB_END_HI]) << 16 | w[PB_END_LO];
+    const u16 format = w[PB_FORMAT];
+    while (n) {
+        u32 k = n;  // samples in one go: none past the end address or the end of what lies together
+        u32 last;   // the address of the last one
+        if (format == 0) {  // ADPCM: nibble addresses, 8-byte frames (a header byte, 14 nibbles)
+            if (!(a & 15)) {
+                w[PB_PS] = aramByte(a >> 1);
+                a += 2;
+            }
+            k = std::min(k, 16 - (a & 15));
+            if (end >= a) k = std::min(k, end - a + 1);
+            const u32 ps = w[PB_PS], ci = (ps >> 4) & 7;
+            const s32 scale = 2048 << (ps & 15), c1 = s16(w[PB_COEFS + ci * 2]), c2 = s16(w[PB_COEFS + ci * 2 + 1]);
+            s32 y1 = s16(w[PB_YN1]), y2 = s16(w[PB_YN2]);
+            const u8* p = &aramPiece((a >> 1) & kAramMask)[(a >> 1) & 0xFFFF];
+            for (u32 i = 0, at = a & 1; i < k; i++, at++) {
+                const s32 nib = at & 1 ? s32(u32(p[at >> 1]) << 28) >> 28 : s32(s8(p[at >> 1])) >> 4;
+                const s32 v = clamp16((nib * scale + c1 * y1 + c2 * y2 + 1024) >> 11);
+                y2 = y1, y1 = v;
+                *out++ = s16(v);
+            }
+            w[PB_YN1] = u16(y1), w[PB_YN2] = u16(y2);
+        } else if (format == 0x0A || format == 0x19) {  // PCM: sample addresses
+            const u32 shift = format == 0x0A;
+            const s32 gain = w[PB_GAIN];
+            const u32 at = (a << shift) & kAramMask;
+            k = std::min(k, (0x10000 - (at & 0xFFFF)) >> shift);
+            if (end >= a) k = std::min(k, end - a + 1);
+            const u8* p = &aramPiece(at)[at & 0xFFFF];
+            if (shift)
+                for (u32 i = 0; i < k; i++, p += 2) *out++ = s16(clamp16((s32(s16(be16(p))) * gain) >> 11));
+            else
+                for (u32 i = 0; i < k; i++) *out++ = s16(clamp16(s32(s8(p[i])) * gain));
+        } else {
+            if (end >= a) k = std::min(k, end - a + 1);
+            memset(out, 0, 2 * k);
+            out += k;
+        }
+        last = a + k - 1;
+        n -= k;
+        if (last != end) {
+            a = last + 1;
+            continue;
+        }
+        a = u32(w[PB_LOOP_HI]) << 16 | w[PB_LOOP_LO];
+        if (format == 0) {
+            if (w[PB_LOOP_FLAG]) {
+                w[PB_PS] = w[PB_LOOP_PS];
+                if (w[PB_LOOP_TYPE] == 0) w[PB_YN1] = w[PB_LOOP_YN1], w[PB_YN2] = w[PB_LOOP_YN2];
+            } else {  // one-shot: on into ARAM's zero buffer
+                w[PB_PS] = 0;
+                w[PB_YN1] = w[PB_YN2] = 0;
+            }
+        }
+        if (w[PB_LOOP_FLAG]) w[PB_STREAM_LOOPS]++;
+    }
+    w[PB_CUR_HI] = u16(a >> 16), w[PB_CUR_LO] = u16(a);
+}
+
+// 32 resampled samples
+void resample(u16* w, s16* out) {
+    const u32 sel = w[PB_SRC_SELECT];
+    const u32 ratio = sel == 2 ? 0x10000 : u32(w[PB_RATIO_HI]) << 16 | w[PB_RATIO_LO];
+    alignas(8) s16 h[4 + 260];  // the last four samples, then the new ones
+    memcpy(h, &w[PB_LAST], 8);
+    u32 frac = w[PB_FRAC];
+    for (int left = kSub; left;) {
+        // as many as the buffer has room for
+        const int k = ratio <= 0x80000 ? left : 1;
+        u32 need = u32((u64(frac) + u64(ratio) * u32(k)) >> 16);
+        while (need > 256) {  // (a voice at more than 256 times its speed: only its last samples count)
+            decode(w, h + 4, 256);
+            memcpy(h, h + 256, 8);
+            need -= 256;
+            frac -= 256 << 16;
+        }
+        decode(w, h + 4, need);
+        u32 at = frac;
+        if (sel == 0) {
+            for (int i = 0; i < k; i++) {
+                at += ratio;
+                s32 v;
+                __asm__("movq %1, %%mm0\n\t"
+                        "pmaddwd %2, %%mm0\n\t"
+                        "movq %%mm0, %%mm1\n\t"
+                        "psrlq $32, %%mm0\n\t"
+                        "paddd %%mm1, %%mm0\n\t"
+                        "psrad $15, %%mm0\n\t"
+                        "packssdw %%mm0, %%mm0\n\t"
+                        "movd %%mm0, %0"
+                        : "=r"(v)
+                        : "m"(*reinterpret_cast<const s16(*)[4]>(h + (at >> 16))), "m"(s_poly[(at & 0xFFFF) >> 9])
+                        : "mm0", "mm1");
+                *out++ = s16(v);
+            }
+        } else if (sel == 1) {
+            for (int i = 0; i < k; i++) {
+                at += ratio;
+                const s16* s = h + (at >> 16);
+                *out++ = s16(s[1] + (((s[2] - s[1]) * s32((at & 0xFFFF) >> 1)) >> 15));
+            }
+        } else {
+            for (int i = 0; i < k; i++) {
+                at += ratio;
+                *out++ = h[(at >> 16) + 3];
+            }
+        }
+        memmove(h, h + need, 8);
+        frac = at & 0xFFFF;
+        left -= k;
+    }
+    w[PB_FRAC] = u16(frac);
+    memcpy(&w[PB_LAST], h, 8);
+}
+
+// d[i] += smp[i] * volume >> 15 for 32 samples, the volume changing by md a sample; its end value
+u16 mix(s32* d, const s16* smp, s32 mv, s32 md) {
+    const s32 to = mv + md * kSub;
+    if (to < 0 || to > 0xFFFF) {  // it runs into a limit on the way
+        for (int i = 0; i < kSub; i++) {
+            d[i] += (smp[i] * mv) >> 15;
+            mv = std::clamp(mv + md, 0, 0xFFFF);
+        }
+        return u16(mv);
+    }
+    alignas(8) s16 v[4] = {s16(mv >> 1), s16((mv + md) >> 1), s16((mv + 2 * md) >> 1), s16((mv + 3 * md) >> 1)};
+    alignas(8) s16 dv[4] = {s16(2 * md), s16(2 * md), s16(2 * md), s16(2 * md)};
+    intptr_t i = -kSub;
+    __asm__("movq %[v], %%mm6\n\t"
+            "movq %[dv], %%mm7\n"
+            "1:\n\t"
+            "movq (%[s],%[i],2), %%mm0\n\t"
+            "movq %%mm0, %%mm1\n\t"
+            "pmullw %%mm6, %%mm0\n\t"
+            "pmulhw %%mm6, %%mm1\n\t"
+            "movq %%mm0, %%mm2\n\t"
+            "punpcklwd %%mm1, %%mm0\n\t"
+            "punpckhwd %%mm1, %%mm2\n\t"
+            "psrad $14, %%mm0\n\t"
+            "psrad $14, %%mm2\n\t"
+            "paddd (%[d],%[i],4), %%mm0\n\t"
+            "paddd 8(%[d],%[i],4), %%mm2\n\t"
+            "paddw %%mm7, %%mm6\n\t"
+            "movq %%mm0, (%[d],%[i],4)\n\t"
+            "movq %%mm2, 8(%[d],%[i],4)\n\t"
+            "add $4, %[i]\n\t"
+            "jnz 1b"
+            : [i] "+r"(i)
+            : [d] "r"(d + kSub), [s] "r"(smp + kSub), [v] "m"(v), [dv] "m"(dv)
+            : "mm0", "mm1", "mm2", "mm6", "mm7", "memory");
+    return u16(to);
+}
+
+void processVoice(u32 pbAddr) {
+    u8* const p = mem(pbAddr, PB_WORDS * 2);
+    if (!p) return;
+    alignas(4) u16 w[PB_WORDS];
+    const auto swapped = [](void* to, const void* from) {
+        const u32* a = static_cast<const u32*>(from);
+        u32* b = static_cast<u32*>(to);
+        for (int i = 0; i < PB_WORDS / 2; i++) b[i] = ((a[i] & 0x00FF00FF) << 8) | ((a[i] >> 8) & 0x00FF00FF);
+    };
+    swapped(w, p);
+    s_voices++;
+
+    // the buses this voice feeds
+    const u32 mc = w[PB_MIXER_CTRL];
+    const bool useS = mc & 4, useA = mc & 1, useB = mc & 0x12;
+    static const struct {
+        u8 vol, dpop;  // (the volume's change a sample lies after it)
+        s32* dst;
+    } bus[9] = {
+        {PB_VL, PB_DPOP_L, s_main[L]},   {PB_VR, PB_DPOP_R, s_main[R]},   {PB_VS, PB_DPOP_S, s_main[S]},
+        {PB_VAL, PB_DPOP_AL, s_auxA[L]}, {PB_VAR, PB_DPOP_AR, s_auxA[R]}, {PB_VAS, PB_DPOP_AS, s_auxA[S]},
+        {PB_VBL, PB_DPOP_BL, s_auxB[L]}, {PB_VBR, PB_DPOP_BR, s_auxB[R]}, {PB_VBS, PB_DPOP_BS, s_auxB[S]},
+    };
+    const bool enabled[9] = {true, true, useS, useA, useA, useA && (mc & 0x14), useB, useB, useB && useS};
+
+    u32 upd = u32(w[PB_UPD_HI]) << 16 | w[PB_UPD_LO];
+    s32 last = 0;
+    for (int sf = 0; sf < 5; sf++) {
+        for (u32 n = w[PB_UPD_NUM + sf]; n; n--) {  // parameter changes for this subframe
+            const u8* e = mem(upd, 4);
+            upd += 4;
+            if (!e) break;
+            if (const u32 off = be16(e); off < PB_WORDS) w[off] = be16(e + 2);
+        }
+        if (w[PB_STATE] != 1) continue;
+        alignas(8) s16 smp[kSub];
+        resample(w, smp);
+        s32 vol = w[PB_VE_VOL];
+        const s32 change = s16(w[PB_VE_DELTA]);
+        if (vol != 0x8000 || change)
+            for (int i = 0; i < kSub; i++) {
+                smp[i] = s16(clamp16((smp[i] * vol) >> 15));
+                vol = std::clamp(vol + change, 0, 0xFFFF);
+            }
+        w[PB_VE_VOL] = u16(vol);
+        last = smp[kSub - 1];
+        for (int b = 0; b < 9; b++) {
+            const s32 mv = w[bus[b].vol], md = s16(w[bus[b].vol + 1]);
+            if (enabled[b] && (mv || md)) w[bus[b].vol] = mix(bus[b].dst + sf * kSub, smp, mv, md);
+        }
+    }
+    // what each bus last received from this voice (the CPU fades it out when it stops)
+    for (int b = 0; b < 9; b++) w[bus[b].dpop] = u16(enabled[b] ? clamp16((last * s32(w[bus[b].vol])) >> 15) : 0);
+    swapped(p, w);
+}
+
+// --- buffers in main memory: big-endian s32 -------------------------------------------------------
+void upload(u32 addr, const s32* src, u32 n) {
+    u8* p = mem(addr, n * 4);
+    if (!p) return;
+    for (u32 i = 0; i < n; i++) put32(p + 4 * i, u32(src[i]));
+}
+void addLRS(u32 addr, s32 (*dst)[kN]) {
+    const u8* p = mem(addr, 3 * kN * 4);
+    if (!p) return;
+    s32* d = dst[0];
+    for (int i = 0; i < 3 * kN; i++) d[i] += s32(be32(p + 4 * i));
+}
+
+void runList(u32 addr) {
+    s_lists++;
+    for (int guard = 0; guard < 100000; guard++) {
+        const u8* p = mem(addr, 16);
+        if (!p) return;
+        const u32 cmd = be16(p);
+        const auto arg = [&](int i) { return be16(p + 2 + 2 * i); };
+        const auto arg32 = [&](int i) { return u32(arg(i)) << 16 | arg(i + 1); };
+        switch (cmd) {
+        case 0: {  // SETUP: the studio's buses start from its depop ramps
+            const u8* spb = mem(arg32(0), 0x36);
+            s32* const dst[9] = {s_main[L], s_main[R], s_main[S], s_auxA[L], s_auxA[R], s_auxA[S], s_auxB[L], s_auxB[R], s_auxB[S]};
+            for (int b = 0; b < 9; b++) {
+                s32 start = spb ? s32(be32(spb + b * 6)) : 0;
+                const s32 delta = spb ? s16(be16(spb + b * 6 + 4)) : 0;
+                if (!start && !delta) memset(dst[b], 0, 4 * kN);
+                else
+                    for (int i = 0; i < kN; i++, start += delta) dst[b][i] = start;
+            }
+            addr += 2 * 3;
+            break;
+        }
+        case 1: {  // DL_AND_VOL_MIX: another studio's output into main / aux A / aux B
+            const u8* src = mem(arg32(0), 3 * kN * 4);
+            s32* const dst[3] = {s_main[0], s_auxA[0], s_auxB[0]};
+            for (int k = 0; k < 3 && src; k++) {
+                const s32 vol = arg(2 + k);
+                if (vol == 0x8000)
+                    for (int i = 0; i < 3 * kN; i++) dst[k][i] += s32(be32(src + 4 * i));
+                else if (vol)
+                    for (int i = 0; i < 3 * kN; i++) dst[k][i] += s32((s64(s32(be32(src + 4 * i))) * vol) >> 15);
+            }
+            addr += 2 * 6;
+            break;
+        }
+        case 2: {  // PB_ADDR + PROCESS: the voice list
+            u32 pb = arg32(0);
+            addr += 2 * 3;
+            const u8* q = mem(addr, 2);
+            if (q && be16(q) == 3) addr += 2;
+            for (int n = 0; pb && n < 256; n++) {
+                const u8* h = mem(pb, 4);
+                if (!h) break;
+                const u32 next = be32(h);
+                processVoice(pb);
+                pb = next;
+            }
+            __asm__ volatile("emms");
+            break;
+        }
+        case 3:  // PROCESS without PB_ADDR: nothing to do
+            addr += 2;
+            break;
+        case 4:  // MIX_AUXA: aux A out to the CPU's effect, its processed return into main
+        case 5:  // MIX_AUXB
+            upload(arg32(0), cmd == 4 ? s_auxA[0] : s_auxB[0], 3 * kN);
+            addLRS(arg32(2), s_main);
+            addr += 2 * 5;
+            break;
+        case 16:  // MIX_AUXB_LR (DPL2 studios): the rear, aux B L/R, goes up, and what went up the
+                  // list before comes back encoded into main L/R (rear right inverted)
+            upload(arg32(0), s_auxB[0], 2 * kN);
+            if (const u8* q = mem(arg32(2), 2 * kN * 4))
+                for (int i = 0; i < kN; i++) {
+                    s_main[L][i] += s32(be32(q + 4 * i));
+                    s_main[R][i] -= s32(be32(q + 4 * (kN + i)));
+                }
+            addr += 2 * 5;
+            break;
+        case 6:  // UPLOAD_LRS: the studio's main buses to main memory
+            upload(arg32(0), s_main[0], 3 * kN);
+            addr += 2 * 3;
+            break;
+        case 17: {  // SET_OPPOSITE_LR: the final mix starts with the last surround folded in
+            const u8* q = mem(arg32(0), kN * 4);
+            for (int i = 0; i < kN; i++) {
+                const s32 x = q ? s32(be32(q + i * 4)) : 0;
+                s_out[L][i] = -x;
+                s_out[R][i] = x;
+                s_out[S][i] = 0;
+            }
+            addr += 2 * 3;
+            break;
+        }
+        case 9:  // MIX_AUXB_NOWRITE: a master studio's uploaded output into the final mix
+            addLRS(arg32(0), s_out);
+            addr += 2 * 3;
+            break;
+        case 14:  // OUTPUT: S up for the next list's fold, 16-bit stereo to the AI buffer
+            upload(arg32(0), s_out[S], kN);
+            if (u8* d = mem(arg32(2), kN * 4))
+                for (int i = 0; i < kN; i++) put32(d + 4 * i, u32(clamp16(s_out[L][i])) << 16 | u16(clamp16(s_out[R][i])));
+            addr += 2 * 5;
+            break;
+        case 13:  // MORE: the list continues at another address
+            addr = arg32(0);
+            break;
+        case 15: return;  // END
+        case 18:          // compressor (MusyX >= 2.0.1)
+            addr += 2 * 5;
+            break;
+        default: {
+            static int warned = 0;
+            if (warned++ < 8) logf("dsp", "MusyX: unknown command %u at %08X", cmd, addr);
+            return;
+        }
+        }
+    }
+}
+
+bool s_expectList = false;
+
+}  // namespace
+
+bool musyxDspMail(u32 mail, u32& reply) {
+    static bool init = false;
+    if (!init) init = true, initPolyphase();
+    if (s_expectList) {
+        s_expectList = false;
+        runList(mail);
+        reply = 0xDCD10001;  // done: the task manager calls MusyX's resume callback
+        return true;
+    }
+    if ((mail >> 16) == 0xBABE) s_expectList = true;
+    return false;
+}
+
+const s16* musyxDiscreteBlock(const u8*, u32) { return nullptr; }
+
+std::string musyxDspStats() {
+    char b[96];
+    snprintf(b, sizeof b, "%u lists, %u voice frames", u32(s_lists), u32(s_voices));
+    s_lists = s_voices = 0;
+    return b;
+}
+
+}  // namespace rt

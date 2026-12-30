@@ -10,8 +10,8 @@ GEN ?= $(CURDIR)/build/gen
 SRC ?= $(CURDIR)/build/src
 
 RUNTIME := cpu events threads sjlj vm interp hle_musyx hle_os hle_game codes card_image disc_reader memory_xbox \
-           hw/hw hw/gx_fifo hw/musyx_dsp
-XBOX := platform_xbox printf_xbox mem_xbox math_xbox gfx_xbox nv2a_tex nv2a_vp nv2a_rc input_xbox audio_xbox settings_xbox stubs_xbox hle_xbox
+           hw/hw hw/gx_fifo
+XBOX := platform_xbox printf_xbox mem_xbox math_xbox musyx_dsp_xbox gfx_xbox nv2a_tex nv2a_vp nv2a_rc input_xbox audio_xbox settings_xbox stubs_xbox hle_xbox
 
 SRCS := $(addprefix $(SRC)/runtime/,$(addsuffix .cpp,$(RUNTIME))) \
         $(addprefix $(SRC)/xbox/,$(addsuffix .cpp,$(XBOX))) \
