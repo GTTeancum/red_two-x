@@ -1,0 +1,49 @@
+// Settings on the original Xbox: no settings file or menu. The picture follows the dashboard's
+// video settings (widescreen, 480p, 720p: platform_xbox.cpp xboxVideo), the rest is the PC
+// port's defaults with its PC-only features off.
+#include "settings.h"
+
+#include "platform_xbox.h"
+
+namespace rt::settings {
+
+Settings& get() {
+    static Settings s = [] {
+        Settings d;
+        d.launcher = false;
+        d.checkUpdates = false;
+        d.discordPresence = false;
+        d.achievements = false;
+        d.customTextures = false;
+        d.prefetchTextures = false;
+        d.precompileShaders = false;
+        d.ubershaders = false;
+        d.backgroundAudio = true;
+        d.fps = 60;
+        d.aspect = xbox::video().widescreen ? Aspect::R16_9 : Aspect::R4_3;
+        d.hudEdges = true;
+        d.tileMenus = true;
+        d.buttonPrompts = ButtonPrompts::Xbox;
+        d.gyroMode = GyroMode::Off;
+        d.mouseAim = MouseAim::Off;
+        return d;
+    }();
+    return s;
+}
+void load() {}
+bool save() { return false; }
+
+const char* gameLanguageName(GameLanguage l) {
+    switch (l) {
+    case GameLanguage::English: return "english";
+    case GameLanguage::British: return "british";
+    case GameLanguage::French: return "french";
+    case GameLanguage::German: return "german";
+    case GameLanguage::Italian: return "italian";
+    case GameLanguage::Spanish: return "spanish";
+    case GameLanguage::Japanese: return "japanese";
+    default: return "disc";
+    }
+}
+
+}  // namespace rt::settings

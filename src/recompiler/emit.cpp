@@ -377,7 +377,7 @@ struct Text {
             return s ? fl(x) + o + fl(y) : "float(" + F(x) + o + F(y) + ")";
         };
         auto fma = [&](const char* neg, const char* sub) {
-            return abc ? fmt("%s__builtin_fmaf(%s, %s, %s%s)", neg, fl(A).c_str(), fl(C).c_str(), sub, fl(B).c_str())
+            return abc ? fmt("%sfmaf_(%s, %s, %s%s)", neg, fl(A).c_str(), fl(C).c_str(), sub, fl(B).c_str())
                        : fmt("%sfloat(fma_(%s, %s, %s%s))", neg, F(A).c_str(), F(C).c_str(), sub, F(B).c_str());
         };
         switch (xo5(w)) {
@@ -462,7 +462,7 @@ struct Text {
             return x.s && y.s ? x.f() + o + y.f() : "float(" + x.e + o + y.e + ")";
         };
         auto fma = [](const char* neg, const char* sub, const Op& x, const Op& y, const Op& z) {
-            return x.s && y.s && z.s ? fmt("%s__builtin_fmaf(%s, %s, %s%s)", neg, x.f().c_str(), y.f().c_str(), sub, z.f().c_str())
+            return x.s && y.s && z.s ? fmt("%sfmaf_(%s, %s, %s%s)", neg, x.f().c_str(), y.f().c_str(), sub, z.f().c_str())
                                      : fmt("%sfloat(fma_(%s, %s, %s%s))", neg, x.e.c_str(), y.e.c_str(), sub, z.e.c_str());
         };
         // a value moved: as it is

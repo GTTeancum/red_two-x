@@ -1,6 +1,42 @@
 #include "sjlj.h"
 
-#if defined(_WIN64)
+#if defined(__i386__)
+// i386 (cdecl, both the original Xbox's MSVC ABI and System V): ebx ebp edi esi esp and the
+// return address; the x87 control word too (the port keeps it at double precision).
+extern "C" __attribute__((naked, returns_twice)) int rt_setjmp(rt::JmpBuf*) {
+    asm volatile(
+        "movl 4(%esp), %ecx\n\t"
+        "movl %ebx, 0(%ecx)\n\t"
+        "movl %ebp, 8(%ecx)\n\t"
+        "movl %edi, 16(%ecx)\n\t"
+        "movl %esi, 24(%ecx)\n\t"
+        "leal 4(%esp), %edx\n\t"
+        "movl %edx, 32(%ecx)\n\t"
+        "movl (%esp), %edx\n\t"
+        "movl %edx, 72(%ecx)\n\t"
+        "fnstcw 80(%ecx)\n\t"
+        "xorl %eax, %eax\n\t"
+        "retl\n\t");
+}
+
+extern "C" __attribute__((naked)) void rt_longjmp(rt::JmpBuf*, int) {
+    asm volatile(
+        "movl 4(%esp), %ecx\n\t"
+        "movl 8(%esp), %eax\n\t"
+        "testl %eax, %eax\n\t"
+        "jnz 1f\n\t"
+        "movl $1, %eax\n\t"
+        "1:\n\t"
+        "movl 0(%ecx), %ebx\n\t"
+        "movl 8(%ecx), %ebp\n\t"
+        "movl 16(%ecx), %edi\n\t"
+        "movl 24(%ecx), %esi\n\t"
+        "fldcw 80(%ecx)\n\t"
+        "movl 32(%ecx), %esp\n\t"
+        "jmpl *72(%ecx)\n\t");
+}
+
+#elif defined(_WIN64)
 
 // rcx = buffer (Win64 calling convention)
 extern "C" __attribute__((naked, returns_twice)) int rt_setjmp(rt::JmpBuf*) {

@@ -35,7 +35,13 @@ constexpr u32 kLockedCache = 0xE0000000, kLockedCacheSize = 0x4000;
 // The port's own guest memory, past the end of MEM1 in the BAT window (no game code addresses
 // it): enlarged copies of tables the game sizes for its 4:3 view (hle_game.cpp, port tables).
 // Committed at start and saved in states.
+#ifdef R2_XBOX
+// Original Xbox: no 4 GiB reservation, so the port's memory sits right after MEM1 and its small
+// heap extension, in one block the recompiled code reaches as MEM1 (memory.cpp, ctx.h hp()).
+constexpr u32 kPortArena = 0x81900000, kPortArenaSize = 0x180000;
+#else
 constexpr u32 kPortArena = 0x8F000000, kPortArenaSize = 0x180000;
+#endif
 // its last 4 KiB: strings the game's text code points at for the port's own text in its menus,
 // and rectangles its functions fill (hle_game.cpp)
 constexpr u32 kPortScratch = kPortArena + kPortArenaSize - 0x1000;
@@ -44,7 +50,9 @@ constexpr u32 kPortScratch = kPortArena + kPortArenaSize - 0x1000;
 constexpr u32 kPagerStack = kPortArena + kPortArenaSize, kPagerStackSize = 0x10000;
 // Constants of the decompilation's functions that have no place in the game (tools/decomp.py DATA)
 constexpr u32 kDecompData = kPagerStack + kPagerStackSize, kDecompDataSize = 0x40000;
+#ifndef R2_XBOX
 static_assert(kDecompData == 0x8F190000);
+#endif
 #ifdef R2_DECOMP
 extern const u8 g_decompData[];
 extern const u32 g_decompDataSize, g_decompFunctions;
@@ -55,7 +63,12 @@ constexpr u32 kPortMapped = kPortArenaSize + kPagerStackSize + kDecompDataSize;
 // game is never told about (0x80000028 says 24 MiB) and only gets for an allocation its full
 // heap would fail (hle_game.cpp, heap extension). Inside 32 MiB so every device register that
 // holds a physical address reaches it (texture bases keep 20-21 bits of address >> 5).
+#ifdef R2_XBOX
+constexpr u32 kMem1Ext = 0x00100000, kMem1Mapped = kMem1Size + kMem1Ext;  // 64 MB: 1 MiB of extension
+static_assert(0x80000000u + kMem1Mapped == kPortArena);
+#else
 constexpr u32 kMem1Ext = 0x00800000, kMem1Mapped = kMem1Size + kMem1Ext;
+#endif
 bool memInit();
 // MEM1 or its extension (guest RAM at g_base + a)
 inline bool isMem1(u32 a) { return (a >= 0x80000000u && a < 0x80000000u + kMem1Mapped) || (a >= 0xC0000000u && a < 0xC0000000u + kMem1Mapped); }

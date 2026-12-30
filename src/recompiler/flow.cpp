@@ -1,5 +1,7 @@
 #include "flow.h"
 
+extern bool g_directMem1Only;  // main.cpp
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -691,7 +693,7 @@ bool Program::interpret(FuncInfo& fi) {
                     if ((a.v & 0xFFFFFFF8u) == 0xCC008000u) n.cls = Addr::Pipe;
                     else if (a.v - 0xC8000000u < 0x18000000u) n.cls = Addr::Io;
                     else if (a.v - 0x7E000000u < 0x02000000u) n.cls = Addr::Vm;
-                    else if ((a.v >> 28) == 8 || (a.v >> 28) == 0xE || (a.v >> 26) == 0x30) n.cls = Addr::Direct;
+                    else if ((a.v >> 28) == 8 || (!g_directMem1Only && ((a.v >> 28) == 0xE || (a.v >> 26) == 0x30))) n.cls = Addr::Direct;
                     else n.caddr = 0;
                 }
             }

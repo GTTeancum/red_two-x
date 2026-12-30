@@ -1418,6 +1418,9 @@ bool piPending() { return (pi_intsr & pi_intmr) != 0; }
 
 PadState& padState(int port) { return s_pad[port & 3]; }
 
+#ifdef R2_XBOX
+void xboxMakeDirs(const std::string& filePath);  // src/xbox/platform_xbox.cpp
+#endif
 void hwInit() {
     s_logIo = envFlag("R2_IO_LOG");
     gxInit();
@@ -1425,9 +1428,13 @@ void hwInit() {
     // Memory card in slot A: R2_CARD_A=<path> (default saves/GSWE64_A.raw), R2_NO_CARD=1 for none.
     if (!envFlag("R2_NO_CARD")) {
         const std::string path = cardImagePath(0);
+#ifdef R2_XBOX
+        xboxMakeDirs(path);  // (the original Xbox's C++ library has no std::filesystem)
+#else
         std::error_code ec;
         const auto dir = std::filesystem::path(path).parent_path();
         if (!dir.empty()) std::filesystem::create_directories(dir, ec);
+#endif
         cardInit(0, path);
         cardSyncSram(0);
     }

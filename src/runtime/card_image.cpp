@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cstring>
+#ifdef R2_XBOX
+static size_t strnlen(const char* s, size_t n) { size_t i = 0; while (i < n && s[i]) i++; return i; }
+#endif
 
 namespace rt::card {
 namespace {

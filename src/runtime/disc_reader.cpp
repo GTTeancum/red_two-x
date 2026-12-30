@@ -33,9 +33,17 @@ namespace rt {
 namespace {
 
 constexpr u64 kBlock = 64 * 1024;
+#ifdef R2_XBOX
+// 64 MB: a small cache (the game reads mostly in order, and the Xbox's DVD drive or hard disk
+// is not the PC's network share)
+constexpr u64 kAhead = 128 * 1024;
+constexpr size_t kMaxBlocks = 24;        // 1.5 MiB
+constexpr u64 kMaxRun = 8;               // 512 KiB
+#else
 constexpr u64 kAhead = 512 * 1024;       // read past each read the game makes
 constexpr size_t kMaxBlocks = 512;       // 32 MiB
 constexpr u64 kMaxRun = 64;              // blocks in one read of the image (4 MiB)
+#endif
 constexpr size_t kMaxAheadWants = 16;    // older read-ahead requests are dropped past this
 
 std::unique_ptr<disc::Image> s_image;

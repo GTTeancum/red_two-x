@@ -15,7 +15,9 @@
 // switches through rt_setjmp/rt_longjmp, so a save state can copy them and put them back
 // (also in a later session). The program's main thread is the root: it starts the boot
 // fiber and otherwise only takes and restores snapshots, on its own stack.
-#ifdef _WIN32
+#if defined(R2_XBOX)
+#include <windows.h>
+#elif defined(_WIN32)
 #include <windows.h>
 #else
 #include <sys/mman.h>
@@ -37,6 +39,15 @@ extern "C" __attribute__((naked)) void r2FiberTrampoline() {
         "mov x29, #0\n\t"  // (the end of the frame chain for unwinders)
         "blr x20\n\t"
         "brk #0\n\t");
+}
+#elif defined(__i386__)
+// i386: ebx = the fiber, esi = its entry function; the argument on the stack (cdecl)
+extern "C" __attribute__((naked)) void r2FiberTrampoline() {
+    asm volatile(
+        "subl $12, %esp\n\t"
+        "pushl %ebx\n\t"
+        "calll *%esi\n\t"
+        "ud2\n\t");
 }
 #elif defined(_WIN32)
 extern "C" __attribute__((naked)) void r2FiberTrampoline() {
@@ -132,7 +143,7 @@ void frameFree(IrqFrame* f) { s_frameUsed[f - s_framePool] = false; }
 // --- stacks and switching -------------------------------------------------------------------
 // The TEB's stack bounds follow the fiber running (stack probes, exception dispatch).
 void setTebStack(void* base, void* limit, void* dealloc) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(R2_XBOX)
     NT_TIB* tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
     tib->StackBase = base;
     tib->StackLimit = limit;
@@ -161,7 +172,11 @@ void allocStack(HostFiber* f) {
     if (f->lo) return;
     const int i = int(f - s_fibers);
     u8* lo = fiberStackRegion() + u64(i) * kFiberStackSize;
-#ifdef _WIN32
+#if defined(R2_XBOX)
+    // (memory.cpp: the region is committed as each fiber first needs it)
+    lo = fiberStackCommit(i);
+    if (!lo) fatal("cannot allocate the stack of fiber %d", i);
+#elif defined(_WIN32)
     if (!VirtualAlloc(lo, kFiberStackSize, MEM_COMMIT, PAGE_READWRITE)) fatal("cannot commit the stack of fiber %d", i);
 #else
     if (mprotect(lo, kFiberStackSize, PROT_READ | PROT_WRITE) != 0) fatal("cannot commit the stack of fiber %d", i);
@@ -278,7 +293,7 @@ std::string guestBacktrace() {
 }
 
 void threadsInit(Ctx*& boot) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(R2_XBOX)
     NT_TIB* tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
     s_root.base = tib->StackBase;
     s_root.limit = tib->StackLimit;

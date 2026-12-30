@@ -137,5 +137,10 @@ struct HostLayout {
 HostLayout hostLayout();
 u8* fiberStackRegion();
 constexpr u32 kMaxFibers = 16;
+#ifdef R2_XBOX
+constexpr u64 kFiberStackSize = 256ull << 10;  // 64 MB: committed per fiber as it starts
+u8* fiberStackCommit(int i);
+#else
 constexpr u64 kFiberStackSize = 16ull << 20;  // as the main thread's (/STACK)
+#endif
 }  // namespace rt

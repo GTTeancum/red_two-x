@@ -26,6 +26,13 @@ struct alignas(16) JmpBuf {
     uint64_t& pc() { return pad[1]; }
     uint64_t& arg() { return gpr[0]; }    // x19
     uint64_t& entry() { return gpr[1]; }  // x20
+#elif defined(__i386__)
+    // i386 (original Xbox): gpr = ebx ebp edi esi esp - - - - eip (32 bits in each slot)
+    uint64_t& sp() { return gpr[4]; }
+    uint64_t sp() const { return gpr[4]; }
+    uint64_t& pc() { return gpr[9]; }
+    uint64_t& arg() { return gpr[0]; }    // ebx
+    uint64_t& entry() { return gpr[3]; }  // esi
 #else
     uint64_t& sp() { return gpr[4]; }
     uint64_t sp() const { return gpr[4]; }

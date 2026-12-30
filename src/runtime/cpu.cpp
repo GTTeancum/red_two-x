@@ -342,7 +342,7 @@ void lockedCacheDma() {
     const bool load = (l >> 4) & 1;
     const u32 bytes = lines * 32;
     // MEM_ADDR is physical; LC_ADDR is the locked cache's effective address (0xE00xxxxx).
-    u8* lcp = g_base + kLockedCache + (lc & (kLockedCacheSize - 1));
+    u8* lcp = hp(kLockedCache) + (lc & (kLockedCacheSize - 1));
     if ((lc & (kLockedCacheSize - 1)) + bytes > kLockedCacheSize) fatal("locked cache DMA past the cache: lc=%08X len=%u", lc, bytes);
     u8* mp = physPtr(mem, bytes);
     if (!mp) fatal("locked cache DMA to unmapped memory %08X (len %u)", mem, bytes);
@@ -414,10 +414,18 @@ s64 s_localBias = 0;  // local wall clock minus UTC, seconds (+ R2_CLOCK's shift
 constexpr s64 kEpoch2000 = 946684800;  // 2000-01-01 00:00 UTC in Unix seconds
 }  // namespace
 
+#ifdef R2_XBOX
+int xboxTimeZoneBiasMinutes();  // xbox/platform.cpp
+#endif
 void clockInit() {
     const time_t now = time(nullptr);
     tm local{};
-#ifdef _WIN32
+#if defined(R2_XBOX)
+    // the Xbox's clock: the dashboard keeps it in UTC with the time zone's bias in its settings
+    // (ExQueryNonVolatileSetting XC_TIMEZONE_BIAS, minutes west of UTC)
+    time_t localNow = now - time_t(xboxTimeZoneBiasMinutes()) * 60;
+    local = *gmtime(&localNow);
+#elif defined(_WIN32)
     localtime_s(&local, &now);
 #else
     localtime_r(&now, &local);
@@ -430,7 +438,9 @@ void clockInit() {
             local.tm_sec = 0;
         }
     }
-#ifdef _WIN32
+#if defined(R2_XBOX)
+    const time_t wall = localNow;  // (R2_CLOCK is not read there)
+#elif defined(_WIN32)
     const time_t wall = _mkgmtime(&local);  // the local wall clock's fields read as UTC
 #else
     const time_t wall = timegm(&local);
@@ -462,7 +472,7 @@ void dcbz(Ctx&, u32 a) {
 }
 void dcbzl(Ctx&, u32 a) {
     a &= ~31u;
-    memset(g_base + kLockedCache + (a & (kLockedCacheSize - 1)), 0, 32);
+    memset(hp(kLockedCache) + (a & (kLockedCacheSize - 1)), 0, 32);
 }
 void dcbi(Ctx&, u32) {}
 void icbi(Ctx&, u32) {}

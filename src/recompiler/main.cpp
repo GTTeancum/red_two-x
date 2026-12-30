@@ -17,6 +17,10 @@
 #include "analysis.h"
 #include "emit.h"
 
+// --direct-mem1-only (the original Xbox build): only cached MEM1 constants are accessed directly;
+// the uncached mirror and the locked cache are not part of the host block there (memory_xbox.cpp)
+bool g_directMem1Only = false;
+
 int main(int argc, char** argv) {
     if (argc < 4) {
         fprintf(stderr, "usage: r2recomp <main.dol> <config dir> <out dir> [--files N] [--region <ID> --map <file> [--extra <dir>]]\n");
@@ -29,6 +33,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--region") && i + 1 < argc) region = argv[++i];
         else if (!strcmp(argv[i], "--map") && i + 1 < argc) mapPath = argv[++i];
         else if (!strcmp(argv[i], "--extra") && i + 1 < argc) extraDir = argv[++i];
+        else if (!strcmp(argv[i], "--direct-mem1-only")) g_directMem1Only = true;
     }
 
     const auto t0 = std::chrono::steady_clock::now();

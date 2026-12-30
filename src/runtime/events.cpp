@@ -4,7 +4,10 @@
 // high-resolution waitable timer) until the earliest scheduled event and then raises
 // g_irqPending; the guest polls it at loop
 // back-edges (safepoint), runs due events there and takes interrupts if enabled.
-#ifdef _WIN32
+#if defined(R2_XBOX)
+#include <windows.h>
+#include <condition_variable>
+#elif defined(_WIN32)
 #include <windows.h>
 #include <timeapi.h>
 #else
@@ -29,7 +32,7 @@ u64 g_timerFlags = 0;  // times the timer thread raised g_irqPending (R2_GX_LOG)
 volatile u32 g_irqLine = 0;
 
 namespace {
-#ifdef _WIN32
+#if defined(_WIN32)
 LARGE_INTEGER s_qpcFreq, s_qpcStart;
 #else
 timespec s_start{};
@@ -53,7 +56,7 @@ void recomputeEarliest() {
 // variables, Sleep) follow the system tick, and Windows 11 ignores timeBeginPeriod(1) for
 // processes without a visible window (headless runs, windows behind others): retraces then
 // fired a 15.6 ms tick late while the game idled waiting for them (the intro ran at ~1/3 speed).
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(R2_XBOX)
 HANDLE s_timer = nullptr;   // high-resolution waitable timer
 HANDLE s_wakeEv = nullptr;  // schedule() changed the earliest event
 HANDLE s_guestEv = nullptr; // g_irqPending was raised (wakes an idle guest)
@@ -96,7 +99,9 @@ Event s_wakeEv, s_guestEv;
 void wakeTimer() { s_wakeEv.signal(); }
 void signalGuest() { s_guestEv.signal(); }
 void waitGuest(u32 ms) { s_guestEv.wait(u64(ms) * 1000); }
-#if defined(__aarch64__)
+#if defined(R2_XBOX)
+void cpuRelax() { __builtin_ia32_pause(); }
+#elif defined(__aarch64__)
 void cpuRelax() { asm volatile("yield"); }
 #else
 void cpuRelax() { __builtin_ia32_pause(); }
@@ -107,9 +112,13 @@ void sleepUs(u64 us, bool wakeable) {
         s_wakeEv.wait(us);
         return;
     }
+#ifdef R2_XBOX
+    Sleep(DWORD((us + 999) / 1000));
+#else
     timespec ts{time_t(us / 1000000), long(us % 1000000) * 1000};
     while (nanosleep(&ts, &ts) != 0) {
     }
+#endif
 }
 #endif
 
@@ -134,6 +143,11 @@ void timerThread() {
             continue;
         }
         const u64 waitUs = (e - now) * 1000000 / kTbClock;
+#ifdef R2_XBOX
+        // one CPU: never spin (the game thread would lose it); the kernel's tick is 1 ms
+        sleepUs(waitUs < 1000 ? 1000 : waitUs, true);
+        continue;
+#endif
         if (waitUs > 300) sleepUs(waitUs - 150, true);  // wake a little early, then spin
         else
             while (tbNow() < e && s_earliest.load() == e) cpuRelax();
@@ -141,7 +155,21 @@ void timerThread() {
 }
 }  // namespace
 
-#ifdef _WIN32
+#if defined(R2_XBOX)
+u64 tbNow() {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    const u64 d = u64(t.QuadPart - s_qpcStart.QuadPart);
+    const u64 f = u64(s_qpcFreq.QuadPart);
+    return (d / f) * kTbClock + (d % f) * kTbClock / f;
+}
+
+void eventsInit() {
+    QueryPerformanceFrequency(&s_qpcFreq);
+    QueryPerformanceCounter(&s_qpcStart);
+    std::thread(timerThread).detach();
+}
+#elif defined(_WIN32)
 u64 tbNow() {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);

@@ -75,13 +75,37 @@ inline u8* vmw(u32 a) {
     return p + (a & 0xFFF);
 }
 // host pointer for an access of n bytes that does not cross a 4 KiB page
+#ifdef R2_XBOX
+// MEM1 (24 MiB) + its 1 MiB extension + the port arena and the pager's stack (runtime.h), in one
+// host block from guest 0x80000000; the decompilation's data block after them only with R2_DECOMP
+#ifdef R2_DECOMP
+constexpr u32 kXboxLinear = 0x01AD0000;
+#else
+constexpr u32 kXboxLinear = 0x01A90000;
+#endif
+u8* hpOther(u32 a);
+inline u8* hpr(u32 a) { return isVm(a) ? vmr(a) : (a - 0x80000000u < kXboxLinear ? g_base + a : hpOther(a)); }
+inline u8* hpw(u32 a) { return isVm(a) ? vmw(a) : (a - 0x80000000u < kXboxLinear ? g_base + a : hpOther(a)); }
+#else
 inline u8* hpr(u32 a) { return isVm(a) ? vmr(a) : g_base + a; }
 inline u8* hpw(u32 a) { return isVm(a) ? vmw(a) : g_base + a; }
+#endif
 inline bool crossesPage(u32 a, u32 n) { return ((a & 0xFFF) + n) > 0x1000; }
 u32 rdSplit(u32 a, int n);   // VM access crossing a page: byte by byte
 void wrSplit(u32 a, u32 v, int n);
 
+#ifdef R2_XBOX
+// Original Xbox: g_base is biased so that g_base + a is MEM1, its extension and the port's
+// memory for a cached address (one block from 0x80000000); the uncached mirror and the locked
+// cache are translated, anything else reads a scratch page (memory.cpp).
+extern u8* g_lockedCache;
+inline u8* hp(u32 a) {
+    if (a - 0x80000000u < kXboxLinear) [[likely]] return g_base + a;
+    return hpOther(a);
+}
+#else
 inline u8* hp(u32 a) { return g_base + a; }
+#endif
 
 inline u32 rd8(u32 a) {
     if (isIo(a)) [[unlikely]] return ioRead(a, 1);
@@ -275,7 +299,16 @@ inline double fsel(double a, double c, double b) { return a >= 0.0 ? c : b; }
 inline double fabs_(double v) { return bdbl(dbits(v) & ~0x8000000000000000ull); }
 inline double fnabs_(double v) { return bdbl(dbits(v) | 0x8000000000000000ull); }
 inline double fneg_(double v) { return bdbl(dbits(v) ^ 0x8000000000000000ull); }
+#ifdef R2_XBOX
+// The original Xbox's Pentium III has no fused multiply-add, and a software one costs dozens of
+// operations: a single's product is exact in a double, so fmaf rounds only in the add (and very
+// rarely twice); a double's rounds the product too.
+inline double fma_(double a, double b, double c) { return a * b + c; }
+inline float fmaf_(float a, float b, float c) { return float(double(a) * double(b) + double(c)); }
+#else
 inline double fma_(double a, double b, double c) { return __builtin_fma(a, b, c); }
+inline float fmaf_(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
+#endif
 double fres(double v);
 double frsqrte(double v);
 u32 fctiw(Ctx& c, double v, bool truncate);

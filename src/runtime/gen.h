@@ -31,10 +31,10 @@ R2_AI u64 EX(u32 a, u32 b) { return u32(a + b); }
 // --- memory -----------------------------------------------------------------------------------
 template <class T> R2_AI T rawLd(const u8* p) {
     T v;
-    memcpy(&v, p, sizeof v);
+    __builtin_memcpy(&v, p, sizeof v);
     return v;
 }
-template <class T> R2_AI void rawSt(u8* p, T v) { memcpy(p, &v, sizeof v); }
+template <class T> R2_AI void rawSt(u8* p, T v) { __builtin_memcpy(p, &v, sizeof v); }
 
 R2_AI u32 ldD8(const u8* m, u64 ea) { return m[ea]; }
 R2_AI u32 ldD16(const u8* m, u64 ea) { return __builtin_bswap16(rawLd<u16>(m + ea)); }
@@ -85,6 +85,20 @@ void stSlow(u32 a, u64 v, int size);
         if (isIo(u32(ea))) [[unlikely]] return stSlow(u32(ea), v, n / 8);         \
         stD##n(m, ea, v);                                                         \
     }
+#elif defined(R2_XBOX)
+// Original Xbox (i386, 64 MB): every access the emitter cannot prove to be MEM1 is a call, its
+// address in a register (regparm), so the 23 MB of inlined checks shrink to a few bytes each.
+// MEM1 itself stays inline: m is biased so that m + ea lands in the host's MEM1 (memory.cpp).
+#define R2_XCALL __attribute__((regparm(3), noinline))
+#define R2_MEM(n, T)                                                              \
+    R2_XCALL T ldX##n(u32 ea);                                                    \
+    R2_XCALL void stX##n(u32 ea, T v);                                            \
+    R2_AI T ldA##n(const u8*, u64 ea) { return ldX##n(u32(ea)); }                 \
+    R2_AI T ldV##n(const u8*, u64 ea) { return ldX##n(u32(ea)); }                 \
+    R2_AI T ldC##n(const u8*, u64 ea) { return ldX##n(u32(ea)); }                 \
+    R2_AI void stA##n(u8*, u64 ea, T v) { stX##n(u32(ea), v); }                   \
+    R2_AI void stV##n(u8*, u64 ea, T v) { stX##n(u32(ea), v); }                   \
+    R2_AI void stC##n(u8*, u64 ea, T v) { stX##n(u32(ea), v); }
 #else
 // (an access that crosses a page goes the slow way: its halves may be in different frames)
 #define R2_MEM(n, T)                                                              \

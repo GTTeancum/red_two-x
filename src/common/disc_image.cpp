@@ -3,7 +3,12 @@
 // partitions, zstd or no compression (what Dolphin writes by default). Mirrors tools/rvz.py.
 #include "disc_image.h"
 
+#ifndef R2_NO_ZSTD
 #include <zstd.h>
+#endif
+#ifdef R2_XBOX
+#include <windows.h>
+#endif
 
 #ifndef _WIN32
 #include <sys/stat.h>
@@ -24,7 +29,43 @@ namespace {
 uint32_t be32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
 uint64_t be64(const uint8_t* p) { return uint64_t(be32(p)) << 32 | be32(p + 4); }
 
-#ifdef _WIN32
+#if defined(R2_XBOX)
+// The original Xbox: the kernel's file reads straight into the caller's buffer (nxdk's C library
+// would copy everything through a small FILE buffer, a few hundred bytes per kernel call). Here
+// FILE stands for this handle, in this file only.
+struct XboxDiscFile {
+    HANDLE h;
+};
+#define FILE XboxDiscFile
+FILE* xboxDiscOpen(const char* path, const char*) {
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return nullptr;
+    return new XboxDiscFile{h};
+}
+int xboxDiscClose(FILE* f) {
+    CloseHandle(f->h);
+    delete f;
+    return 0;
+}
+#define fopen xboxDiscOpen
+#define fclose xboxDiscClose
+bool seekRead(FILE* f, uint64_t off, void* dst, size_t len) {
+    LARGE_INTEGER at;
+    at.QuadPart = LONGLONG(off);
+    if (!SetFilePointerEx(f->h, at, nullptr, FILE_BEGIN)) return false;
+    auto* p = static_cast<uint8_t*>(dst);
+    while (len) {
+        DWORD got = 0;
+        if (!ReadFile(f->h, p, DWORD(len), &got, nullptr) || got == 0) return false;
+        p += got, len -= got;
+    }
+    return true;
+}
+uint64_t fileSize(FILE* f) {
+    LARGE_INTEGER size;
+    return GetFileSizeEx(f->h, &size) ? uint64_t(size.QuadPart) : 0;
+}
+#elif defined(_WIN32)
 bool seekRead(FILE* f, uint64_t off, void* dst, size_t len) {
     if (_fseeki64(f, int64_t(off), SEEK_SET) != 0) return false;
     return fread(dst, 1, len, f) == len;
@@ -287,8 +328,12 @@ private:
         if (!seekRead(f_, off, data.data(), size)) return false;
         if (compr_ == 5) {
             out.resize(outSize);
+#ifdef R2_NO_ZSTD
+            return false;  // (RVZ / WIA with zstd: not on this platform)
+#else
             const size_t n = ZSTD_decompress(out.data(), outSize, data.data(), size);
             return !ZSTD_isError(n) && n >= outSize;
+#endif
         }
         out.assign(data.begin(), data.begin() + std::min(outSize, data.size()));
         return out.size() == outSize;
@@ -309,8 +354,13 @@ private:
             if (!seekRead(f_, uint64_t(g.off4) << 2, data.data(), size)) return nullptr;
             if (compressed) {
                 std::vector<uint8_t> dec(std::max<size_t>(g.packed, bytes) + 64);
+#ifdef R2_NO_ZSTD
+                const size_t n = 0;
+                return nullptr;
+#else
                 const size_t n = ZSTD_decompress(dec.data(), dec.size(), data.data(), data.size());
                 if (ZSTD_isError(n)) return nullptr;
+#endif
                 dec.resize(n);
                 data.swap(dec);
             }
