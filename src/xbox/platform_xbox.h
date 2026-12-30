@@ -3,6 +3,7 @@
 #include <string>
 
 namespace rt::xbox {
+extern bool g_traceFrame;  // log the next frame's draws (gfx_xbox.cpp)
 extern int g_testMission;  // the mission a test build starts with (hle_xbox.cpp), -1: none
 
 struct Video {

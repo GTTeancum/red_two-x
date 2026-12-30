@@ -123,7 +123,7 @@ std::vector<Press> s_script;
 struct Poke {
     u32 start, frames, addr, value;
 };
-std::vector<Poke> s_pokes;  // W<address>=<value>, hex: a word of the game's memory held for a while; J<n>: mission n in place of the front end (addr 0)
+std::vector<Poke> s_pokes;  // W<address>=<value>, hex: a word of the game's memory held for a while; T: the frame's draws to the log (addr 0)
 u32 s_tick = 0;
 
 void loadScript() {
@@ -153,7 +153,7 @@ void loadScript() {
         if (name[0] == 'W' && name.size() > 10) {
             s_pokes.push_back({start, frames, u32(strtoul(name.c_str() + 1, nullptr, 16)), u32(strtoul(name.c_str() + 10, nullptr, 16))});
         }
-        if (name[0] == 'J') s_pokes.push_back({start, frames, 0, u32(strtoul(name.c_str() + 1, nullptr, 10))});
+        if (name == "T") s_pokes.push_back({start, 1, 0, 0});
         for (auto& n : names)
             if (name == n.name) s_script.push_back({start, frames, n.bit});
         while (*s && (*s == ',' || *s <= ' ')) s++;
@@ -166,7 +166,7 @@ void applyScript(PadState& p) {
     for (const Poke& e : s_pokes)
         if (s_tick >= e.start && s_tick < e.start + e.frames) {
             if (e.addr) wr32(e.addr, e.value);
-            else if (g_vmWrite[(0x7FDE8254 - kVmStart) >> 12] && peekGuest32(0x7FDE8254) == 6) wr32(0x7FDE8258, e.value), wr32(0x7FDE825C, 0), wr32(0x7FDE8254, 3);
+            else xbox::g_traceFrame = true;
         }
     u32 down = 0;
     for (const Press& e : s_script)

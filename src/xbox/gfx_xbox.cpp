@@ -35,6 +35,7 @@ extern "C" {
 }
 
 namespace rt::xbox {
+bool g_traceFrame = false;
 void screenLog(bool on);
 }
 namespace rt::input {
@@ -107,6 +108,7 @@ inline bool set(u32& reg, u32 v) {
     reg = v;
     return true;
 }
+float s_plane[3] = {0.f, 0.f, 16777214.f};  // zfreeze: depth = [0] x + [1] y + [2], back buffer pixels (referencePlane)
 int s_shiftY = 0;    // screen rows below the EFB's (endFrame)
 u8 s_negative = 0;  // RcKey::negative
 inline u32 bits(u32 v, int at, int n) { return (v >> at) & ((1u << n) - 1); }
@@ -748,7 +750,11 @@ void flushState() {
         if (z != s_zControl) p = put(p, NV097_SET_ZMIN_MAX_CONTROL, s_zControl = z);
         p = constants(p, kCProj, 4);
         for (int r = 0; r < 3; r++)
-            for (int c = 0; c < 4; c++) p = putf(p, m[r][c] * s[r] + m[3][c] * o[r]);
+            for (int c = 0; c < 4; c++) m[r][c] = m[r][c] * s[r] + m[3][c] * o[r];
+        if (s_bp[0] & 0x80000)
+            for (int c = 0; c < 4; c++) m[2][c] = s_plane[0] * m[0][c] + s_plane[1] * m[1][c] + s_plane[2] * m[3][c];
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 4; c++) p = putf(p, m[r][c]);
         for (int c = 0; c < 4; c++) p = putf(p, m[3][c]);
         r2gpu_commit(p);
         s_dirty |= kDFog;
@@ -967,11 +973,107 @@ void flushState() {
     s_dirty = 0;
 }
 
+// --- depth from a reference triangle --------------------------------------------------------------
+// GenMode bit 19 (zfreeze): primitives get the depth of the plane of the last triangle drawn
+// without it, not their own. The game draws its skies so, after the ground: the reference is a
+// triangle at the far end drawn with everything culled, the only draws looked at here.
+bool s_lastCulled = false;                  // the draw before was such a triangle
+
+void referencePlane(const u8* p, u32 len, u32 vat, u32 n) {
+    if (n < 3) return;
+    const u32 size = (len - 3) / n, lo = s_sizer.vcdLo, A = s_sizer.vatA[vat], mode = (lo >> 9) & 3;
+    const u32 f = (A >> 1) & 7, comps = A & 1 ? 3 : 2;
+    const float k = 1.f / float(1u << ((A >> 4) & 31));
+    const float *pr = &s_xr[0x20].f, *vp = &s_xr[0x1A].f;
+    const bool ortho = s_xr[0x26].u & 1;
+    float x[3], y[3], z[3];
+    for (u32 v = 0; v < 3; v++) {
+        const u8* s = p + 3 + (n - 3 + v) * size;
+        const u32 row = lo & 1 ? s[0] & 63 : s_xr[0x18].u & 63;
+        s += __builtin_popcount(lo & 0x1FF);
+        if (mode > 1) s = physPtr(s_cp[0xA0] & 0x03FFFFFF, 1) + (mode == 2 ? s[0] : (s[0] << 8) | s[1]) * (s_cp[0xB0] & 0xFF);
+        float in[3] = {};
+        for (u32 i = 0; i < comps; i++) {
+            Word w;
+            switch (f) {
+            case 0: in[i] = float(s[i]) * k; break;
+            case 1: in[i] = float(s8(s[i])) * k; break;
+            case 2: in[i] = float(u16(bes16(s + 2 * i))) * k; break;
+            case 3: in[i] = float(bes16(s + 2 * i)) * k; break;
+            default: w.u = __builtin_bswap32(load32(s + 4 * i)), in[i] = w.f;
+            }
+        }
+        float e[3];
+        for (u32 r = 0; r < 3; r++) {
+            const Word* m = &s_xf[4 * ((row + r) & 63)];
+            e[r] = m[0].f * in[0] + m[1].f * in[1] + m[2].f * in[2] + m[3].f;
+        }
+        const float w = ortho ? 1.f : -e[2], q = ortho ? 1.f : e[2];
+        if (w == 0.f) return;
+        x[v] = ((pr[0] * e[0] + pr[1] * q) / w * vp[0] + vp[3] - s_bias) * s_scaleX;
+        y[v] = ((pr[2] * e[1] + pr[3] * q) / w * vp[1] + vp[4] - s_bias + s_shiftY) * s_scaleY;
+        z[v] = (pr[4] * e[2] + pr[5]) / w * vp[2] + vp[5];
+    }
+    const float dx1 = x[1] - x[0], dy1 = y[1] - y[0], dz1 = z[1] - z[0], dx2 = x[2] - x[0], dy2 = y[2] - y[0], dz2 = z[2] - z[0];
+    const float det = dx1 * dy2 - dx2 * dy1;
+    if (det == 0.f || !std::isfinite(det)) return;
+    float a = (dz1 * dy2 - dz2 * dy1) / det, b = (dx1 * dz2 - dx2 * dz1) / det, c = z[0] - a * x[0] - b * y[0];
+    if (std::fabs(a) * 640.f + std::fabs(b) * 480.f < 2.f) a = b = 0.f, c = std::min(z[0], 16777214.f);
+    if (a == s_plane[0] && b == s_plane[1] && c == s_plane[2]) return;
+    s_plane[0] = a, s_plane[1] = b, s_plane[2] = c;
+    s_dirty |= kDProj;
+}
+
+// --- one frame to the log ------------------------------------------------------------------------
+bool s_tracing = false;
+void traceDraw(const u8* p, u32 prim, u32 count) {
+    // the first vertices on the screen
+    static u32 tmp[4 * 32];
+    char t[400];
+    int len = snprintf(t, sizeof t, "p%u n%u rc%d ge%X z%X bl%X ac%X fog%X vp%.0f,%.0f", prim, count, int(std::find(s_rcs, s_rcs + s_rcCount, s_rc) - s_rcs), s_bp[0], s_bp[0x40], s_bp[0x41],
+                       s_bp[0xF3], bits(s_bp[0xF1], 21, 3), s_xr[0x1D].f, s_xr[0x1E].f);
+    const u32 savedNormal = s_lastNormal;
+    const float *pr = &s_xr[0x20].f, *vp = &s_xr[0x1A].f;
+    const bool ortho = s_xr[0x26].u & 1;
+    const u8* s = p + 3;
+    for (u32 v = 0; v < std::min(count, 3u); v++) {
+        u32* o = tmp;
+        s = convert(s, 1, o);
+        float in[3];
+        u32 pn = s_xr[0x18].u & 63;
+        if (s_loader.posShort) {
+            for (int i = 0; i < 3; i++) in[i] = float(((const s16*)tmp)[i]) * s_loader.posScale;
+            if (s_loader.pn) pn = tmp[1] >> 16;
+        } else {
+            memcpy(in, tmp, 12);
+            if (s_loader.pn) pn = tmp[3];
+        }
+        float e[3];
+        for (int r = 0; r < 3; r++) {
+            const Word* m = &s_xf[4 * (pn + r)];
+            e[r] = m[0].f * in[0] + m[1].f * in[1] + m[2].f * in[2] + m[3].f;
+        }
+        const float w = ortho ? 1.f : -e[2], cx = pr[0] * e[0] + pr[1] * (ortho ? 1.f : e[2]), cy = pr[2] * e[1] + pr[3] * (ortho ? 1.f : e[2]), cz = pr[4] * e[2] + pr[5];
+        len += snprintf(t + len, sizeof t - len, " (%.0f %.0f %.4f w%.1f)", cx / w * vp[0] + vp[3] - s_bias, cy / w * vp[1] + vp[4] - s_bias, (cz / w * vp[2] + vp[5]) / 16777216.f, w);
+    }
+    s_lastNormal = savedNormal;
+    logf("draw", "%s", t);
+}
+
 // --- drawing -----------------------------------------------------------------------------------------
 void draw(const u8* p, u32 len) {
     const u32 vat = p[0] & 7, prim = (p[0] >> 3) & 7, n = gxBe16(p + 1);
     if (!n || !(s_sizer.vcdLo >> 9 & 3)) return;
-    if (bits(s_bp[0], 14, 2) == 3 && prim < 5) return;  // everything culled
+    if (bits(s_bp[0], 14, 2) == 3 && prim < 5) {  // everything culled
+        if (!(s_bp[0] & 0x80000)) referencePlane(p, len, vat, n), s_lastCulled = true;
+        return;
+    }
+    if (!(s_bp[0] & 0x80000)) {
+        s_lastCulled = false;
+    } else if (!s_lastCulled) {
+        static bool logged = false;
+        if (!logged) logged = true, logf("gfx", "zfreeze after a triangle that was drawn: its plane is not taken");
+    }
     if (vat != s_vatIndex) s_vatIndex = vat, s_dirty |= kDFormat;
     if (s_dirty) {
         endBatch();
@@ -988,10 +1090,10 @@ void draw(const u8* p, u32 len) {
     else if (prim == 2) count -= count % 3;
     else if (prim == 5) count &= ~1u;
     if (count < kMin[prim]) return;
+    if (s_tracing) traceDraw(p, prim, count);
     const bool joins = prim <= 2 || prim == 5 || prim == 7;  // independent primitives: one batch
     if (s_open && (s_open != nv || !joins)) endBatch();
     const u8* s = p + 3;
-    (void)len;
     const u32 dw = s_loader.dwords;
     s_draws++;
     s_verts += count;
@@ -1071,6 +1173,7 @@ void endFrame() {
     s_dirty |= kDTex | kDScissor;
     if (s_shiftY != s_nextShiftY) s_shiftY = s_nextShiftY, s_dirty |= kDProj;
     s_frames++;
+    if (s_tracing = xbox::g_traceFrame) xbox::g_traceFrame = false, logf("draw", "frame");
     if (s_frames == 1) xbox::screenLog(false);
 }
 
@@ -1271,7 +1374,7 @@ void bp(u32 raw) {
     s_bp[reg] = v;
     switch (reg >> 4) {
     case 0x0:
-        if (reg == 0) s_dirty |= kDTev | kDPixel;
+        if (reg == 0) s_dirty |= kDTev | kDPixel | ((was ^ v) & 0x80000 ? kDProj : 0);
         break;
     case 0x2:
         if (reg <= 0x21) s_dirty |= kDScissor;
