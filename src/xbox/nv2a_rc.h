@@ -1,0 +1,43 @@
+// The GX texture environment (TEV) as NV2A register combiners (nv2a_rc.cpp).
+#pragma once
+#include "../runtime/ctx.h"
+
+namespace rt::nv {
+
+// The TEV registers a setup depends on. Compared bytewise: clear it before filling.
+struct RcKey {
+    u8 stages;       // 1..16
+    u8 fog;
+    u16 pad;
+    u32 color[16], alpha[16];  // BP 0xC0.., 0xC1..
+    u16 order[16];   // the stage's half of BP 0x28..: map, coordinate, enable, raster color
+    u16 konst[16];   // color selector | alpha selector << 5
+    u8 swap[4][4];   // the swap tables' channels
+};
+
+// Where a combiner stage's constant comes from
+enum : u8 {
+    kFacNone = 0,
+    kFacReg = 1,     // + 0..3: TEV register PREV, C0, C1, C2 (its color, or its alpha)
+    kFacKonst = 8,   // + the selector (5 bits)
+};
+
+struct RcProgram {
+    RcKey key;
+    u8 count;        // combiner stages
+    u8 units;        // textures
+    bool ras1;       // uses color channel 1
+    bool approximate;
+    struct {
+        u8 map, coord;
+    } unit[4];
+    u32 colorIn[8], colorOut[8], alphaIn[8], alphaOut[8];
+    struct {
+        u8 rgb, a;
+    } fac[8][2];
+    u32 final0, final1;
+};
+
+void rcGenerate(RcProgram& p);
+
+}  // namespace rt::nv

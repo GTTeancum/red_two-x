@@ -192,6 +192,9 @@ void initJb(HostFiber* f) {
     f->jb.sp() = (u64(f->hi) - 64) & ~15ull;
     f->jb.entry() = u64(&fiberEntry);
     f->jb.pc() = u64(&r2FiberTrampoline);
+#if defined(__i386__)
+    f->jb.pad[0] = 0x27F;  // the x87 control word: double precision, as main() sets it
+#endif
 }
 
 void loadAll(Ctx& c, u32 ctx) {

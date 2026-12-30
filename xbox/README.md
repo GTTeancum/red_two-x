@@ -5,8 +5,8 @@ A port of Red Two (Star Wars: Rogue Squadron II - Rogue Leader) to the original 
 64 MB of RAM, no upgrades.
 
 **Status: work in progress.** The game boots in XEMU: its own OS, threads, disc reads, the
-sound DSP and the GX command stream run. The NV2A renderer, controllers and sound output are
-being written (see "State" below).
+sound DSP and the GX command stream run, and the title scene draws. Speed, controllers and
+sound output are being worked on (see "State" below).
 
 As with the PC port, nothing of the game is included. You need your own disc image of Rogue
 Leader (USA, `GSWE64`, revision 0) as `.iso`, `.gcm` or `.ciso`: the build recompiles the game's
@@ -55,7 +55,7 @@ port: add `-device lpc47m157 -serial file:serial.log` to XEMU's command line.
 | Part | |
 | --- | --- |
 | Boot, threads, VM paging, disc, memory card | working in XEMU |
-| GX command stream (GP model) | working; rendering with NV2A in progress |
-| Controllers | in progress |
+| Rendering (GX on the NV2A) | the title scene draws in XEMU; texture memory and missing effects in progress |
+| Controllers | driver written (nxdk's USB stack), untested |
 | Sound (MusyX DSP emulation, AC97 output) | DSP runs; output in progress |
 | 720p | after the renderer, memory permitting |

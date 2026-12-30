@@ -1,20 +1,48 @@
-// The game's GX command stream on the original Xbox. First stage: a null renderer that takes
-// the stream (so the GP model, tokens and display copies run as on hardware) and counts frames;
-// the NV2A renderer (gx_nv2a.cpp) replaces it.
+// The game's GX command stream drawn by the original Xbox's GPU (NV2A).
+//
+// gx_fifo.cpp hands over the stream in runs of complete commands. This file keeps the registers
+// they set, notes what changed, and at a draw turns the changed parts into NV2A state: vertex
+// programs for the transform unit (nv2a_vp.cpp), register combiners for the TEV (nv2a_rc.cpp),
+// textures (nv2a_tex.cpp). Vertices go from the stream or the game's arrays into the push
+// buffer, byte-swapped and packed, and the GPU transforms them. Draws that follow each other
+// without a change in between become one batch.
+//
+// Frames: the game draws into the EFB and copies it to the frame buffer the TV shows, often in
+// two passes (top and bottom half) with the scissor box offset moving the picture. Here
+// everything is drawn at its place on the screen straight into the back buffer: a copy to the
+// screen costs nothing, and the last one of a frame flips the buffers.
+#include <hal/video.h>
+#include <xboxkrnl/xboxkrnl.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <string>
 
 #include "hw/gx_fifo.h"
+#include "nv2a_kit.h"
+#include "nv2a_rc.h"
+#include "nv2a_tex.h"
+#include "nv2a_vp.h"
 #include "platform_xbox.h"
 #include "runtime.h"
 #include "settings.h"
 
+extern "C" {
+#include <pbkit/nv_regs.h>
+}
+
 namespace rt::xbox {
 void screenLog(bool on);
+}
+namespace rt::input {
+void poll();
 }
 
 namespace rt {
 double frameRateHz() { return 60000.0 / 1001.0; }
 void presentPaced(bool) {}
+bool viLocateCopy(u32 dest, u32 strideBytes, u32& line, u32& lines);  // hw.cpp
 
 namespace pacing {
 u64 nextRetrace(u64 now, double hz) { return now + u64(double(kTbClock) / hz); }
@@ -23,17 +51,1308 @@ std::string perfText() { return ""; }
 }  // namespace pacing
 
 namespace gfx {
+using namespace nv;
 namespace {
+
+// --- the registers -----------------------------------------------------------------------------
+u32 s_bp[256];
+u32 s_bpMask = 0xFFFFFF;
+u32 s_cp[256];
+u32 s_tevReg[4][2], s_konst[4][2];  // BP 0xE0..0xE7: registers and constants (bit 23)
+union Word {
+    u32 u;
+    float f;
+};
+Word s_xf[0x680];        // matrices, normal matrices, post matrices, lights
+Word s_xr[0x60];         // XF registers 0x1000..
+GxSizer s_sizer;
+
+// what changed since the last draw
+enum : u32 {
+    kDProj = 1 << 0,     // projection or viewport
+    kDVp = 1 << 1,       // what selects the vertex program
+    kDFormat = 1 << 2,   // the vertex format
+    kDChan = 1 << 3,     // channel colors
+    kDLight = 1 << 4,    // lights
+    kDTev = 1 << 5,      // what selects the combiners
+    kDTevConst = 1 << 6, // TEV registers and constants
+    kDTex = 1 << 7,      // textures
+    kDPixel = 1 << 8,    // blending, depth, alpha test, culling
+    kDScissor = 1 << 9,
+    kDFog = 1 << 10,
+    kDMisc = 1 << 11,    // position scale, matrix rows
+    kDPost = 1 << 12,
+    kDMtx = 1 << 13,     // s_mtxDirty / s_nrmDirty
+    kDLine = 1 << 14,
+    kDAll = (1 << 15) - 1,
+};
+u32 s_dirty = kDAll;
+u64 s_mtxDirty = ~0ull;
+u32 s_nrmDirty = ~0u;
+
+inline bool set(u32& reg, u32 v) {
+    if (reg == v) return false;
+    reg = v;
+    return true;
+}
+inline u32 bits(u32 v, int at, int n) { return (v >> at) & ((1u << n) - 1); }
+
+// --- the screen --------------------------------------------------------------------------------
+int s_width = 640, s_height = 480;     // the back buffer
+float s_scaleX = 1.f, s_scaleY = 1.f;  // back buffer pixels a GX pixel
+int s_bias = 340;                      // the SDK's offset of screen coordinates (gx_bridge.cpp sdkBiasExtra)
+s32 s_boxX = 0, s_boxY = 0;            // the scissor box offset: screen = EFB + offset
+
 u64 s_frames = 0;
-u64 s_bytes = 0;
-void sink(const u8*, u32 len) { s_bytes += len; }
+bool s_ready = false;
+u32 s_frameFence = 0;
+bool s_topCopied = false;
+int s_doneTop = 0, s_doneBottom = 0;   // screen rows a finished pass of this frame holds
+int s_drawnTop = 0x7FFF, s_drawnBottom = -1;  // rows drawn to since they were cleared
+int s_clipTop = 0, s_clipBottom = 0;   // rows the current scissor lets through (back buffer pixels)
+u32 s_draws = 0, s_batches = 0, s_verts = 0;
+
+inline u32* put(u32* p, u32 method, u32 v) {
+    p[0] = R2_M(method, 1);
+    p[1] = v;
+    return p + 2;
+}
+inline u32* putf(u32* p, float v) {
+    memcpy(p, &v, 4);
+    return p + 1;
+}
+
+// --- batches -----------------------------------------------------------------------------------
+u32 s_open = 0;  // the NV2A primitive of the open batch, 0: none
+void endBatch() {
+    if (!s_open) return;
+    u32* p = r2gpu_reserve(2);
+    p = put(p, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_END);
+    r2gpu_commit(p);
+    s_open = 0;
+}
+
+// --- vertex programs ----------------------------------------------------------------------------
+constexpr int kVpMax = 96, kVpSlots = 136;
+VpProgram* s_vps[kVpMax];
+int s_vpCount = 0;
+VpProgram* s_vp = nullptr;
+int s_vpNext = 0;  // where the next program goes in the GPU's memory
+
+struct VertexFormat {
+    u32 stride = 0;       // dwords pushed a vertex
+    u32 fmt[16];          // NV097_SET_VERTEX_DATA_ARRAY_FORMAT
+};
+u32 s_lastFormat[16];
+
+void uploadVp(VpProgram* v) {
+    if (v->at < 0) {
+        const int n = v->length;
+        if (s_vpNext + n > kVpSlots) s_vpNext = 0;
+        for (int i = 0; i < s_vpCount; i++) {  // what lies there goes
+            VpProgram* o = s_vps[i];
+            if (o->at >= 0 && o->at < s_vpNext + n && s_vpNext < o->at + o->length) o->at = -1;
+        }
+        v->at = s16(s_vpNext);
+        s_vpNext += n;
+        u32* p = r2gpu_reserve(2 + n * 5);
+        p = put(p, NV097_SET_TRANSFORM_PROGRAM_LOAD, v->at);
+        for (int i = 0; i < n; i += 8) {
+            const int k = std::min(8, n - i);
+            *p++ = R2_M(NV097_SET_TRANSFORM_PROGRAM, 4 * k);
+            memcpy(p, v->code + 4 * i, 16 * k);
+            p += 4 * k;
+        }
+        r2gpu_commit(p);
+    }
+    u32* p = r2gpu_reserve(2);
+    p = put(p, NV097_SET_TRANSFORM_PROGRAM_START, v->at);
+    r2gpu_commit(p);
+}
+
+VpProgram* findVp(const VpKey& k) {
+    static u32 clock = 0;
+    for (int i = 0; i < s_vpCount; i++)
+        if (!memcmp(&s_vps[i]->key, &k, sizeof k)) {
+            if (i > 3) std::swap(s_vps[i], s_vps[i / 2]), i /= 2;  // (the busy ones to the front)
+            return s_vps[i];
+        }
+    VpProgram* v;
+    if (s_vpCount < kVpMax) v = s_vps[s_vpCount++] = new VpProgram;
+    else v = s_vps[kVpMax / 2 + clock++ % (kVpMax / 2)];
+    v->key = k;
+    v->at = -1;
+    vpGenerate(*v);
+    return v;
+}
+
+// constants [first, first + n): four floats each
+u32* constants(u32* p, u32 first, u32 n) {
+    p = put(p, NV097_SET_TRANSFORM_CONSTANT_LOAD, first);
+    *p++ = R2_M(NV097_SET_TRANSFORM_CONSTANT, 4 * n);
+    return p;
+}
+
+// --- register combiners ---------------------------------------------------------------------------
+constexpr int kRcMax = 128;
+RcProgram* s_rcs[kRcMax];
+int s_rcCount = 0;
+RcProgram* s_rc = nullptr;
+
+RcProgram* findRc(const RcKey& k) {
+    static u32 clock = 0;
+    for (int i = 0; i < s_rcCount; i++)
+        if (!memcmp(&s_rcs[i]->key, &k, sizeof k)) {
+            if (i > 3) std::swap(s_rcs[i], s_rcs[i / 2]), i /= 2;
+            return s_rcs[i];
+        }
+    RcProgram* r;
+    if (s_rcCount < kRcMax) r = s_rcs[s_rcCount++] = new RcProgram;
+    else r = s_rcs[kRcMax / 2 + clock++ % (kRcMax / 2)];
+    r->key = k;
+    rcGenerate(*r);
+    if (r->approximate) {
+        static int logs = 0;
+        if (logs++ < 24)
+            logf("gfx", "TEV setup drawn approximately: %u stages, %u units, %06X %06X | %06X %06X | %06X %06X, order %03X %03X %03X", k.stages,
+                 r->units, k.color[0], k.alpha[0], k.color[1], k.alpha[1], k.color[2], k.alpha[2], k.order[0], k.order[1], k.order[2]);
+    }
+    return r;
+}
+
+// --- vertices --------------------------------------------------------------------------------------
+// The conversion of a vertex, worked out when the format changes: one step an attribute
+enum Step : u8 {
+    sSkip,       // bytes of the stream that are not used
+    sPosS16, sPosS8, sPosU8, sPosF32, sPosU16,
+    sNrmS8, sNrmS16, sNrmF32,
+    sColor,
+    sTexS16, sTexS8, sTexU8, sTexU16, sTexF32,
+};
+struct Op {
+    Step step;
+    u8 count;     // components
+    u8 index;     // bytes of an index in the stream (0: direct)
+    u8 bytes;     // of the data
+    u8 color;     // color format
+    u8 array;     // CP array
+    float scale;  // for the ones sent as floats
+};
+struct Loader {
+    Op ops[12];
+    int count = 0;
+    u32 mtxBytes = 0;      // matrix index bytes at the start
+    bool pn = false;       // the first is the position matrix's
+    u8 texIdx[4];          // for units 0..3: byte of the texture matrix index, 0xFF none
+    bool texIdxUsed = false;
+    bool posShort = false;
+    u32 dwords = 0;        // written a vertex
+    u32 fmt[16];
+    float posScale = 1.f, texScale[4] = {1.f, 1.f, 1.f, 1.f};
+    bool normal = false;
+    u8 colors = 0;
+};
+Loader s_loader;
+const u8* s_array[12];     // host pointers of the vertex arrays
+u32 s_arrayStride[12];
+u32 s_vatIndex = 0;        // the vertex format the loader is for
+u8 s_texIn[4];             // GX texture coordinate sets the units read, by input slot
+int s_texInCount = 0;
+
+float fracScale(u32 frac) { return 1.f / float(1u << frac); }
+
+void buildLoader(u32 vat) {
+    const u32 lo = s_sizer.vcdLo, hi = s_sizer.vcdHi, A = s_sizer.vatA[vat], B = s_sizer.vatB[vat], C = s_sizer.vatC[vat];
+    Loader& L = s_loader;
+    L = Loader{};
+    for (u32& f : L.fmt) f = NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_F;
+    const auto attr = [&](int slot, u32 type, u32 size, u32 dwords) {
+        L.fmt[slot] = type | (size << 4);
+        L.dwords += dwords;
+    };
+    const auto add = [&](Step st, u32 mode, u32 bytes, u32 count, u32 array, float scale = 1.f, u32 color = 0) {
+        L.ops[L.count++] = {st, u8(count), u8(mode == 1 ? 0 : mode - 1), u8(bytes), u8(color), u8(array), scale};
+    };
+    L.pn = lo & 1;
+    memset(L.texIdx, 0xFF, sizeof L.texIdx);
+    u32 texMtxAt[8];
+    for (int i = 0; i < 9; i++)
+        if (lo >> i & 1) {
+            if (i) texMtxAt[i - 1] = L.mtxBytes;
+            L.mtxBytes++;
+        }
+    // position
+    {
+        const u32 mode = (lo >> 9) & 3, count = (A & 1) ? 3 : 2, f = (A >> 1) & 7, frac = (A >> 4) & 31;
+        if (mode) {
+            static const Step st[8] = {sPosU8, sPosS8, sPosU16, sPosS16, sPosF32, sPosF32, sPosF32, sPosF32};
+            static const u8 size[8] = {1, 1, 2, 2, 4, 4, 4, 4};
+            L.posShort = f == 0 || f == 1 || f == 3;
+            add(st[f], mode, size[f] * count, count, 0, f == 2 ? fracScale(frac) : 1.f);
+            L.posScale = L.posShort ? fracScale(frac) : 1.f;
+            if (L.posShort) attr(0, NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_S32K, 4, 2);
+            else {
+                attr(0, NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_F, 3, 3);
+                if (L.pn) attr(1, NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_S32K, 2, 1);
+            }
+        }
+    }
+    // normal (of a normal, binormal, tangent set: the normal)
+    if (const u32 mode = (lo >> 11) & 3) {
+        const u32 f = (A >> 10) & 7;
+        const bool nbt = (A >> 9) & 1, three = nbt && (A >> 31);
+        const Step st = f == 1 || f == 0 ? sNrmS8 : f == 4 ? sNrmF32 : sNrmS16;
+        const u32 size = f <= 1 ? 1 : f == 4 ? 4 : 2;
+        add(st, mode, size * 3, 3, 1);
+        L.normal = true;
+        attr(2, NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_CMP, 1, 1);
+        if (nbt) {
+            if (mode == 1) add(sSkip, 1, size * 6, 0, 1);
+            else if (three) add(sSkip, 1, 2 * (mode - 1), 0, 1);
+        }
+    }
+    for (u32 i = 0; i < 2; i++) {
+        const u32 mode = (lo >> (13 + 2 * i)) & 3;
+        if (!mode) continue;
+        const u32 f = (A >> (i ? 18 : 14)) & 7;
+        static const u8 size[8] = {2, 3, 4, 2, 3, 4, 0, 0};
+        add(sColor, mode, size[f], 4, 2 + i, 1.f, f);
+        L.colors |= u8(1 << i);
+        attr(3 + i, NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_UB_D3D, 4, 1);
+    }
+    const struct {
+        u32 count, fmt, frac;
+    } tex[8] = {
+        {(A >> 21) & 1, (A >> 22) & 7, (A >> 25) & 31}, {B & 1, (B >> 1) & 7, (B >> 4) & 31},
+        {(B >> 9) & 1, (B >> 10) & 7, (B >> 13) & 31},  {(B >> 18) & 1, (B >> 19) & 7, (B >> 22) & 31},
+        {(B >> 27) & 1, (B >> 28) & 7, C & 31},         {(C >> 5) & 1, (C >> 6) & 7, (C >> 9) & 31},
+        {(C >> 14) & 1, (C >> 15) & 7, (C >> 18) & 31}, {(C >> 23) & 1, (C >> 24) & 7, (C >> 27) & 31},
+    };
+    // the sets go out in the order of the stream: which input slot each is, is fixed by that
+    s_texInCount = 0;
+    u8 wanted = 0;
+    for (u32 u = 0; u < s_rc->units; u++) {
+        const u32 g = s_xr[0x40 + s_rc->unit[u].coord].u, type = (g >> 4) & 7, row = (g >> 7) & 31;
+        if (type <= 1 && row >= 5 && row < 13) wanted |= u8(1u << (row - 5));
+        if (s_rc->unit[u].coord < 8 && (lo >> (1 + s_rc->unit[u].coord) & 1)) {
+            L.texIdx[u] = u8(texMtxAt[s_rc->unit[u].coord]);
+            L.texIdxUsed = true;
+        }
+    }
+    for (u32 i = 0; i < 8; i++) {
+        const u32 mode = (hi >> (2 * i)) & 3;
+        if (!mode) continue;
+        static const u8 size[8] = {1, 1, 2, 2, 4, 4, 4, 4};
+        const u32 f = tex[i].fmt, count = tex[i].count ? 2 : 1, bytes = size[f] * count;
+        if (!(wanted >> i & 1) || s_texInCount == 4) {
+            add(sSkip, 1, mode == 1 ? bytes : mode - 1, 0, 4 + i);
+            continue;
+        }
+        static const Step st[8] = {sTexU8, sTexS8, sTexU16, sTexS16, sTexF32, sTexF32, sTexF32, sTexF32};
+        const int slot = s_texInCount++;
+        s_texIn[slot] = u8(i);
+        const float k = f < 4 ? fracScale(tex[i].frac) : 1.f;
+        add(st[f], mode, bytes, count, 4 + i, f == 2 ? k : 1.f);
+        L.texScale[slot] = f == 2 ? 1.f : k;
+        if (f == 2 || f >= 4) attr(9 + slot, NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_F, 2, 2);
+        else attr(9 + slot, NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_S32K, 2, 1);
+    }
+    if (L.texIdxUsed) attr(15, NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_S32K, 4, 2);
+    for (u32& f : L.fmt)
+        if (f >> 4) f |= (L.dwords * 4) << 8;
+    for (int i = 0; i < 12; i++) {
+        s_arrayStride[i] = s_cp[0xB0 + i] & 0xFF;
+        s_array[i] = physPtr(s_cp[0xA0 + i] & 0x03FFFFFF, 1);
+    }
+}
+
+inline u32 swap16x2(u32 v) { return ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu); }  // two big-endian halfwords
+inline u32 load32(const u8* p) {
+    u32 v;
+    memcpy(&v, p, 4);
+    return v;
+}
+inline u16 load16(const u8* p) {
+    u16 v;
+    memcpy(&v, p, 2);
+    return v;
+}
+inline s16 bes16(const u8* p) { return s16(__builtin_bswap16(load16(p))); }
+inline u32 pack3(int x, int y, int z) { return (u32(x) & 0x7FF) | ((u32(y) & 0x7FF) << 11) | (u32(z >> 1) << 22); }
+
+u32 colorOf(const u8* s, u32 f) {  // -> A8R8G8B8
+    switch (f) {
+    case 0: {
+        const u32 v = (s[0] << 8) | s[1], r = v >> 11, g = (v >> 5) & 63, b = v & 31;
+        return 0xFF000000u | ((r << 3 | r >> 2) << 16) | ((g << 2 | g >> 4) << 8) | (b << 3 | b >> 2);
+    }
+    case 1: case 2: return 0xFF000000u | (s[0] << 16) | (s[1] << 8) | s[2];
+    case 3: return (u32(s[1] & 15) * 17 << 24) | (u32(s[0] >> 4) * 17 << 16) | (u32(s[0] & 15) * 17 << 8) | (s[1] >> 4) * 17;
+    case 4: {
+        const u32 v = (u32(s[0]) << 16) | (s[1] << 8) | s[2];
+        const auto e = [](u32 c) { return c << 2 | c >> 4; };
+        return (e(v & 63) << 24) | (e(v >> 18) << 16) | (e((v >> 12) & 63) << 8) | e((v >> 6) & 63);
+    }
+    default: {
+        const u32 v = __builtin_bswap32(load32(s));  // RGBA
+        return (v >> 8) | (v << 24);
+    }
+    }
+}
+
+const u8* convert(const u8* s, u32 n, u32*& out) {
+    const Loader& L = s_loader;
+    u32* d = out;
+    for (u32 v = 0; v < n; v++) {
+        const u8* mtx = s;
+        s += L.mtxBytes;
+        const u32 pn = L.pn ? mtx[0] & 63 : 0;
+        for (int i = 0; i < L.count; i++) {
+            const Op& o = L.ops[i];
+            const u8* a;
+            if (!o.index) {
+                a = s;
+                s += o.bytes;
+            } else {
+                u32 x;
+                if (o.index == 1) x = *s++;
+                else x = (s[0] << 8) | s[1], s += 2;
+                a = s_array[o.array] + x * s_arrayStride[o.array];
+            }
+            switch (o.step) {
+            case sSkip: break;
+            case sPosS16:
+                *d++ = swap16x2(load32(a));
+                *d++ = (o.count == 3 ? __builtin_bswap16(load16(a + 4)) : 0u) | (pn << 16);
+                break;
+            case sPosS8:
+                *d++ = u32(u16(s8(a[0]))) | (u32(u16(s8(a[1]))) << 16);
+                *d++ = (o.count == 3 ? u32(u16(s8(a[2]))) : 0u) | (pn << 16);
+                break;
+            case sPosU8:
+                *d++ = a[0] | (u32(a[1]) << 16);
+                *d++ = (o.count == 3 ? a[2] : 0u) | (pn << 16);
+                break;
+            case sPosU16:
+                for (int k = 0; k < 3; k++) d = putf(d, k < o.count ? float(__builtin_bswap16(load16(a + 2 * k))) * o.scale : 0.f);
+                if (L.pn) *d++ = pn;
+                break;
+            case sPosF32:
+                d[0] = __builtin_bswap32(load32(a));
+                d[1] = __builtin_bswap32(load32(a + 4));
+                d[2] = o.count == 3 ? __builtin_bswap32(load32(a + 8)) : 0;
+                d += 3;
+                if (L.pn) *d++ = pn;
+                break;
+            case sNrmS8: *d++ = pack3(s8(a[0]) * 8, s8(a[1]) * 8, s8(a[2]) * 8); break;
+            case sNrmS16: *d++ = pack3(bes16(a) >> 5, bes16(a + 2) >> 5, bes16(a + 4) >> 5); break;
+            case sNrmF32: {
+                Word w[3];
+                for (int k = 0; k < 3; k++) w[k].u = __builtin_bswap32(load32(a + 4 * k));
+                const auto q = [](float f) { return int(std::clamp(f, -1.f, 1.f) * 1022.f); };
+                *d++ = pack3(q(w[0].f), q(w[1].f), q(w[2].f));
+                break;
+            }
+            case sColor: *d++ = colorOf(a, o.color); break;
+            case sTexS16: *d++ = o.count == 2 ? swap16x2(load32(a)) : u32(__builtin_bswap16(load16(a))); break;
+            case sTexS8: *d++ = u32(u16(s8(a[0]))) | (o.count == 2 ? u32(u16(s8(a[1]))) << 16 : 0); break;
+            case sTexU8: *d++ = a[0] | (o.count == 2 ? u32(a[1]) << 16 : 0); break;
+            case sTexU16:
+                d = putf(d, float(__builtin_bswap16(load16(a))) * o.scale);
+                d = putf(d, o.count == 2 ? float(__builtin_bswap16(load16(a + 2))) * o.scale : 0.f);
+                break;
+            case sTexF32:
+                d[0] = __builtin_bswap32(load32(a));
+                d[1] = o.count == 2 ? __builtin_bswap32(load32(a + 4)) : 0;
+                d += 2;
+                break;
+            }
+        }
+        if (L.texIdxUsed) {
+            const auto ix = [&](int u) { return L.texIdx[u] == 0xFF ? 60u : u32(mtx[L.texIdx[u]] & 63); };
+            *d++ = ix(0) | (ix(1) << 16);
+            *d++ = ix(2) | (ix(3) << 16);
+        }
+    }
+    out = d;
+    return s;
+}
+
+// --- state ----------------------------------------------------------------------------------------
+u32 matrixRow(u32 coord) {  // the texture matrix row of a coordinate (0x3C: identity)
+    return coord < 4 ? bits(s_xr[0x18].u, 6 + 6 * coord, 6) : bits(s_xr[0x19].u, 6 * (coord - 4), 6);
+}
+
+void bindTextures(VpKey& k);
+
+void selectPrograms() {
+    // the combiners first: they say which textures and coordinates are used
+    if (s_dirty & (kDTev | kDFog)) {
+        static RcKey k;
+        memset(&k, 0, sizeof k);
+        k.stages = u8(std::min(16u, bits(s_bp[0], 10, 4) + 1));
+        k.fog = bits(s_bp[0xF1], 21, 3) != 0;
+        for (u32 i = 0; i < k.stages; i++) {
+            k.color[i] = s_bp[0xC0 + 2 * i] & 0xFFFFFF;
+            k.alpha[i] = s_bp[0xC1 + 2 * i] & 0xFFFFFF;
+            k.order[i] = u16(bits(s_bp[0x28 + i / 2], i & 1 ? 12 : 0, 10));
+            k.konst[i] = u16(bits(s_bp[0xF6 + i / 2], i & 1 ? 14 : 4, 10));
+        }
+        for (u32 t = 0; t < 4; t++) {
+            const u32 rg = s_bp[0xF6 + 2 * t], ba = s_bp[0xF7 + 2 * t];
+            k.swap[t][0] = rg & 3, k.swap[t][1] = (rg >> 2) & 3, k.swap[t][2] = ba & 3, k.swap[t][3] = (ba >> 2) & 3;
+        }
+        RcProgram* r = findRc(k);
+        if (r != s_rc) {
+            s_rc = r;
+            s_dirty |= kDVp | kDFormat | kDTex | kDTevConst;
+            u32* p = r2gpu_reserve(64);
+            const u32 n = r->count;
+            *p++ = R2_M(NV097_SET_COMBINER_ALPHA_ICW, n);
+            memcpy(p, r->alphaIn, 4 * n), p += n;
+            *p++ = R2_M(NV097_SET_COMBINER_SPECULAR_FOG_CW0, 2);
+            *p++ = r->final0;
+            *p++ = r->final1;
+            *p++ = R2_M(NV097_SET_COMBINER_ALPHA_OCW, n);
+            memcpy(p, r->alphaOut, 4 * n), p += n;
+            *p++ = R2_M(NV097_SET_COMBINER_COLOR_ICW, n);
+            memcpy(p, r->colorIn, 4 * n), p += n;
+            *p++ = R2_M(NV097_SET_COMBINER_COLOR_OCW, n);
+            memcpy(p, r->colorOut, 4 * n), p += n;
+            p = put(p, NV097_SET_COMBINER_CONTROL, n | (1u << 8) | (1u << 12) | (1u << 16));
+            u32 modes = 0;
+            for (u32 u = 0; u < r->units; u++) modes |= 1u << (5 * u);  // 2D, projective
+            p = put(p, NV097_SET_SHADER_STAGE_PROGRAM, modes);
+            r2gpu_commit(p);
+        }
+        s_dirty &= ~kDTev;
+    }
+    if (s_dirty & kDFormat) {
+        const bool n = s_loader.normal, sh = s_loader.posShort, pn = s_loader.pn, ti = s_loader.texIdxUsed;
+        const u8 c = s_loader.colors;
+        buildLoader(s_vatIndex);
+        if (n != s_loader.normal || sh != s_loader.posShort || pn != s_loader.pn || c != s_loader.colors || ti != s_loader.texIdxUsed) s_dirty |= kDVp;
+        s_dirty |= kDMisc | kDVp;
+        if (memcmp(s_lastFormat, s_loader.fmt, sizeof s_lastFormat)) {
+            memcpy(s_lastFormat, s_loader.fmt, sizeof s_lastFormat);
+            u32* p = r2gpu_reserve(17);
+            *p++ = R2_M(NV097_SET_VERTEX_DATA_ARRAY_FORMAT, 16);
+            memcpy(p, s_loader.fmt, 64);
+            r2gpu_commit(p + 16);
+        }
+        s_dirty &= ~kDFormat;
+    }
+    if (s_dirty & (kDVp | kDTex)) {
+        static VpKey k;
+        memset(&k, 0, sizeof k);
+        const Loader& L = s_loader;
+        k.posShort = L.posShort;
+        k.mtxIdx = L.pn;
+        k.colors = L.colors;
+        k.numChans = u8(std::min(2u, s_xr[0x09].u & 7));
+        k.numUnits = s_rc->units;
+        k.fog = s_rc->key.fog;
+        bool lit = false;
+        for (u32 i = 0; i < k.numChans; i++) {
+            k.chan[i] = u16(s_xr[0x0E + i].u & 0x7FFF);
+            k.chan[2 + i] = u16(s_xr[0x10 + i].u & 0x7FFF);
+            for (const u32 c : {k.chan[i], k.chan[2 + i]})
+                if (c & 2) {
+                    lit = true;
+                    const u32 lights = ((c >> 2) & 15) | (((c >> 11) & 15) << 4);
+                    for (u32 l = 0; l < 8; l++)
+                        if (lights >> l & 1) {
+                            const Word* w = &s_xf[0x600 + 16 * l];
+                            k.lightFlags[l] = u8((w[4].f == 1.f && w[5].f == 0.f && w[6].f == 0.f ? 1 : 0) |
+                                                 (w[7].f == 1.f && w[8].f == 0.f && w[9].f == 0.f ? 2 : 0));
+                        }
+                }
+        }
+        k.normal = lit && L.normal;
+        for (u32 u = 0; u < k.numUnits; u++) {
+            VpKey::Unit& t = k.unit[u];
+            const u32 coord = s_rc->unit[u].coord, g = s_xr[0x40 + coord].u, type = bits(g, 4, 3), row = bits(g, 7, 5);
+            if (type == 2 || type == 3) {
+                t.type = u8(type);
+            } else {
+                t.src = u8(row);
+                t.proj = bits(g, 1, 1);
+                t.abc1 = bits(g, 2, 1);
+                for (int i = 0; i < s_texInCount; i++)
+                    if (row >= 5 && s_texIn[i] == row - 5) t.in = u8(i);
+                const u32 m = matrixRow(coord);
+                const bool perVertex = L.texIdx[u] != 0xFF;
+                if (perVertex) k.texMtxIdx |= u8(1u << u);
+                if (row == 1) k.normal = L.normal;
+                if (s_xr[0x12].u & 1) {
+                    const u32 pr = s_xr[0x50 + coord].u & 63;
+                    t.post = pr != 61;
+                }
+                if (m == 60 && !perVertex && !t.post && !t.proj && row >= 5) t.type = 4;
+            }
+        }
+        bindTextures(k);  // (whether a result is scaled depends on the texture)
+        if (!s_vp || memcmp(&s_vp->key, &k, sizeof k)) {
+            s_vp = findVp(k);
+            uploadVp(s_vp);
+        } else if (s_vp->at < 0) {
+            uploadVp(s_vp);
+        }
+        s_dirty |= kDMisc;
+        s_dirty &= ~(kDVp | kDTex);
+    }
+}
+
+Tex s_boundCopy[4];
+
+// The textures of the units, and what of them the vertex program has to know
+void bindTextures(VpKey& k) {
+    for (u32 u = 0; u < s_rc->units; u++) {
+        const u32 m = s_rc->unit[u].map, base = m < 4 ? 0x80 + m : 0xA0 + m - 4;
+        const u32 mode0 = s_bp[base], mode1 = s_bp[base + 4];
+        const u32 minF = bits(mode0, 5, 3);
+        const bool mips = minF & 3 && bits(mode1, 8, 8) > 0;
+        const u32 levels = mips ? (bits(mode1, 8, 8) + 15) / 16 + 1 : 1;
+        const Tex* t = texGet(s_bp[base + 8], s_bp[base + 20], s_bp[base + 24], levels);
+        u32* p = r2gpu_reserve(24);
+        const u32 at = 64 * u;
+        if (!t) {
+            s_boundCopy[u] = Tex{};
+            p = put(p, NV097_SET_TEXTURE_CONTROL0 + at, 0);
+            r2gpu_commit(p);
+            continue;
+        }
+        s_boundCopy[u] = *t;
+        k.unit[u].scaled = t->scaled || (k.unit[u].type == 4);
+        static const u8 wrapOf[4] = {3, 1, 2, 3};
+        u32 ws = wrapOf[mode0 & 3], wt = wrapOf[(mode0 >> 2) & 3];
+        if (t->linear) ws = wt = 3;
+        static const u8 minOf[8] = {1, 3, 5, 1, 2, 4, 6, 2};
+        const u32 mn = t->levels > 1 ? minOf[minF] : (minF >= 4 ? 2 : 1), mg = (mode0 & 0x10) ? 2 : 1;
+        const s32 bias = s8(bits(mode0, 9, 8));  // 1/32 levels
+        *p++ = R2_M(NV097_SET_TEXTURE_OFFSET + at, 2);
+        *p++ = t->offset;
+        *p++ = t->format;
+        *p++ = R2_M(NV097_SET_TEXTURE_ADDRESS + at, 4);
+        *p++ = ws | (wt << 8) | (3u << 16);
+        *p++ = NV097_SET_TEXTURE_CONTROL0_ENABLE | (u32(t->levels > 1 ? (t->levels - 1) << 8 : 0) << 6);
+        *p++ = t->pitchReg;
+        *p++ = (u32(bias * 8) & 0x1FFF) | 0x2000 | (mn << 16) | (mg << 24);
+        *p++ = R2_M(NV097_SET_TEXTURE_IMAGE_RECT + at, 2);
+        *p++ = t->rect;
+        *p++ = t->palette;
+        r2gpu_commit(p);
+    }
+}
+
+void flushMatrices() {
+    if (s_mtxDirty) {
+        for (int i = 0; i < 64;) {
+            if (!(s_mtxDirty >> i & 1)) {
+                i++;
+                continue;
+            }
+            int n = 1;
+            while (n < 8 && i + n < 64 && (s_mtxDirty >> (i + n) & 1)) n++;
+            u32* p = r2gpu_reserve(3 + 4 * n);
+            p = constants(p, kCMtx + i, n);
+            memcpy(p, &s_xf[4 * i], 16 * n);
+            r2gpu_commit(p + 4 * n);
+            i += n;
+        }
+        s_mtxDirty = 0;
+    }
+    if (s_nrmDirty) {
+        for (int i = 0; i < 32;) {
+            if (!(s_nrmDirty >> i & 1)) {
+                i++;
+                continue;
+            }
+            int n = 1;
+            while (n < 8 && i + n < 32 && (s_nrmDirty >> (i + n) & 1)) n++;
+            u32* p = r2gpu_reserve(3 + 4 * n);
+            p = constants(p, kCNrm + i, n);
+            for (int k = 0; k < n; k++, p += 4) memcpy(p, &s_xf[0x400 + 3 * (i + k)], 12), p[3] = 0;
+            r2gpu_commit(p);
+            i += n;
+        }
+        s_nrmDirty = 0;
+    }
+}
+
+float fogFloat(u32 v) {  // 1.8.11
+    Word w;
+    w.u = (bits(v, 19, 1) << 31) | (bits(v, 11, 8) << 23) | (bits(v, 0, 11) << 12);
+    return w.f;
+}
+
+void flushState() {
+    selectPrograms();
+    const u32 d = s_dirty;
+    if (d & kDMtx) flushMatrices();
+    if (d & kDProj) {
+        const float *pr = &s_xr[0x20].f, *vp = &s_xr[0x1A].f;
+        float m[4][4] = {};
+        const bool ortho = s_xr[0x26].u & 1;
+        m[0][0] = pr[0];
+        m[1][1] = pr[2];
+        m[2][2] = pr[4], m[2][3] = pr[5];
+        if (ortho) m[0][3] = pr[1], m[1][3] = pr[3], m[3][3] = 1.f;
+        else m[0][2] = pr[1], m[1][2] = pr[3], m[3][2] = -1.f;
+        // to pixels: x' = x scale + w origin
+        const float s[3] = {vp[0] * s_scaleX, vp[1] * s_scaleY, vp[2]};
+        const float o[3] = {(vp[3] - s_bias) * s_scaleX, (vp[4] - s_bias) * s_scaleY, vp[5]};
+        u32* p = r2gpu_reserve(3 + 16);
+        p = constants(p, kCProj, 4);
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 4; c++) p = putf(p, m[r][c] * s[r] + m[3][c] * o[r]);
+        for (int c = 0; c < 4; c++) p = putf(p, m[3][c]);
+        r2gpu_commit(p);
+        s_dirty |= kDFog;
+    }
+    if (d & kDMisc) {
+        u32* p = r2gpu_reserve(3 + 4 + 3 + 4 + 3 + 16);
+        p = constants(p, kCMisc, 1);
+        p = putf(p, s_loader.posScale);
+        p = putf(p, float(s_xr[0x18].u & 63));
+        p = putf(p, 1.f);
+        p = putf(p, 1.f);
+        p = constants(p, kCTexIn, 1);
+        for (float f : s_loader.texScale) p = putf(p, f);
+        if (s_rc->units) {
+            p = constants(p, kCUnit, s_rc->units);
+            for (u32 u = 0; u < s_rc->units; u++) {
+                const VpKey::Unit& t = s_vp->key.unit[u];
+                const float in = t.type == 4 ? s_loader.texScale[t.in] : 1.f;
+                p = putf(p, s_boundCopy[u].su * in);
+                p = putf(p, s_boundCopy[u].sv * in);
+                p = putf(p, float(matrixRow(s_rc->unit[u].coord)));
+                p = putf(p, 1.f);
+            }
+        }
+        r2gpu_commit(p);
+        for (u32 u = 0; u < s_rc->units; u++)
+            if (s_vp->key.unit[u].post) s_dirty |= kDPost;
+    }
+    if (s_dirty & kDPost) {
+        for (u32 u = 0; u < s_rc->units; u++) {
+            if (!s_vp->key.unit[u].post) continue;
+            const u32 row = s_xr[0x50 + s_rc->unit[u].coord].u & 63;
+            u32* p = r2gpu_reserve(3 + 12);
+            p = constants(p, kCPost + 3 * u, 3);
+            for (u32 r = 0; r < 3; r++, p += 4) memcpy(p, &s_xf[0x500 + 4 * ((row + r) & 63)], 16);
+            r2gpu_commit(p);
+        }
+    }
+    if (d & kDChan) {
+        u32* p = r2gpu_reserve(3 + 16);
+        p = constants(p, kCMat, 4);
+        for (const u32 reg : {0x0C, 0x0D, 0x0A, 0x0B}) {
+            const u32 c = s_xr[reg].u;
+            for (int sh = 24; sh >= 0; sh -= 8) p = putf(p, float((c >> sh) & 255) * (1.f / 255.f));
+        }
+        r2gpu_commit(p);
+    }
+    if (d & kDLight) {
+        for (u32 l = 0; l < 8; l++) {
+            const Word* w = &s_xf[0x600 + 16 * l];
+            u32* p = r2gpu_reserve(3 + 20);
+            p = constants(p, kCLight + 5 * l, 5);
+            p = putf(p, w[10].f), p = putf(p, w[11].f), p = putf(p, w[12].f), p = putf(p, 1.f);
+            p = putf(p, w[13].f), p = putf(p, w[14].f), p = putf(p, w[15].f), p = putf(p, 0.f);
+            for (int sh = 24; sh >= 0; sh -= 8) p = putf(p, float((w[3].u >> sh) & 255) * (1.f / 255.f));
+            p = putf(p, w[4].f), p = putf(p, w[5].f), p = putf(p, w[6].f), p = putf(p, 0.f);
+            p = putf(p, w[7].f), p = putf(p, w[8].f), p = putf(p, w[9].f), p = putf(p, 0.f);
+            r2gpu_commit(p);
+        }
+    }
+    if (s_dirty & kDFog) {
+        const u32 type = bits(s_bp[0xF1], 21, 3);
+        u32* p = r2gpu_reserve(24);
+        p = put(p, NV097_SET_FOG_ENABLE, type != 0);
+        if (type) {
+            // GX: depth a / (b - z) - c for perspective, a z - c for orthographic views, from the
+            // screen's depth. With w = -z in eye space and the projection's p4, p5 that is a line
+            // in w (perspective): z = far (1) at p4..; worked out at w and 2 w.
+            const u32 shift = s_bp[0xF0] & 31;
+            const bool orthoFog = bits(s_bp[0xF1], 20, 1);
+            const float a = fogFloat(s_bp[0xEE]), c = fogFloat(s_bp[0xF1]);
+            const float b = float(s_bp[0xEF] & 0xFFFFFF) / 8388638.f * std::ldexp(1.f, int(shift) - 1);
+            const float *pr = &s_xr[0x20].f, *vp = &s_xr[0x1A].f;
+            float k = 0.f, o = 0.f;
+            if (!orthoFog && !(s_xr[0x26].u & 1)) {
+                // z(w) / 2^24 = (vp5 - vp2 p4 + vp2 p5 / w) / 2^24
+                const float sc = 1.f / 16777216.f, A = std::ldexp(a, int(shift));
+                const auto at = [&](float w) {
+                    const float z = (vp[5] - vp[2] * pr[4] + vp[2] * pr[5] / w) * sc, den = b - z;
+                    return den > 1e-9f ? A / den : 1.f;
+                };
+                const float zn = pr[4] != 0.f || pr[5] != 0.f ? std::fabs(pr[5] / (pr[4] + 1.f)) : 1.f;  // the near distance
+                const float w1 = std::max(1e-3f, zn) * 4.f, w2 = w1 * 16.f, f1 = at(w1), f2 = at(w2);
+                k = (f2 - f1) / (w2 - w1);
+                o = f1 - k * w1;
+            }
+            const u32 col = s_bp[0xF2];
+            p = put(p, NV097_SET_FOG_COLOR, 0xFF000000u | bits(col, 16, 8) | (bits(col, 8, 8) << 8) | (bits(col, 0, 8) << 16));
+            // types: 2 linear, 4 exp, 5 exp2, 6 reverse exp, 7 reverse exp2 (these two as linear)
+            p = put(p, NV097_SET_FOG_MODE, type == 4 ? NV097_SET_FOG_MODE_V_EXP : type == 5 ? NV097_SET_FOG_MODE_V_EXP2 : NV097_SET_FOG_MODE_V_LINEAR);
+            *p++ = R2_M(NV097_SET_FOG_PARAMS, 3);
+            p = putf(p, type == 4 || type == 5 ? 1.5f : 2.f);
+            p = putf(p, type == 4 || type == 5 ? -0.5f : -1.f);
+            p = putf(p, 0.f);
+            p = constants(p, kCFog, 1);
+            p = putf(p, k), p = putf(p, o - c), p = putf(p, 0.f), p = putf(p, 0.f);
+        }
+        r2gpu_commit(p);
+    }
+    if (d & kDTevConst) {
+        const auto part = [](u32 v, int at) { return u32(std::clamp(s32(v << (21 - at)) >> 21, 0, 255)); };  // 11 bits, signed
+        const auto rgbOf = [&](u32 f) -> u32 {
+            if (f >= kFacKonst) {
+                const u32 sel = f - kFacKonst;
+                if (sel < 8) return (255 * (8 - sel) / 8) * 0x010101u;
+                if (sel < 12) return 0;
+                const u32 *c = s_konst[sel & 3], r = c[0] & 255, a = bits(c[0], 12, 8), g = bits(c[1], 12, 8), b = c[1] & 255;
+                switch (sel >> 2) {
+                case 3: return (r << 16) | (g << 8) | b;
+                case 4: return r * 0x010101u;
+                case 5: return g * 0x010101u;
+                case 6: return b * 0x010101u;
+                default: return a * 0x010101u;
+                }
+            }
+            if (!f) return 0;
+            const u32* c = s_tevReg[f - kFacReg];
+            return (part(c[0], 0) << 16) | (part(c[1], 12) << 8) | part(c[1], 0);
+        };
+        const auto alphaOf = [&](u32 f) -> u32 {
+            if (f >= kFacKonst) return rgbOf(f) & 255;  // (a color constant's selectors repeat one component)
+            return f ? part(s_tevReg[f - kFacReg][0], 12) : 0;
+        };
+        const u32 n = s_rc->count;
+        u32* p = r2gpu_reserve(18);
+        for (int k = 0; k < 2; k++) {
+            *p++ = R2_M(k ? NV097_SET_COMBINER_FACTOR1 : NV097_SET_COMBINER_FACTOR0, n);
+            for (u32 i = 0; i < n; i++) *p++ = (alphaOf(s_rc->fac[i][k].a) << 24) | rgbOf(s_rc->fac[i][k].rgb);
+        }
+        r2gpu_commit(p);
+    }
+    if (d & kDPixel) {
+        u32* p = r2gpu_reserve(48);
+        // depth
+        const u32 z = s_bp[0x40];
+        const bool zOn = z & 1;
+        p = put(p, NV097_SET_DEPTH_TEST_ENABLE, zOn);
+        p = put(p, NV097_SET_DEPTH_FUNC, 0x200 + bits(z, 1, 3));
+        p = put(p, NV097_SET_DEPTH_MASK, zOn && (z & 0x10));
+        // blending
+        const u32 b = s_bp[0x41];
+        const bool hasAlpha = (s_bp[0x43] & 7) == 1;
+        const bool subtract = b & 0x800, blend = b & 1, logic = !blend && !subtract && (b & 2);
+        static const u16 src[8] = {0, 1, 0x306, 0x307, 0x302, 0x303, 0x304, 0x305};
+        static const u16 dst[8] = {0, 1, 0x300, 0x301, 0x302, 0x303, 0x304, 0x305};
+        u32 sf = src[bits(b, 8, 3)], df = dst[bits(b, 5, 3)];
+        if (!hasAlpha) {  // no alpha in the EFB: it reads 1
+            if (sf == 0x304) sf = 1;
+            if (sf == 0x305) sf = 0;
+            if (df == 0x304) df = 1;
+            if (df == 0x305) df = 0;
+        }
+        if (subtract) sf = df = 1;
+        p = put(p, NV097_SET_BLEND_ENABLE, blend || subtract);
+        if (blend || subtract) {
+            *p++ = R2_M(NV097_SET_BLEND_FUNC_SFACTOR, 2);
+            *p++ = sf;
+            *p++ = df;
+            p = put(p, NV097_SET_BLEND_EQUATION, subtract ? NV097_SET_BLEND_EQUATION_V_FUNC_REVERSE_SUBTRACT : NV097_SET_BLEND_EQUATION_V_FUNC_ADD);
+        }
+        *p++ = R2_M(NV097_SET_LOGIC_OP_ENABLE, 2);
+        *p++ = logic;
+        *p++ = 0x1500 + bits(b, 12, 4);
+        p = put(p, NV097_SET_COLOR_MASK, (b & 8 ? 0x00010101u : 0) | (b & 0x10 && hasAlpha ? 0x01000000u : 0));
+        // alpha test: one comparison here, two in GX
+        const u32 ac = s_bp[0xF3];
+        u32 f0 = bits(ac, 16, 3), f1 = bits(ac, 19, 3), r0 = ac & 255, r1 = bits(ac, 8, 8);
+        const u32 op = bits(ac, 22, 2);
+        if (op == 0 ? f0 == 7 : f0 == 0) f0 = f1, r0 = r1;
+        else if (op == 1 && f1 == 7) f0 = 7;
+        else if (op == 0 && f1 == 0) f0 = 0;
+        p = put(p, NV097_SET_ALPHA_TEST_ENABLE, f0 != 7);
+        *p++ = R2_M(NV097_SET_ALPHA_FUNC, 2);
+        *p++ = 0x200 + f0;
+        *p++ = r0;
+        // culling (the hardware's field has front and back the other way round)
+        const u32 cull = bits(s_bp[0], 14, 2);
+        p = put(p, NV097_SET_CULL_FACE_ENABLE, cull != 0);
+        if (cull) p = put(p, NV097_SET_CULL_FACE, cull == 1 ? NV097_SET_CULL_FACE_V_BACK : cull == 2 ? NV097_SET_CULL_FACE_V_FRONT : NV097_SET_CULL_FACE_V_FRONT_AND_BACK);
+        r2gpu_commit(p);
+    }
+    if (d & kDScissor) {
+        const u32 s0 = s_bp[0x20], s1 = s_bp[0x21];
+        const int x0 = int(bits(s0, 12, 11)) - s_bias, y0 = int(bits(s0, 0, 11)) - s_bias;
+        const int x1 = int(bits(s1, 12, 11)) - s_bias + 1, y1 = int(bits(s1, 0, 11)) - s_bias + 1;
+        int l = std::clamp(int(x0 * s_scaleX), 0, s_width), r = std::clamp(int(x1 * s_scaleX), 0, s_width);
+        int t = std::clamp(int(y0 * s_scaleY), 0, s_height), b = std::clamp(int(y1 * s_scaleY), 0, s_height);
+        if (s_doneBottom > s_doneTop) {  // rows a finished pass holds stay as they are
+            if (t >= s_doneTop && t < s_doneBottom) t = s_doneBottom;
+            if (b > s_doneTop && b <= s_doneBottom) b = s_doneTop;
+        }
+        if (r <= l || b <= t) l = t = 0, r = b = 0;
+        s_clipTop = t, s_clipBottom = b;
+        u32* p = r2gpu_reserve(18);
+        const u32 h = r ? (u32(r - 1) << 16) | l : 0, v = b ? (u32(b - 1) << 16) | t : 0;
+        *p++ = R2_M(NV097_SET_WINDOW_CLIP_HORIZONTAL, 8);
+        for (int i = 0; i < 8; i++) *p++ = h;
+        *p++ = R2_M(NV097_SET_WINDOW_CLIP_VERTICAL, 8);
+        for (int i = 0; i < 8; i++) *p++ = v;
+        r2gpu_commit(p);
+    }
+    if (d & kDLine) {
+        const u32 v = s_bp[0x22];
+        u32* p = r2gpu_reserve(4);
+        p = put(p, NV097_SET_LINE_WIDTH, std::max(4u, u32(float(v & 255) * (8.f / 6.f) * s_scaleY)));
+        p = put(p, NV097_SET_POINT_SIZE, std::max(4u, u32(float(bits(v, 8, 8)) * (8.f / 6.f) * s_scaleY)));
+        r2gpu_commit(p);
+    }
+    s_dirty = 0;
+}
+
+// --- drawing -----------------------------------------------------------------------------------------
+void draw(const u8* p, u32 len) {
+    const u32 vat = p[0] & 7, prim = (p[0] >> 3) & 7, n = gxBe16(p + 1);
+    if (!n || !(s_sizer.vcdLo >> 9 & 3)) return;
+    if (bits(s_bp[0], 14, 2) == 3 && prim < 5) return;  // everything culled
+    if (vat != s_vatIndex) s_vatIndex = vat, s_dirty |= kDFormat;
+    if (s_dirty) {
+        endBatch();
+        flushState();
+    }
+    if (s_clipBottom <= s_clipTop) return;
+    s_drawnTop = std::min(s_drawnTop, s_clipTop);
+    s_drawnBottom = std::max(s_drawnBottom, s_clipBottom);
+    static const u8 kPrim[8] = {8, 8, 5, 6, 7, 2, 4, 1};  // quads, -, triangles, strip, fan, lines, line strip, points
+    static const u8 kMin[8] = {4, 4, 3, 3, 3, 2, 2, 1};
+    const u32 nv = kPrim[prim];
+    u32 count = n;
+    if (prim < 2) count &= ~3u;
+    else if (prim == 2) count -= count % 3;
+    else if (prim == 5) count &= ~1u;
+    if (count < kMin[prim]) return;
+    const bool joins = prim <= 2 || prim == 5 || prim == 7;  // independent primitives: one batch
+    if (s_open && (s_open != nv || !joins)) endBatch();
+    const u8* s = p + 3;
+    (void)len;
+    const u32 dw = s_loader.dwords;
+    s_draws++;
+    s_verts += count;
+    if (!s_open) {
+        u32* o = r2gpu_reserve(2);
+        o = put(o, NV097_SET_BEGIN_END, nv);
+        r2gpu_commit(o);
+        s_open = nv;
+        s_batches++;
+    }
+    while (count) {
+        const u32 k = std::min(count, 2040 / dw);
+        u32* o = r2gpu_reserve(1 + k * dw);
+        *o++ = R2_MN(NV097_INLINE_ARRAY, k * dw);
+        s = convert(s, k, o);
+        r2gpu_commit(o);
+        count -= k;
+    }
+    if (!joins) endBatch();
+}
+
+// --- frames and copies ----------------------------------------------------------------------------
+void setTarget() {
+    u32* p = r2gpu_reserve(16);
+    *p++ = R2_M(NV097_SET_SURFACE_CLIP_HORIZONTAL, 6);
+    *p++ = u32(s_width) << 16;
+    *p++ = u32(s_height) << 16;
+    *p++ = (NV097_SET_SURFACE_FORMAT_TYPE_PITCH << 8) | (NV097_SET_SURFACE_FORMAT_ZETA_Z24S8 << 4) |
+           (r2gpu_cfg.bytesPerPixel == 4 ? NV097_SET_SURFACE_FORMAT_COLOR_LE_A8R8G8B8 : NV097_SET_SURFACE_FORMAT_COLOR_LE_R5G6B5);
+    *p++ = r2gpu_colorPitch | (r2gpu_zetaPitch << 16);
+    *p++ = r2gpu_backBuffer();
+    *p++ = r2gpu_zetaBuffer();
+    r2gpu_commit(p);
+}
+
+// back buffer pixels [x0, x1) x [y0, y1)
+void clearRect(int x0, int y0, int x1, int y1, u32 what, u32 argb, u32 z) {
+    x0 = std::max(x0, 0), y0 = std::max(y0, 0), x1 = std::min(x1, s_width), y1 = std::min(y1, s_height);
+    if (x1 <= x0 || y1 <= y0 || !what) return;
+    endBatch();
+    u32* p = r2gpu_reserve(10);
+    *p++ = R2_M(NV097_SET_CLEAR_RECT_HORIZONTAL, 2);
+    *p++ = (u32(x1 - 1) << 16) | x0;
+    *p++ = (u32(y1 - 1) << 16) | y0;
+    *p++ = R2_M(NV097_SET_ZSTENCIL_CLEAR_VALUE, 3);
+    *p++ = z << 8;
+    *p++ = r2gpu_cfg.bytesPerPixel == 4 ? argb : ((argb >> 8) & 0xF800) | ((argb >> 5) & 0x7E0) | ((argb >> 3) & 31);
+    *p++ = what;
+    r2gpu_commit(p);
+}
+u32 clearColor() { return (bits(s_bp[0x4F], 8, 8) << 24) | ((s_bp[0x4F] & 255) << 16) | (bits(s_bp[0x50], 8, 8) << 8) | (s_bp[0x50] & 255); }
+constexpr u32 kClearColor = 0xF0, kClearDepth = 0x03;
+// what a copy's clear clears: what the pixel engine may write
+u32 clearMask() { return (s_bp[0x41] & 8 ? 0x70 : 0) | (s_bp[0x41] & 0x10 ? 0x80 : 0) | (s_bp[0x40] & 0x10 ? kClearDepth : 0); }
+
+int s_shownTop = 0, s_shownBottom = 480;  // screen rows the frame's copies show
+
+void endFrame() {
+    endBatch();
+    // what the game drew outside the picture it copies is not seen
+    clearRect(0, 0, s_width, s_shownTop, 0x70, 0, 0);
+    clearRect(0, s_shownBottom, s_width, s_height, 0x70, 0, 0);
+    const u32 fence = r2gpu_fence();
+    r2gpu_flip();
+    texFrameEnd(fence);
+    r2gpu_wait(s_frameFence);  // the CPU works at most a frame ahead
+    s_frameFence = fence;
+    setTarget();
+    clearRect(0, 0, s_width, s_height, kClearColor | kClearDepth, clearColor(), s_bp[0x51] & 0xFFFFFF);
+    s_drawnTop = 0x7FFF, s_drawnBottom = -1;
+    s_doneTop = s_doneBottom = 0;
+    s_topCopied = false;
+    s_shownTop = s_height, s_shownBottom = 0;
+    s_dirty |= kDTex | kDScissor;
+    s_frames++;
+    if (s_frames == 1) xbox::screenLog(false);
+}
+
+// A rectangle of the back buffer into a texture, as the EFB copy hardware converts it
+void copyToTexture(u32 v, int x0, int y0, u32 w, u32 h) {
+    const bool half = v & 0x200;
+    const u32 dw = half ? (w + 1) / 2 : w, dh = half ? (h + 1) / 2 : h;
+    const u32 f = bits(v, 4, 3) | (bits(v, 3, 1) << 3);
+    const bool intensity = bits(v, 15, 2) == 3, depth = (s_bp[0x43] & 7) == 3;
+    static u32 logs = 0;
+    if (logs < 40 && ++logs)
+        logf("gfx", "EFB copy %d,%d %ux%u%s format %u%s%s -> %08X", x0, y0, w, h, half ? " halved" : "", f, intensity ? " intensity" : "",
+             depth ? " depth" : "", s_bp[0x4B] << 5);
+    if (depth) return;
+    // which GX texture format the game will read it as (for its size in memory)
+    static const u8 kFormat[16] = {0, 1, 2, 3, 4, 5, 6, 1, 1, 1, 1, 3, 3, 0, 0, 0};
+    const Tex* t = texCopyTarget((s_bp[0x4B] & 0xFFFFFF) << 5, dw, dh, 32, kFormat[f], dw, dh);
+    if (!t) return;
+    endBatch();
+    const bool hasAlpha = (s_bp[0x43] & 7) == 1;
+    // red, green, blue weights when one component goes everywhere
+    u32 weights = 0;
+    bool alphaAll = false, keepAlpha = false;
+    if (intensity) weights = 0x428119, keepAlpha = f == 2 || f == 3;
+    else if (f == 0 || f == 1 || f == 8) weights = 0xFF0000;
+    else if (f == 2 || f == 3) weights = 0xFF0000, keepAlpha = true;
+    else if (f == 7) alphaAll = true;
+    else if (f == 9) weights = 0x00FF00;
+    else if (f == 10) weights = 0x0000FF;
+    static u32 code[4 * 8];
+    static int codeLength = 0;
+    if (!codeLength) codeLength = vpCopyProgram(code);
+
+    u32* p = r2gpu_reserve(200);
+    p = put(p, NV097_WAIT_FOR_IDLE, 0);
+    *p++ = R2_M(NV097_SET_SURFACE_CLIP_HORIZONTAL, 6);
+    *p++ = dw << 16;
+    *p++ = dh << 16;
+    *p++ = (NV097_SET_SURFACE_FORMAT_TYPE_PITCH << 8) | (NV097_SET_SURFACE_FORMAT_ZETA_Z24S8 << 4) | NV097_SET_SURFACE_FORMAT_COLOR_LE_A8R8G8B8;
+    *p++ = (t->pitchReg >> 16) | (r2gpu_zetaPitch << 16);
+    *p++ = t->offset;
+    *p++ = r2gpu_zetaBuffer();
+    p = put(p, NV097_SET_DEPTH_TEST_ENABLE, 0);
+    p = put(p, NV097_SET_DEPTH_MASK, 0);
+    p = put(p, NV097_SET_BLEND_ENABLE, 0);
+    p = put(p, NV097_SET_LOGIC_OP_ENABLE, 0);
+    p = put(p, NV097_SET_ALPHA_TEST_ENABLE, 0);
+    p = put(p, NV097_SET_CULL_FACE_ENABLE, 0);
+    p = put(p, NV097_SET_FOG_ENABLE, 0);
+    p = put(p, NV097_SET_COLOR_MASK, 0x01010101);
+    *p++ = R2_M(NV097_SET_WINDOW_CLIP_HORIZONTAL, 8);
+    for (int i = 0; i < 8; i++) *p++ = (dw - 1) << 16;
+    *p++ = R2_M(NV097_SET_WINDOW_CLIP_VERTICAL, 8);
+    for (int i = 0; i < 8; i++) *p++ = (dh - 1) << 16;
+    // the back buffer as texture 0
+    *p++ = R2_M(NV097_SET_TEXTURE_OFFSET, 2);
+    *p++ = r2gpu_backBuffer();
+    *p++ = 1u | (1u << 3) | (2u << 4) | ((r2gpu_cfg.bytesPerPixel == 4 ? 0x12u : 0x11u) << 8) | (1u << 16);
+    *p++ = R2_M(NV097_SET_TEXTURE_ADDRESS, 4);
+    *p++ = 0x00030303;
+    *p++ = NV097_SET_TEXTURE_CONTROL0_ENABLE;
+    *p++ = r2gpu_colorPitch << 16;
+    *p++ = 0x2000 | (2u << 16) | (2u << 24);
+    *p++ = R2_M(NV097_SET_TEXTURE_IMAGE_RECT, 2);
+    *p++ = (u32(s_width) << 16) | s_height;
+    *p++ = 0;
+    // combiners
+    p = put(p, NV097_SET_SHADER_STAGE_PROGRAM, 1);
+    if (weights) {
+        // dot product with the weights, then to all of it (alpha from its blue)
+        *p++ = R2_M(NV097_SET_COMBINER_ALPHA_ICW, 2);
+        *p++ = 0x10101010;
+        *p++ = keepAlpha && hasAlpha ? 0x18301010 : keepAlpha ? 0x30301010 : 0x0C301010;
+        *p++ = R2_M(NV097_SET_COMBINER_ALPHA_OCW, 2);
+        *p++ = 0;
+        *p++ = 0xC00;
+        *p++ = R2_M(NV097_SET_COMBINER_COLOR_ICW, 2);
+        *p++ = 0x08010000;
+        *p++ = 0x0C200000;
+        *p++ = R2_M(NV097_SET_COMBINER_COLOR_OCW, 2);
+        *p++ = (1u << 13) | (0xCu << 4);  // A . B to R0
+        *p++ = 0xC00;
+        p = put(p, NV097_SET_COMBINER_FACTOR0, weights);
+        p = put(p, NV097_SET_COMBINER_CONTROL, 2 | (1u << 12) | (1u << 16));
+    } else {
+        *p++ = R2_M(NV097_SET_COMBINER_ALPHA_ICW, 1);
+        *p++ = hasAlpha || alphaAll ? 0x18301010 : 0x30301010;
+        p = put(p, NV097_SET_COMBINER_ALPHA_OCW, 0xC00);
+        p = put(p, NV097_SET_COMBINER_COLOR_ICW, alphaAll ? 0x18200000 : 0x08200000);
+        p = put(p, NV097_SET_COMBINER_COLOR_OCW, 0xC00);
+        p = put(p, NV097_SET_COMBINER_CONTROL, 1 | (1u << 12) | (1u << 16));
+    }
+    *p++ = R2_M(NV097_SET_COMBINER_SPECULAR_FOG_CW0, 2);
+    *p++ = 0x0000000C;
+    *p++ = 0x00001C80;
+    // vertex program: at the end of the program memory
+    const u32 slot = kVpSlots - codeLength;
+    for (int i = 0; i < s_vpCount; i++)
+        if (s_vps[i]->at >= 0 && s_vps[i]->at + s_vps[i]->length > int(slot)) s_vps[i]->at = -1;
+    p = put(p, NV097_SET_TRANSFORM_PROGRAM_LOAD, slot);
+    *p++ = R2_M(NV097_SET_TRANSFORM_PROGRAM, 4 * codeLength);
+    memcpy(p, code, 16 * codeLength), p += 4 * codeLength;
+    p = put(p, NV097_SET_TRANSFORM_PROGRAM_START, slot);
+    *p++ = R2_M(NV097_SET_VERTEX_DATA_ARRAY_FORMAT, 16);
+    for (int i = 0; i < 16; i++) *p++ = i == 0 || i == 9 ? 2u | (2u << 4) | (16u << 8) : 2u;
+    p = put(p, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_QUADS);
+    *p++ = R2_MN(NV097_INLINE_ARRAY, 16);
+    const float u0 = x0 * s_scaleX, v0 = y0 * s_scaleY, u1 = (x0 + int(w)) * s_scaleX, v1 = (y0 + int(h)) * s_scaleY;
+    const float q[4][4] = {{0, 0, u0, v0}, {float(dw), 0, u1, v0}, {float(dw), float(dh), u1, v1}, {0, float(dh), u0, v1}};
+    memcpy(p, q, sizeof q), p += 16;
+    p = put(p, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_END);
+    p = put(p, NV097_WAIT_FOR_IDLE, 0);
+    r2gpu_commit(p);
+    setTarget();
+    s_rc = nullptr;
+    s_vp = nullptr;
+    s_loader = Loader{};
+    memset(s_lastFormat, 0xFF, sizeof s_lastFormat);
+    s_dirty = kDAll;
+}
+
+void copy(u32 v) {
+    const u32 tl = s_bp[0x49], wh = s_bp[0x4A];
+    const u32 w = (wh & 0x3FF) + 1, h = bits(wh, 10, 10) + 1;
+    const int x0 = int(tl & 0x3FF) + s_boxX, y0 = int(bits(tl, 10, 10)) + s_boxY;  // on the screen
+    const bool clear = v & 0x800;
+    const int py0 = std::clamp(int(y0 * s_scaleY), 0, s_height), py1 = std::clamp(int((y0 + int(h)) * s_scaleY), 0, s_height);
+    if (v & 0x4000) {
+        const u32 dest = (s_bp[0x4B] & 0xFFFFFF) << 5, stride = (s_bp[0x4D] & 0x3FF) * 32;
+        u32 line = 0, lines = 0;
+        if (viLocateCopy(dest, stride, line, lines)) {
+            // reaching the bottom completes the frame, and so does a second copy to the top
+            const bool completes = line + h >= lines || (line == 0 && s_topCopied);
+            if (line == 0) s_topCopied = true;
+            s_shownTop = std::min(s_shownTop, py0);
+            s_shownBottom = std::max(s_shownBottom, py1);
+            if (completes) return endFrame();
+            // the rows the next passes draw start clear
+            endBatch();
+            const u32 z = s_bp[0x51] & 0xFFFFFF, mask = clearMask();
+            if (clear && s_drawnTop < py0) clearRect(0, s_drawnTop, s_width, py0, mask, clearColor(), z);
+            if (clear && s_drawnBottom > py1) clearRect(0, py1, s_width, s_drawnBottom, mask, clearColor(), z);
+            s_drawnTop = 0x7FFF, s_drawnBottom = -1;
+            if (s_doneBottom > s_doneTop) s_doneTop = std::min(s_doneTop, py0), s_doneBottom = std::max(s_doneBottom, py1);
+            else s_doneTop = py0, s_doneBottom = py1;
+            s_dirty |= kDScissor;
+            return;
+        }
+    } else {
+        copyToTexture(v, x0, y0, w, h);
+    }
+    if (clear) clearRect(int(x0 * s_scaleX), py0, int((x0 + int(w)) * s_scaleX), py1, clearMask(), clearColor(), s_bp[0x51] & 0xFFFFFF);
+}
+
+// --- the stream -----------------------------------------------------------------------------------
+void bp(u32 raw) {
+    const u32 reg = raw >> 24;
+    if (reg == 0xFE) {
+        s_bpMask = raw & 0xFFFFFF;
+        return;
+    }
+    const u32 v = (s_bp[reg] & ~s_bpMask) | (raw & s_bpMask);
+    s_bpMask = 0xFFFFFF;
+    if (reg >= 0xE0 && reg < 0xE8) {
+        s_bp[reg] = v;
+        if (set((v & 0x800000 ? s_konst : s_tevReg)[(reg - 0xE0) >> 1][reg & 1], v)) s_dirty |= kDTevConst;
+        return;
+    }
+    if (reg == 0x52) return copy(v);
+    if (reg == 0x65) {
+        texTlutLoad(v & 0x3FF, (s_bp[0x64] & 0x1FFFFF) << 5, bits(v, 10, 11) * 16);
+        s_dirty |= kDTex;
+        return;
+    }
+    if (s_bp[reg] == v) return;
+    s_bp[reg] = v;
+    switch (reg >> 4) {
+    case 0x0:
+        if (reg == 0) s_dirty |= kDTev | kDPixel;
+        break;
+    case 0x2:
+        if (reg <= 0x21) s_dirty |= kDScissor;
+        else if (reg == 0x22) s_dirty |= kDLine;
+        else if (reg >= 0x28) s_dirty |= kDTev;
+        break;
+    case 0x4:
+        if (reg <= 0x43) s_dirty |= kDPixel;
+        break;
+    case 0x5:
+        if (reg == 0x59) s_boxX = s32(2 * (v & 0x3FF)) - s_bias, s_boxY = s32(2 * bits(v, 10, 10)) - s_bias;
+        break;
+    case 0x8: case 0x9: case 0xA: case 0xB: s_dirty |= kDTex; break;
+    case 0xC: case 0xD: s_dirty |= kDTev; break;
+    case 0xE:
+        if (reg >= 0xEE) s_dirty |= kDFog;
+        break;
+    case 0xF:
+        if (reg <= 0xF2) s_dirty |= kDFog;
+        else if (reg == 0xF3) s_dirty |= kDPixel;
+        else if (reg >= 0xF6 && reg <= 0xFD) s_dirty |= kDTev | kDTevConst;
+        break;
+    }
+}
+
+void cp(u32 reg, u32 v) {
+    s_sizer.cp(u8(reg), v);
+    if (!set(s_cp[reg], v)) return;
+    switch (reg >> 4) {
+    case 5: case 6: s_dirty |= kDFormat; break;
+    case 7: case 8: case 9:
+        if ((reg & 7) == s_vatIndex) s_dirty |= kDFormat;
+        break;
+    case 0xA:
+        if (reg < 0xAC) s_array[reg - 0xA0] = physPtr(v & 0x03FFFFFF, 1);
+        break;
+    case 0xB:
+        if (reg < 0xBC) s_arrayStride[reg - 0xB0] = v & 0xFF;
+        break;
+    }
+}
+
+void xf(u32 at, const u8* d, u32 n) {
+    for (; n; n--, at++, d += 4) {
+        const u32 v = gxBe32(d);
+        if (at < 0x680) {
+            if (!set(s_xf[at].u, v)) continue;
+            if (at < 0x100) s_mtxDirty |= 1ull << (at >> 2), s_dirty |= kDMtx;
+            else if (at >= 0x400 && at < 0x460) s_nrmDirty |= 1u << ((at - 0x400) / 3), s_dirty |= kDMtx;
+            else if (at >= 0x500 && at < 0x600) s_dirty |= kDPost;
+            else if (at >= 0x600) s_dirty |= kDLight | kDVp;
+        } else if (at >= 0x1000 && at < 0x1060) {
+            const u32 r = at - 0x1000;
+            if (!set(s_xr[r].u, v)) continue;
+            if (r == 0x09 || (r >= 0x0E && r <= 0x12)) s_dirty |= kDVp;
+            else if (r >= 0x0A && r <= 0x0D) s_dirty |= kDChan;
+            else if (r == 0x18 || r == 0x19) s_dirty |= kDVp | kDMisc;
+            else if (r >= 0x1A && r <= 0x26) s_dirty |= kDProj;
+            else if (r >= 0x40 && r < 0x48) s_dirty |= kDVp | kDFormat;
+            else if (r >= 0x50 && r < 0x58) s_dirty |= kDVp | kDPost;
+        }
+    }
+}
+
+void sink(const u8* p, u32 len) {
+    if (!s_ready) return;
+    for (u32 pos = 0; pos < len;) {
+        const u8* q = p + pos;
+        const u8 op = q[0];
+        const u32 n = u32(s_sizer.length(q, len - pos));
+        if (!n) break;
+        pos += n;
+        if (op >= 0x80) {
+            if (op < 0xC0) draw(q, n);
+            continue;
+        }
+        switch (op) {
+        case 0x61: bp(gxBe32(q + 1)); break;
+        case 0x08: cp(q[1], gxBe32(q + 2)); break;
+        case 0x10: xf(gxBe32(q + 1) & 0xFFFF, q + 5, (n - 5) / 4); break;
+        case 0x20: case 0x28: case 0x30: case 0x38: {  // from arrays 12..15
+            const u32 a = 12 + (op - 0x20) / 8, w = gxBe16(q + 3), cnt = (w >> 12) + 1;
+            const u32 stride = s_cp[0xB0 + a] & 0xFF;
+            if (const u8* d = physPtr((s_cp[0xA0 + a] & 0x03FFFFFF) + gxBe16(q + 1) * (stride ? stride : 4), cnt * 4)) xf(w & 0xFFF, d, cnt);
+            break;
+        }
+        }
+    }
+}
+
+void initState() {
+    u32* p = r2gpu_reserve(120);
+    p = put(p, NV097_SET_CONTROL0, 0x00100001);  // perspective textures, depth not by w
+    p = put(p, NV097_SET_SPECULAR_ENABLE, 1);
+    p = put(p, NV097_SET_LIGHT_CONTROL, 0x00020001);
+    p = put(p, NV097_SET_FOG_GEN_MODE, NV097_SET_FOG_GEN_MODE_V_FOG_X);
+    p = put(p, NV097_SET_FRONT_FACE, NV097_SET_FRONT_FACE_V_CW);
+    p = put(p, NV097_SET_DITHER_ENABLE, r2gpu_cfg.bytesPerPixel == 2);
+    p = put(p, NV097_SET_STENCIL_TEST_ENABLE, 0);
+    p = put(p, NV097_SET_WINDOW_CLIP_TYPE, 0);
+    p = put(p, NV097_SET_SHADER_OTHER_STAGE_INPUT, 0);
+    p = put(p, NV097_SET_ZMIN_MAX_CONTROL, 1);  // near and far planes clip
+    p = put(p, NV097_SET_SHADE_MODEL, NV097_SET_SHADE_MODEL_SMOOTH);
+    *p++ = R2_M(NV097_SET_TRANSFORM_EXECUTION_MODE, 2);
+    *p++ = 2 | 4;  // program, all constants
+    *p++ = 0;
+    p = constants(p, kCOne, 1);
+    for (const float f : {0.f, 1.f, 0.5f, -1.f}) p = putf(p, f);
+    for (int u = 0; u < 4; u++) p = put(p, NV097_SET_TEXTURE_CONTROL0 + 64 * u, 0);
+    r2gpu_commit(p);
+}
+
 }  // namespace
 
 bool init(int, char**, std::string&, const std::string&) {
+    R2GpuConfig c{640, 480, 4, 2, 512 * 1024};
+    // nxdk's own frame buffer (the boot log) goes once the GPU's buffers are up
+    if (const int r = r2gpu_init(&c)) {
+        logf("gfx", "the GPU did not start (%d)", r);
+        return false;
+    }xbox::screenLog(false);
+    if (unsigned char* fb = XVideoGetFB()) {
+        XVideoSetFB(reinterpret_cast<unsigned char*>(r2gpu_backBuffer()));  // (a physical address)
+        MmFreeContiguousMemory(fb);
+    }
+    if (!texInit(3 * 1024 * 1024)) {
+        logf("gfx", "no memory for textures");
+        return false;
+    }
+    memset(s_lastFormat, 0xFF, sizeof s_lastFormat);
+    s_bp[0x20] = (340 << 12) | 340, s_bp[0x21] = ((340 + 639) << 12) | (340 + 479);
+    s_bp[0x41] = 0x18;
+    initState();
+    setTarget();
+    clearRect(0, 0, s_width, s_height, kClearColor | kClearDepth, 0, 0xFFFFFF);
+    s_shownTop = s_height, s_shownBottom = 0;
+    r2gpu_kick();
+    s_ready = true;
     gxSetSink(sink);
     return true;
 }
-void vblank() { s_frames++; }
+
+void vblank() {
+    input::poll();
+    static u32 n = 0;
+    if (++n % 300 == 0) {
+        const TexStats t = texStats();
+        static u64 frames = 0;
+        const u64 f = s_frames - frames ? s_frames - frames : 1;
+        logf("gfx", "%u frames in 300 vblanks; a frame: %u draws, %u batches, %u vertices; textures %u of %u KiB, %u entries, %u uploads (%u KiB), %u evicted; %u programs, %u combiner setups; waited %u ms",
+             u32(s_frames - frames), u32(s_draws / f), u32(s_batches / f), u32(s_verts / f), t.used >> 10, t.pool >> 10, t.entries, t.uploads,
+             t.uploadBytes >> 10, t.evictions, s_vpCount, s_rcCount, u32(r2gpu_waitTsc / 733333));
+        frames = s_frames;
+        s_draws = s_batches = s_verts = 0;
+        r2gpu_waitTsc = 0;
+    }
+}
 u64 frames() { return s_frames; }
 std::string stats() { return ""; }
 bool menuOpen() { return false; }

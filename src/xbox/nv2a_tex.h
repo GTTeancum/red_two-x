@@ -1,0 +1,36 @@
+// Textures for the NV2A renderer (nv2a_tex.cpp): GX textures converted into GPU memory and kept
+// there, palettes, and textures the game renders itself (EFB copies).
+#pragma once
+#include "../runtime/ctx.h"
+
+namespace rt::nv {
+
+struct Tex {
+    u32 offset = 0;         // physical address
+    u32 format = 0;         // NV097_SET_TEXTURE_FORMAT's value
+    u32 pitchReg = 0;       // NV097_SET_TEXTURE_CONTROL1 (linear textures)
+    u32 rect = 0;           // NV097_SET_TEXTURE_IMAGE_RECT
+    u32 palette = 0;        // NV097_SET_TEXTURE_PALETTE
+    u8 levels = 1;
+    bool linear = false;    // texel coordinates instead of 0..1
+    bool scaled = false;    // su / sv are not 1
+    float su = 1.f, sv = 1.f;  // a GX coordinate of 1 in this texture's units
+};
+
+bool texInit(u32 poolBytes);
+// The texture for a GX texture map's registers: image0 (size, format), image3 (address), the
+// palette register, the number of levels. nullptr if there is none in memory.
+const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels);
+void texTlutLoad(u32 tmem, u32 addr, u32 entries);  // BP 0x65
+void texFrameEnd(u32 fence);       // everything used since the last call is behind this mark
+void texInvalidate();              // BP 0x66: the game says textures in memory changed
+
+// An EFB copy to addr: the linear target to render it into (w x h, bpp 32 or 16)
+const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, u32 gxFormat, u32 gxW, u32 gxH);
+
+struct TexStats {
+    u32 used, pool, entries, uploads, uploadBytes, evictions;
+};
+TexStats texStats();
+
+}  // namespace rt::nv
