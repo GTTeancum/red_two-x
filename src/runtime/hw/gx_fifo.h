@@ -23,6 +23,8 @@ GxStats& gxStats();
 // the ones the CPU waits on (gxSyncReg) alone.
 using GxSink = void (*)(const u8* cmds, u32 len);
 void gxSetSink(GxSink sink);
+// Display lists are offered whole first: true if the sink ran it (it held nothing but draws)
+void gxSetListSink(bool (*sink)(u32 addr, const u8* p, u32 size));
 void gxSetSyncHook(void (*hook)());  // called when the CPU reads the GP's status or pointers
 
 // FIFO registers: CP (0xCC000000) and the PI's CPU FIFO (0xCC00300C-0x14)

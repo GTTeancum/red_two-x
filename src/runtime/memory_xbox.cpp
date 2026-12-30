@@ -130,6 +130,13 @@ bool memInit() {
     return true;
 }
 
+u32 g_memGen[0x2000];
+void memWritten(u32 phys, u32 len) {
+    if (!len) return;
+    const u32 last = ((phys + len - 1) & 0x01FFFFFF) >> 12;
+    for (u32 p = (phys & 0x01FFFFFF) >> 12; p <= last; p++) g_memGen[p]++;
+}
+
 u8* hpOther(u32 a) {
     if (a - 0xC0000000u < kXboxLinear || a - kLockedCache < 0x10000u) return g_base + a;
     memset(s_scratch, 0, sizeof s_scratch);

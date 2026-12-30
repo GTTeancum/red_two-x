@@ -135,6 +135,12 @@ R2_MEM(32, u32)
 R2_MEM(64, u64)
 #undef R2_MEM
 
+#ifdef R2_XBOX
+// The game writes its data cache back before the GPU may read what it wrote: the renderer keeps
+// converted display lists as long as nobody did that to their pages (gfx_xbox.cpp).
+R2_AI void cacheOp(u32 ea) { g_memGen[(ea >> 12) & 0x1FFF] += ea >> 31; }
+#endif
+
 // dcbz: the 32-byte block cleared
 R2_AI void zero32D(u8* m, u32 a) { memset(m + (a & ~31u), 0, 32); }
 R2_AI void zero32A(u8* m, u32 a) {

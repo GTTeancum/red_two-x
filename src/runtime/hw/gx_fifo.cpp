@@ -24,6 +24,7 @@ namespace {
 
 GxStats s_stats;
 GxSink s_sink = nullptr;
+bool (*s_listSink)(u32 addr, const u8* p, u32 size) = nullptr;
 void (*s_syncHook)() = nullptr;  // the renderer catches up (the CPU looks at the GP's progress)
 bool s_log = false;
 bool s_wrapLog = false;  // R2_FIFO_WRAP_LOG: CPU FIFO wraps, and display list buffers that overflowed
@@ -137,6 +138,7 @@ void runDisplayList(u32 addr, u32 size) {
         logf("gx", "display list outside memory: %08X size %X", addr, size);
         return;
     }
+    if (s_listSink && s_listSink(addr, base, size)) return;
     runCommands(base, size, true);
 }
 
@@ -202,6 +204,7 @@ u32 regPair(u32 lo, u32 hi) { return (u32(s_cpReg[hi / 2] & 0x3FF) << 16) | s_cp
 
 GxStats& gxStats() { return s_stats; }
 void gxSetSink(GxSink sink) { s_sink = sink; }
+void gxSetListSink(bool (*sink)(u32 addr, const u8* p, u32 size)) { s_listSink = sink; }
 void gxSetSyncHook(void (*hook)()) { s_syncHook = hook; }
 void gxInit() {
     s_log = envFlag("R2_GX_LOG");
@@ -234,6 +237,9 @@ void pipeSync() {
             break;
         }
         memcpy(dst, g_pipeBuf + done, k);
+#ifdef R2_XBOX
+        if (!link) memWritten(wp, k);  // a display list being recorded
+#endif
         done += k;
         u32 nwp = wp + k;
         u32 wrap = s_piWp & s_piWrap;

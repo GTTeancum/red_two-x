@@ -274,19 +274,23 @@ struct Loader {
     float posScale = 1.f, texScale[4] = {1.f, 1.f, 1.f, 1.f};
     bool normal = false;
     u8 colors = 0;
+    u8 texIn[4];           // GX texture coordinate sets the units read, by input slot
+    int texInCount = 0;
+    u16 arrays = 0;        // the CP arrays it indexes, a bit each
+    u32 id = 0;            // never the same for two loaders
+    u32 key[8] = {};       // what it was made for (selectLoader)
 };
-Loader s_loader;
+Loader s_loaders[64];
+int s_loaderCount = 0;
+Loader s_noLoader;
+Loader* s_load = &s_noLoader;
 const u8* s_array[12];     // host pointers of the vertex arrays
 u32 s_arrayStride[12];
 u32 s_vatIndex = 0;        // the vertex format the loader is for
-u8 s_texIn[4];             // GX texture coordinate sets the units read, by input slot
-int s_texInCount = 0;
 
 float fracScale(u32 frac) { return 1.f / float(1u << frac); }
 
-void buildLoader(u32 vat) {
-    const u32 lo = s_sizer.vcdLo, hi = s_sizer.vcdHi, A = s_sizer.vatA[vat], B = s_sizer.vatB[vat], C = s_sizer.vatC[vat];
-    Loader& L = s_loader;
+void buildLoader(Loader& L, u32 lo, u32 hi, u32 A, u32 B, u32 C, u8 wanted, const u8* texIdx) {
     L = Loader{};
     for (u32& f : L.fmt) f = NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_F;
     const auto attr = [&](int slot, u32 type, u32 size, u32 dwords) {
@@ -294,16 +298,13 @@ void buildLoader(u32 vat) {
         L.dwords += dwords;
     };
     const auto add = [&](Step st, u32 mode, u32 bytes, u32 count, u32 array, float scale = 1.f, u32 color = 0) {
+        if (mode > 1) L.arrays |= u16(1u << array);
         L.ops[L.count++] = {st, u8(count), u8(mode == 1 ? 0 : mode - 1), u8(bytes), u8(color), u8(array), scale};
     };
     L.pn = lo & 1;
-    memset(L.texIdx, 0xFF, sizeof L.texIdx);
-    u32 texMtxAt[8];
-    for (int i = 0; i < 9; i++)
-        if (lo >> i & 1) {
-            if (i) texMtxAt[i - 1] = L.mtxBytes;
-            L.mtxBytes++;
-        }
+    memcpy(L.texIdx, texIdx, sizeof L.texIdx);
+    for (int u = 0; u < 4; u++) L.texIdxUsed |= texIdx[u] != 0xFF;
+    L.mtxBytes = u32(__builtin_popcount(lo & 0x1FF));
     // position
     {
         const u32 mode = (lo >> 9) & 3, count = (A & 1) ? 3 : 2, f = (A >> 1) & 7, frac = (A >> 4) & 31;
@@ -352,32 +353,18 @@ void buildLoader(u32 vat) {
         {(C >> 14) & 1, (C >> 15) & 7, (C >> 18) & 31}, {(C >> 23) & 1, (C >> 24) & 7, (C >> 27) & 31},
     };
     // the sets go out in the order of the stream: which input slot each is, is fixed by that
-    s_texInCount = 0;
-    u8 wanted = 0;
-    for (u32 u = 0; u < s_rc->units; u++) {
-        const u32 g = s_xr[0x40 + s_rc->unit[u].coord].u, type = (g >> 4) & 7, row = (g >> 7) & 31;
-        if (type <= 1 && row >= 5 && row < 13) wanted |= u8(1u << (row - 5));
-        if (s_rc->unit[u].shadow) {
-            const u32 zr = bits(s_xr[0x40 + s_rc->unit[u].shadow - 1].u, 7, 5);
-            if (zr >= 5 && zr < 13) wanted |= u8(1u << (zr - 5));
-        }
-        if (s_rc->unit[u].coord < 8 && (lo >> (1 + s_rc->unit[u].coord) & 1)) {
-            L.texIdx[u] = u8(texMtxAt[s_rc->unit[u].coord]);
-            L.texIdxUsed = true;
-        }
-    }
     for (u32 i = 0; i < 8; i++) {
         const u32 mode = (hi >> (2 * i)) & 3;
         if (!mode) continue;
         static const u8 size[8] = {1, 1, 2, 2, 4, 4, 4, 4};
         const u32 f = tex[i].fmt, count = tex[i].count ? 2 : 1, bytes = size[f] * count;
-        if (!(wanted >> i & 1) || s_texInCount == 4) {
+        if (!(wanted >> i & 1) || L.texInCount == 4) {
             add(sSkip, 1, mode == 1 ? bytes : mode - 1, 0, 4 + i);
             continue;
         }
         static const Step st[8] = {sTexU8, sTexS8, sTexU16, sTexS16, sTexF32, sTexF32, sTexF32, sTexF32};
-        const int slot = s_texInCount++;
-        s_texIn[slot] = u8(i);
+        const int slot = L.texInCount++;
+        L.texIn[slot] = u8(i);
         const float k = f < 4 ? fracScale(tex[i].frac) : 1.f;
         add(st[f], mode, bytes, count, 4 + i, f == 2 ? k : 1.f);
         L.texScale[slot] = f == 2 ? 1.f : k;
@@ -387,10 +374,36 @@ void buildLoader(u32 vat) {
     if (L.texIdxUsed) attr(15, NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_S32K, 4, 2);
     for (u32& f : L.fmt)
         if (f >> 4) f |= (L.dwords * 4) << 8;
-    for (int i = 0; i < 12; i++) {
-        s_arrayStride[i] = s_cp[0xB0 + i] & 0xFF;
-        s_array[i] = physPtr(s_cp[0xA0 + i] & 0x03FFFFFF, 1);
+}
+
+// The loader for the vertex format and what the units read of it
+void selectLoader(u32 vat) {
+    const u32 lo = s_sizer.vcdLo;
+    u8 wanted = 0, texIdx[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+    for (u32 u = 0; u < s_rc->units; u++) {
+        const u32 coord = s_rc->unit[u].coord, g = s_xr[0x40 + coord].u, type = (g >> 4) & 7, row = (g >> 7) & 31;
+        if (type <= 1 && row >= 5 && row < 13) wanted |= u8(1u << (row - 5));
+        if (s_rc->unit[u].shadow) {
+            const u32 zr = bits(s_xr[0x40 + s_rc->unit[u].shadow - 1].u, 7, 5);
+            if (zr >= 5 && zr < 13) wanted |= u8(1u << (zr - 5));
+        }
+        // (where in the vertex its matrix index is)
+        if (coord < 8 && (lo >> (1 + coord) & 1)) texIdx[u] = u8(__builtin_popcount(lo & ((2u << coord) - 1)));
     }
+    u32 key[8] = {lo, s_sizer.vcdHi, s_sizer.vatA[vat], s_sizer.vatB[vat], s_sizer.vatC[vat], wanted, 0, 1};
+    memcpy(&key[6], texIdx, 4);
+    if (!memcmp(s_load->key, key, sizeof key)) return;
+    for (int i = 0; i < s_loaderCount; i++)
+        if (!memcmp(s_loaders[i].key, key, sizeof key)) {
+            s_load = &s_loaders[i];
+            return;
+        }
+    static u32 made = 0;
+    Loader& L = s_loaders[s_loaderCount < 64 ? s_loaderCount++ : made % 64];
+    buildLoader(L, lo, key[1], key[2], key[3], key[4], wanted, texIdx);
+    memcpy(L.key, key, sizeof key);
+    L.id = ++made;
+    s_load = &L;
 }
 
 inline u32 swap16x2(u32 v) { return ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu); }  // two big-endian halfwords
@@ -432,7 +445,7 @@ u32 colorOf(const u8* s, u32 f) {  // -> A8R8G8B8
 u32 s_lastNormal = 0, s_setNormal = ~0u;
 
 const u8* convert(const u8* s, u32 n, u32*& out) {
-    const Loader& L = s_loader;
+    const Loader& L = *s_load;
     u32* d = out;
     for (u32 v = 0; v < n; v++) {
         const u8* mtx = s;
@@ -598,16 +611,16 @@ void selectPrograms() {
         s_dirty &= ~kDTev;
     }
     if (s_dirty & kDFormat) {
-        const bool n = s_loader.normal, sh = s_loader.posShort, pn = s_loader.pn, ti = s_loader.texIdxUsed;
-        const u8 c = s_loader.colors;
-        buildLoader(s_vatIndex);
-        if (n != s_loader.normal || sh != s_loader.posShort || pn != s_loader.pn || c != s_loader.colors || ti != s_loader.texIdxUsed) s_dirty |= kDVp;
+        const bool n = s_load->normal, sh = s_load->posShort, pn = s_load->pn, ti = s_load->texIdxUsed;
+        const u8 c = s_load->colors;
+        selectLoader(s_vatIndex);
+        if (n != s_load->normal || sh != s_load->posShort || pn != s_load->pn || c != s_load->colors || ti != s_load->texIdxUsed) s_dirty |= kDVp;
         s_dirty |= kDMisc | kDVp;
-        if (memcmp(s_lastFormat, s_loader.fmt, sizeof s_lastFormat)) {
-            memcpy(s_lastFormat, s_loader.fmt, sizeof s_lastFormat);
+        if (memcmp(s_lastFormat, s_load->fmt, sizeof s_lastFormat)) {
+            memcpy(s_lastFormat, s_load->fmt, sizeof s_lastFormat);
             u32* p = r2gpu_reserve(17);
             *p++ = R2_M(NV097_SET_VERTEX_DATA_ARRAY_FORMAT, 16);
-            memcpy(p, s_loader.fmt, 64);
+            memcpy(p, s_load->fmt, 64);
             r2gpu_commit(p + 16);
         }
         s_dirty &= ~kDFormat;
@@ -615,7 +628,7 @@ void selectPrograms() {
     if (s_dirty & (kDVp | kDTex)) {
         static VpKey k;
         memset(&k, 0, sizeof k);
-        const Loader& L = s_loader;
+        const Loader& L = *s_load;
         k.posShort = L.posShort;
         k.mtxIdx = L.pn;
         k.colors = L.colors;
@@ -648,8 +661,8 @@ void selectPrograms() {
                 t.src = u8(row);
                 t.proj = bits(g, 1, 1);
                 t.abc1 = bits(g, 2, 1);
-                for (int i = 0; i < s_texInCount; i++)
-                    if (row >= 5 && s_texIn[i] == row - 5) t.in = u8(i);
+                for (int i = 0; i < s_load->texInCount; i++)
+                    if (row >= 5 && s_load->texIn[i] == row - 5) t.in = u8(i);
                 const u32 m = matrixRow(coord);
                 const bool perVertex = L.texIdx[u] != 0xFF;
                 if (perVertex) k.texMtxIdx |= u8(1u << u);
@@ -664,8 +677,8 @@ void selectPrograms() {
                 const u32 zg = s_xr[0x40 + z - 1].u, zr = bits(zg, 7, 5);
                 k.shadow |= u8(1u << u);
                 k.depth[u].src = u8(zr);
-                for (int i = 0; i < s_texInCount; i++)
-                    if (zr >= 5 && s_texIn[i] == zr - 5) k.depth[u].in = u8(i);
+                for (int i = 0; i < s_load->texInCount; i++)
+                    if (zr >= 5 && s_load->texIn[i] == zr - 5) k.depth[u].in = u8(i);
                 k.depth[u].proj = bits(zg, 1, 1);
                 k.depth[u].post = s_xr[0x12].u & 1 && (s_xr[0x50 + z - 1].u & 63) != 61;
                 static bool logged = false;
@@ -772,7 +785,7 @@ u32 s_zControl = 1;
 
 void flushState() {
     selectPrograms();
-    if (s_loader.normal) s_setNormal = ~0u;
+    if (s_load->normal) s_setNormal = ~0u;
     else if (s_vp->key.normal && s_lastNormal != s_setNormal) {
         s_setNormal = s_lastNormal;
         const auto part = [](int at, int n) { return float(s32(s_lastNormal << (32 - at - n)) >> (32 - n)) / float((1 << (n - 1)) - 1); };
@@ -814,17 +827,17 @@ void flushState() {
     if (d & kDMisc) {
         u32* p = r2gpu_reserve(3 + 4 + 3 + 4 + 3 + 16);
         p = constants(p, kCMisc, 1);
-        p = putf(p, s_loader.posScale);
+        p = putf(p, s_load->posScale);
         p = putf(p, float(s_xr[0x18].u & 63));
         p = putf(p, 1.f);
         p = putf(p, 1.f);
         p = constants(p, kCTexIn, 1);
-        for (float f : s_loader.texScale) p = putf(p, f);
+        for (float f : s_load->texScale) p = putf(p, f);
         if (s_rc->units) {
             p = constants(p, kCUnit, s_rc->units);
             for (u32 u = 0; u < s_rc->units; u++) {
                 const VpKey::Unit& t = s_vp->key.unit[u];
-                const float in = t.type == 4 ? s_loader.texScale[t.in] : 1.f;
+                const float in = t.type == 4 ? s_load->texScale[t.in] : 1.f;
                 p = putf(p, s_boundCopy[u].su * in);
                 p = putf(p, s_boundCopy[u].sv * in);
                 p = putf(p, float(matrixRow(s_rc->unit[u].coord)));
@@ -1110,12 +1123,12 @@ void traceDraw(const u8* p, u32 prim, u32 count) {
         s = convert(s, 1, o);
         float in[3];
         u32 pn = s_xr[0x18].u & 63;
-        if (s_loader.posShort) {
-            for (int i = 0; i < 3; i++) in[i] = float(((const s16*)tmp)[i]) * s_loader.posScale;
-            if (s_loader.pn) pn = tmp[1] >> 16;
+        if (s_load->posShort) {
+            for (int i = 0; i < 3; i++) in[i] = float(((const s16*)tmp)[i]) * s_load->posScale;
+            if (s_load->pn) pn = tmp[1] >> 16;
         } else {
             memcpy(in, tmp, 12);
-            if (s_loader.pn) pn = tmp[3];
+            if (s_load->pn) pn = tmp[3];
         }
         float e[3];
         for (int r = 0; r < 3; r++) {
@@ -1175,7 +1188,7 @@ void draw(const u8* p, u32 len) {
     const bool joins = prim <= 2 || prim == 5 || prim == 7;  // independent primitives: one batch
     if (s_open && (s_open != nv || !joins)) endBatch();
     const u8* s = p + 3;
-    const u32 dw = s_loader.dwords;
+    const u32 dw = s_load->dwords;
     s_draws++;
     s_verts += count;
     if (!s_open) {
@@ -1194,6 +1207,283 @@ void draw(const u8* p, u32 len) {
         count -= k;
     }
     if (!joins) endBatch();
+}
+
+// --- display lists ----------------------------------------------------------------------------------
+// Nearly all of the game's geometry is in display lists of nothing but draws, the same ones frame
+// after frame. Each is converted once into a piece of push buffer the GPU then calls like a
+// subroutine. A kept list is good until the game writes to the pages it and its vertex arrays lie
+// in (g_memGen: what the data cache wrote back, DMA) and the contents did change; a look at the
+// contents now and then catches writes that went around the cache.
+struct List {
+    u32 addr, size, loader, bases;  // what it is
+    u32 at = 0, dwords = 0;         // in the pool
+    u32 gens, sum;
+    u32 lastUse, nextLook, looks;   // frames
+    u32 draws, verts, normal;       // (normal: s_lastNormal after it)
+    s16 next = -1;
+    u8 ranges = 0;
+    struct {
+        u32 at, bytes;              // MEM1 it was made from: itself, then what it uses of the arrays
+    } range[7];
+};
+constexpr int kLists = 2048, kListBuckets = 1024;
+constexpr u32 kListWords = 40960;   // the largest kept, dwords (the Death Star's surface is 27000)
+List* s_lists = nullptr;
+s16 s_listBuckets[kListBuckets];
+int s_listHead = 0, s_listTail = 0;  // a ring of entries over a ring of memory: the oldest go first
+u32* s_listPool = nullptr;
+u32 s_listPoolWords = 0, s_listPoolPhys = 0, s_listNext = 0;
+u32* s_listScratch = nullptr;
+u32 s_listFences[4];
+struct {
+    u32 calls, made, changed, dropped, loose;
+} s_listStats;
+struct Restless {
+    u32 addr = 0, until = 0;  // lists whose contents keep changing are not worth keeping
+} s_restless[256];
+
+u32 rangeGens(const List& e) {
+    u32 g = 0;
+    for (int i = 0; i < e.ranges; i++)
+        for (u32 p = e.range[i].at >> 12; p <= (e.range[i].at + e.range[i].bytes - 1) >> 12; p++) g += g_memGen[p];
+    return g;
+}
+u32 rangeSum(const List& e) {
+    u32 a = 0, b = 0;
+    for (int i = 0; i < e.ranges; i++) {
+        const u32* w = reinterpret_cast<const u32*>(physPtr(e.range[i].at & ~3u, e.range[i].bytes));
+        if (!w) continue;
+        for (u32 n = (e.range[i].bytes + (e.range[i].at & 3) + 3) / 4; n; n--) a += *w++, b += a;
+    }
+    return a ^ (b << 7 | b >> 25);
+}
+void dropOldestList() {
+    List& e = s_lists[s_listTail];
+    if (e.addr) {
+        s16* b = &s_listBuckets[(e.addr >> 5 ^ e.addr >> 15) & (kListBuckets - 1)];
+        while (*b >= 0 && *b != s_listTail) b = &s_lists[*b].next;
+        if (*b >= 0) *b = e.next;
+        s_listStats.dropped++;
+    }
+    s_listTail = (s_listTail + 1) % kLists;
+}
+bool listIdle(const List& e) {  // the GPU is done with it
+    const u32 f = u32(s_frames);
+    return f - e.lastUse >= 4 || (e.lastUse != f && r2gpu_passed(s_listFences[e.lastUse & 3]));
+}
+// Room for n dwords at the ring's head; false: it is all in use
+bool listRoom(u32 n) {
+    if ((s_listHead + 1) % kLists == s_listTail) {
+        if (!listIdle(s_lists[s_listTail])) return false;
+        dropOldestList();
+    }
+    if (s_listNext + n > s_listPoolWords) {
+        // the rest of the pool's end goes, then on at the start
+        while (s_listTail != s_listHead && s_lists[s_listTail].at >= s_listNext) {
+            if (!listIdle(s_lists[s_listTail])) return false;
+            dropOldestList();
+        }
+        s_listNext = 0;
+    }
+    while (s_listTail != s_listHead) {
+        const List& e = s_lists[s_listTail];
+        if (e.at >= s_listNext + n || e.at + e.dwords <= s_listNext) break;
+        if (!listIdle(e)) return false;
+        dropOldestList();
+    }
+    return true;
+}
+
+// The bytes of the arrays the list's vertices use, and that it is only draws of one format
+bool listRanges(List& e, const u8* p, u32 vat) {
+    const Loader& L = *s_load;
+    u32 lo[12], hi[12];
+    for (int i = 0; i < 12; i++) lo[i] = ~0u, hi[i] = 0;
+    const u8 *s = p, *const end = p + e.size;
+    while (s < end) {
+        if (!*s) {
+            s++;
+            continue;
+        }
+        if (*s < 0x80 || *s >= 0xC0 || (*s & 7) != vat || s + 3 > end) return false;
+        u32 n = gxBe16(s + 1);
+        e.draws++, e.verts += n;
+        s += 3;
+        for (; n; n--) {
+            s += L.mtxBytes;
+            for (int i = 0; i < L.count; i++) {
+                const Op& o = L.ops[i];
+                if (!o.index) {
+                    s += o.bytes;
+                    continue;
+                }
+                u32 x;
+                if (o.index == 1) x = *s++;
+                else x = (s[0] << 8) | s[1], s += 2;
+                lo[o.array] = std::min(lo[o.array], x);
+                hi[o.array] = std::max(hi[o.array], x);
+            }
+        }
+        if (s > end) return false;
+    }
+    e.range[0] = {e.addr & 0x01FFFFFF, e.size};
+    e.ranges = 1;
+    for (int i = 0; i < L.count; i++) {
+        const Op& o = L.ops[i];
+        if (!o.index || lo[o.array] == ~0u) continue;
+        if (e.ranges == 7) return false;
+        const u32 base = s_cp[0xA0 + o.array] & 0x03FFFFFF;
+        e.range[e.ranges++] = {base + lo[o.array] * s_arrayStride[o.array], (hi[o.array] - lo[o.array]) * s_arrayStride[o.array] + o.bytes};
+        lo[o.array] = ~0u;
+        if (e.range[e.ranges - 1].at + e.range[e.ranges - 1].bytes > kMem1Mapped) return false;
+    }
+    return true;
+}
+
+// The list as push buffer, ending in a return; 0: too long
+u32 listConvert(const u8* p, u32 size) {
+    static const u8 kPrim[8] = {8, 8, 5, 6, 7, 2, 4, 1}, kMin[8] = {4, 4, 3, 3, 3, 2, 2, 1};
+    const u32 dw = s_load->dwords, stride = [&] {  // bytes a vertex in the list
+        u32 b = s_load->mtxBytes;
+        for (int i = 0; i < s_load->count; i++) b += s_load->ops[i].index ? s_load->ops[i].index : s_load->ops[i].bytes;
+        return b;
+    }();
+    u32 *o = s_listScratch, *const limit = s_listScratch + kListWords - 16;
+    const u8 *s = p, *const end = p + size;
+    u32 open = 0;
+    while (s < end) {
+        if (!*s) {
+            s++;
+            continue;
+        }
+        const u32 prim = (*s >> 3) & 7, n = gxBe16(s + 1), nv = kPrim[prim];
+        const u8 *v = s + 3, *const next = v + n * stride;
+        s = next;
+        u32 count = n;
+        if (prim < 2) count &= ~3u;
+        else if (prim == 2) count -= count % 3;
+        else if (prim == 5) count &= ~1u;
+        if (count < kMin[prim]) continue;
+        if (o + count * dw + count * dw / 1024 + 16 > limit) return 0;
+        const bool joins = prim <= 2 || prim == 5 || prim == 7;
+        if (open && (open != nv || !joins)) o = put(o, NV097_SET_BEGIN_END, 0), open = 0;
+        if (!open) o = put(o, NV097_SET_BEGIN_END, nv), open = nv;
+        while (count) {
+            const u32 k = std::min(count, 2040 / dw);
+            *o++ = R2_MN(NV097_INLINE_ARRAY, k * dw);
+            v = convert(v, k, o);
+            count -= k;
+        }
+        if (!joins) o = put(o, NV097_SET_BEGIN_END, 0), open = 0;
+    }
+    if (open) o = put(o, NV097_SET_BEGIN_END, 0);
+    *o++ = 0x00020000;  // return
+    return u32(o - s_listScratch);
+}
+
+bool drawList(u32 addr, const u8* p, u32 size) {
+    if (s_skipDraws || s_tracing || !s_listPool) return false;
+    const u8* s = p;
+    while (s < p + size && !*s) s++;
+    if (s == p + size) return true;
+    if (*s < 0x80 || *s >= 0xC0 || !(s_sizer.vcdLo >> 9 & 3)) return false;
+    if (bits(s_bp[0], 14, 2) == 3) return false;  // (everything culled: draw() looks at some)
+    if (s_bp[0] & 0x80000) {
+        if (!s_lastCulled) return false;
+    } else {
+        s_lastCulled = false;
+    }
+    Restless& w = s_restless[(addr >> 5 ^ addr >> 13) & 255];
+    const u32 frame = u32(s_frames);
+    if (w.addr == addr && s32(w.until - frame) > 0) {
+        s_listStats.loose++;
+        return false;
+    }
+    const u32 vat = *s & 7;
+    if (s_passFresh) choosePlace();
+    if (vat != s_vatIndex) s_vatIndex = vat, s_dirty |= kDFormat;
+    endBatch();
+    if (s_dirty) flushState();
+    if (s_clipBottom <= s_clipTop) return true;
+    u32 bases = 0;
+    for (u32 m = s_load->arrays; m; m &= m - 1) {
+        const u32 a = u32(__builtin_ctz(m));
+        bases = (bases << 5 | bases >> 27) + (s_cp[0xA0 + a] & 0x03FFFFFF) + (s_arrayStride[a] << 26);
+    }
+    s16& bucket = s_listBuckets[(addr >> 5 ^ addr >> 15) & (kListBuckets - 1)];
+    int found = bucket;
+    while (found >= 0) {
+        const List& e = s_lists[found];
+        if (e.addr == addr && e.size == size && e.loader == s_load->id && e.bases == bases) break;
+        found = e.next;
+    }
+    if (found >= 0) {
+        List& e = s_lists[found];
+        if (e.lastUse != frame) {
+            const u32 g = rangeGens(e);
+            if (g != e.gens || s32(frame - e.nextLook) >= 0) {
+                e.gens = g;
+                e.nextLook = frame + (e.looks < 5 ? 1u << e.looks++ : 32);
+                if (rangeSum(e) != e.sum) {
+                    // (its place in the ring stays taken until its turn comes)
+                    s16* b = &bucket;
+                    while (*b != found) b = &s_lists[*b].next;
+                    *b = e.next;
+                    if (e.looks < 5) w = {addr, frame + 120};  // changed soon after it was made
+                    e.addr = 0;
+                    found = -1;
+                    s_listStats.changed++;
+                }
+            }
+        }
+    }
+    if (found < 0) {
+        List t{};
+        t.addr = addr, t.size = size, t.loader = s_load->id, t.bases = bases;
+        if (!listRanges(t, p, vat)) return false;
+        const u32 n = listConvert(p, size);
+        if (!n || !listRoom(n)) {
+            s_listStats.loose++;
+            return false;
+        }
+        t.at = s_listNext, t.dwords = n;
+        t.normal = s_lastNormal;
+        t.gens = rangeGens(t);
+        t.sum = rangeSum(t);
+        t.nextLook = frame + 1;
+        memcpy(s_listPool + t.at, s_listScratch, 4 * n);  // (write-combined memory)
+        s_listNext += n;
+        found = s_listHead;
+        t.next = bucket;
+        bucket = s16(found);
+        s_lists[found] = t;
+        s_listHead = (s_listHead + 1) % kLists;
+        s_listStats.made++;
+    }
+    List& e = s_lists[found];
+    e.lastUse = frame;
+    if (s_load->normal) s_lastNormal = e.normal;
+    s_drawnTop = std::min(s_drawnTop, s_clipTop);
+    s_drawnBottom = std::max(s_drawnBottom, s_clipBottom);
+    s_draws += e.draws, s_verts += e.verts;
+    s_batches++;
+    s_listStats.calls++;
+    u32* o = r2gpu_reserve(1);
+    *o++ = (s_listPoolPhys + 4 * e.at) | 2;  // call
+    r2gpu_commit(o);
+    return true;
+}
+
+bool listInit(u32 bytes) {
+    s_listPool = static_cast<u32*>(MmAllocateContiguousMemoryEx(bytes, 0, 0x03FFFFFF, 0x1000, PAGE_READWRITE | PAGE_WRITECOMBINE));
+    s_lists = static_cast<List*>(calloc(kLists, sizeof(List)));
+    s_listScratch = static_cast<u32*>(malloc(4 * kListWords));
+    if (!s_listPool || !s_lists || !s_listScratch) return s_listPool = nullptr, false;
+    s_listPoolPhys = MmGetPhysicalAddress(s_listPool);
+    s_listPoolWords = bytes / 4;
+    memset(s_listBuckets, 0xFF, sizeof s_listBuckets);
+    return true;
 }
 
 // --- frames and copies ----------------------------------------------------------------------------
@@ -1244,6 +1534,7 @@ void endFrame() {
     const u32 fence = r2gpu_fence();
     r2gpu_flip();
     texFrameEnd(fence);
+    s_listFences[u32(s_frames) & 3] = fence;
     r2gpu_wait(s_frameFence);  // the CPU works at most a frame ahead
     s_frameFence = fence;
     setTarget();
@@ -1399,7 +1690,7 @@ void copyToTexture(u32 v, int x0, int y0, u32 w, u32 h) {
     setTarget();
     s_rc = nullptr;
     s_vp = nullptr;
-    s_loader = Loader{};
+    s_load = &s_noLoader;
     memset(s_lastFormat, 0xFF, sizeof s_lastFormat);
     s_dirty = kDAll;
 }
@@ -1609,10 +1900,11 @@ bool init(int, char**, std::string&, const std::string&) {
         XVideoSetFB(reinterpret_cast<unsigned char*>(r2gpu_backBuffer()));  // (a physical address)
         MmFreeContiguousMemory(fb);
     }
-    if (!texInit(3 * 1024 * 1024)) {
+    if (!texInit(2 * 1024 * 1024)) {
         logf("gfx", "no memory for textures");
         return false;
     }
+    if (!listInit(2 * 1024 * 1024)) logf("gfx", "no memory to keep display lists");
     memset(s_lastFormat, 0xFF, sizeof s_lastFormat);
     s_bp[0x20] = (340 << 12) | 340, s_bp[0x21] = ((340 + 639) << 12) | (340 + 479);
     s_bp[0x41] = 0x18;
@@ -1623,6 +1915,7 @@ bool init(int, char**, std::string&, const std::string&) {
     r2gpu_kick();
     s_ready = true;
     gxSetSink(sink);
+    gxSetListSink(drawList);
     return true;
 }
 
@@ -1633,6 +1926,9 @@ void vblank() {
         const TexStats t = texStats();
         static u64 frames = 0;
         const u64 f = s_frames - frames ? s_frames - frames : 1;
+        logf("gfx", "display lists a frame: %u called, %u made, %u changed, %u dropped, %u not kept; pool %u of %u KiB", u32(s_listStats.calls / f), u32(s_listStats.made / f),
+             u32(s_listStats.changed / f), u32(s_listStats.dropped / f), u32(s_listStats.loose / f), s_listNext / 256, s_listPoolWords / 256);
+        s_listStats = {};
         logf("gfx", "%u frames in 300 vblanks; a frame: %u draws, %u batches, %u vertices; textures %u of %u KiB, %u entries, %u uploads (%u KiB), %u evicted, %u in place (%u KiB); %u programs, %u combiner setups; waited %u ms",
              u32(s_frames - frames), u32(s_draws / f), u32(s_batches / f), u32(s_verts / f), t.used >> 10, t.pool >> 10, t.entries, t.uploads,
              t.uploadBytes >> 10, t.evictions, t.inPlace, t.inPlaceBytes >> 10, s_vpCount, s_rcCount, u32(r2gpu_waitTsc / 733333));

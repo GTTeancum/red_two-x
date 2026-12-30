@@ -63,7 +63,11 @@ static int s_back = 1;            // index of the buffer being drawn
 static uint32_t s_fence;          // the last mark sent
 static volatile uint32_t* s_mark; // the GPU writes the marks here
 
-static inline uint32_t* gpuGet(void) { return (uint32_t*)((*(pb_DmaUserAddr + 0x44 / 4)) | 0x80000000u); }
+// Where the GPU reads; inside a called list (gfx_xbox.cpp) it says nothing about the ring: 0
+static inline uint32_t* gpuGet(void) {
+    uint32_t* g = (uint32_t*)((*(pb_DmaUserAddr + 0x44 / 4)) | 0x80000000u);
+    return g >= s_head && g <= s_end + 8 ? g : 0;
+}
 
 void r2gpu_kick(void) {
     if (s_w == s_kicked) return;
@@ -78,6 +82,10 @@ static void waitFor(uint32_t n, int wrap) {
     uint64_t t0 = 0;
     for (;;) {
         uint32_t* g = gpuGet();
+        if (!g) {
+            if (!t0) r2gpu_kick(), t0 = tsc();
+            continue;
+        }
         if (!wrap && g <= s_w) {
             s_limit = s_end;
             break;

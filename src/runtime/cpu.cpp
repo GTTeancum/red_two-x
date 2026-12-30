@@ -269,6 +269,9 @@ void watchStore(u32 a, u32 v, int size) {
 
 // Host-side writes into guest memory (DMA, HLE): same R2_WATCH range, physical addresses.
 void watchHost(u32 phys, u32 len, const char* who) {
+#ifdef R2_XBOX
+    memWritten(phys, len);
+#endif
     if (!g_watch) return;
     if (s_watchValHi > s_watchValLo) {  // R2_WATCH_VALUE: words of the DMA'd data
         const u8* d = physPtr(phys & 0x1FFFFFFC, len);
@@ -348,6 +351,9 @@ void lockedCacheDma() {
     if (!mp) fatal("locked cache DMA to unmapped memory %08X (len %u)", mem, bytes);
     if (load) memcpy(lcp, mp, bytes);
     else memcpy(mp, lcp, bytes);
+#ifdef R2_XBOX
+    if (!load) memWritten(mem, bytes);
+#endif
     s_spr[923] &= ~3u;  // T and F clear: done
 }
 }  // namespace

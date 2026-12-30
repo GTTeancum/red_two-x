@@ -339,8 +339,11 @@ struct Text {
             return true;
         }
         case 371: out = fmt("%s = mftb(c, %u);", R(D).c_str(), spr(w)); return true;
-        case 54: case 86: case 278: case 246: case 566: case 598: case 854: case 470: case 982: case 310: case 438:
-            return true;  // dcbst dcbf dcbt dcbtst tlbsync sync eieio dcbi icbi
+        case 54: case 86: case 470:  // dcbst dcbf dcbi: the hardware will read (or wrote) this block
+            if (g_directMem1Only) out = fmt("cacheOp(u32(%s));", eaX().c_str());
+            return true;
+        case 278: case 246: case 566: case 598: case 854: case 982: case 310: case 438:
+            return true;  // dcbt dcbtst tlbsync sync eieio icbi
         case 306: out = fmt("tlbie(c, %s);", rb.c_str()); return true;
         case 1014: out = fmt("zero32%c(m, u32(%s));", n.cls == Addr::Direct ? 'D' : 'A', eaX().c_str()); return true;
         }
