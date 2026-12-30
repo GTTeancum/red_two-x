@@ -4,8 +4,13 @@
 #include "settings.h"
 
 #include <cstdio>
+#include <cstdlib>
 
 #include "platform_xbox.h"
+
+namespace rt::xbox {
+int g_testMission = -1;
+}
 
 namespace rt::settings {
 
@@ -31,6 +36,8 @@ Settings& get() {
 #ifdef R2_XBOX_SERIAL
         if (FILE* f = fopen("D:\\skip.txt", "rb")) {  // test builds: straight to the menus
             d.skipLogos = d.skipCutscenes = true;
+            char text[16] = {};
+            if (fread(text, 1, sizeof text - 1, f) && text[0] >= '0' && text[0] <= '9') xbox::g_testMission = atoi(text);
             fclose(f);
         }
 #endif

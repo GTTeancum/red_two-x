@@ -107,6 +107,7 @@ inline bool set(u32& reg, u32 v) {
     reg = v;
     return true;
 }
+int s_shiftY = 0;    // screen rows below the EFB's (endFrame)
 u8 s_negative = 0;  // RcKey::negative
 inline u32 bits(u32 v, int at, int n) { return (v >> at) & ((1u << n) - 1); }
 
@@ -739,7 +740,7 @@ void flushState() {
         else m[0][2] = pr[1], m[1][2] = pr[3], m[3][2] = -1.f;
         // to pixels: x' = x scale + w origin
         const float s[3] = {vp[0] * s_scaleX, vp[1] * s_scaleY, vp[2]};
-        const float o[3] = {(vp[3] - s_bias) * s_scaleX, (vp[4] - s_bias) * s_scaleY, vp[5]};
+        const float o[3] = {(vp[3] - s_bias) * s_scaleX, (vp[4] - s_bias + s_shiftY) * s_scaleY, vp[5]};
         u32* p = r2gpu_reserve(5 + 16);
         // The near and far planes clip; but a viewport deeper than the depth buffer (the front
         // end's film) saturates on the GameCube, so there depth is clamped instead
@@ -941,7 +942,7 @@ void flushState() {
         const int x0 = int(bits(s0, 12, 11)) - s_bias, y0 = int(bits(s0, 0, 11)) - s_bias;
         const int x1 = int(bits(s1, 12, 11)) - s_bias + 1, y1 = int(bits(s1, 0, 11)) - s_bias + 1;
         int l = std::clamp(int(x0 * s_scaleX), 0, s_width), r = std::clamp(int(x1 * s_scaleX), 0, s_width);
-        int t = std::clamp(int(y0 * s_scaleY), 0, s_height), b = std::clamp(int(y1 * s_scaleY), 0, s_height);
+        int t = std::clamp(int((y0 + s_shiftY) * s_scaleY), 0, s_height), b = std::clamp(int((y1 + s_shiftY) * s_scaleY), 0, s_height);
         if (s_doneBottom > s_doneTop) {  // rows a finished pass holds stay as they are
             if (t >= s_doneTop && t < s_doneBottom) t = s_doneBottom;
             if (b > s_doneTop && b <= s_doneBottom) b = s_doneTop;
@@ -1046,6 +1047,9 @@ constexpr u32 kClearColor = 0xF0, kClearDepth = 0x03;
 // what a copy's clear clears: what the pixel engine may write
 u32 clearMask() { return (s_bp[0x41] & 8 ? 0x70 : 0) | (s_bp[0x41] & 0x10 ? 0x80 : 0) | (s_bp[0x40] & 0x10 ? kClearDepth : 0); }
 
+// The game draws a letterboxed scene at the top of the EFB and copies it to the middle of its
+// frame buffer. Here it is drawn where it will be seen, going by where the last frame's copies went.
+int s_nextShiftY = 0;
 int s_shownTop = 0, s_shownBottom = 480;  // screen rows the frame's copies show
 
 void endFrame() {
@@ -1065,6 +1069,7 @@ void endFrame() {
     s_topCopied = false;
     s_shownTop = s_height, s_shownBottom = 0;
     s_dirty |= kDTex | kDScissor;
+    if (s_shiftY != s_nextShiftY) s_shiftY = s_nextShiftY, s_dirty |= kDProj;
     s_frames++;
     if (s_frames == 1) xbox::screenLog(false);
 }
@@ -1196,13 +1201,16 @@ void copyToTexture(u32 v, int x0, int y0, u32 w, u32 h) {
 void copy(u32 v) {
     const u32 tl = s_bp[0x49], wh = s_bp[0x4A];
     const u32 w = (wh & 0x3FF) + 1, h = bits(wh, 10, 10) + 1;
-    const int x0 = int(tl & 0x3FF) + s_boxX, y0 = int(bits(tl, 10, 10)) + s_boxY;  // on the screen
+    const int x0 = int(tl & 0x3FF) + s_boxX, y0 = int(bits(tl, 10, 10)) + s_boxY + s_shiftY;  // on the screen
     const bool clear = v & 0x800;
     const int py0 = std::clamp(int(y0 * s_scaleY), 0, s_height), py1 = std::clamp(int((y0 + int(h)) * s_scaleY), 0, s_height);
     if (v & 0x4000) {
         const u32 dest = (s_bp[0x4B] & 0xFFFFFF) << 5, stride = (s_bp[0x4D] & 0x3FF) * 32;
         u32 line = 0, lines = 0;
         if (viLocateCopy(dest, stride, line, lines)) {
+            // where the picture belongs: the frame buffer's lines, in the middle of the screen
+            const int margin = ((480 - int(std::min(lines, 480u))) / 2 + 1) & ~1;
+            s_nextShiftY = int(line) + margin - (y0 - s_shiftY);
             // reaching the bottom completes the frame, and so does a second copy to the top
             const bool completes = line + h >= lines || (line == 0 && s_topCopied);
             if (line == 0) s_topCopied = true;

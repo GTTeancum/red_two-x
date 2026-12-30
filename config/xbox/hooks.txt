@@ -1,2 +1,3 @@
 # Hooks of the original Xbox build only (src/xbox/hle_xbox.cpp), on top of GSWE64's
 hle     BootIntro
+hle     FrontEnd

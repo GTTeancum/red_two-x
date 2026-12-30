@@ -3,6 +3,7 @@
 #include <string>
 
 namespace rt::xbox {
+extern int g_testMission;  // the mission a test build starts with (hle_xbox.cpp), -1: none
 
 struct Video {
     int width = 640, height = 480;  // the mode set (640x480 for 480i and 480p, 1280x720 for 720p)

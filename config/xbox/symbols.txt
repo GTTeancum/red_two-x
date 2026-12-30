@@ -1,2 +1,3 @@
 # Functions the original Xbox build replaces (tools/build_xbox.sh), on top of GSWE64's
 7FC016A0 BootIntro               # the boot screen's level 22: the memory card check, then the LucasArts intro and the logos
+7FC00830 FrontEnd                # the menus, mode 6 of the top-level loop (0x7FDE8254, see MissionStart); returns when the mode changed

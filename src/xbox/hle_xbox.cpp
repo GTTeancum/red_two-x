@@ -2,6 +2,7 @@
 #include "runtime.h"
 #include "settings.h"
 #include "table.h"
+#include "platform_xbox.h"
 
 namespace rt {
 
@@ -13,6 +14,19 @@ void hle_BootIntro(Ctx& c) {
         return;
     }
     ORIG(BootIntro)(c);
+}
+
+// The menus. A test build can go straight to a mission: its number in D:\\skip.txt.
+void hle_FrontEnd(Ctx& c) {
+    if (xbox::g_testMission >= 0) {
+        logf("skip", "straight to mission %d", xbox::g_testMission);
+        wr32(0x7FDE8258, u32(xbox::g_testMission));
+        wr32(0x7FDE825C, 0);
+        wr32(0x7FDE8254, 3);
+        xbox::g_testMission = -1;
+        return;
+    }
+    ORIG(FrontEnd)(c);
 }
 
 }  // namespace rt
