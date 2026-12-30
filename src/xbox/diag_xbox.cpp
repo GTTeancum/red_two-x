@@ -33,7 +33,7 @@ constexpr u32 kMost = 8 * 1024 * 1024;  // the file does not grow past this
 std::atomic<int> s_ringLock{0}, s_fileLock{0};
 
 void take(std::atomic<int>& l) {
-    while (l.exchange(1)) Sleep(0);
+    while (l.exchange(1)) Sleep(1);  // (not 0: that gives way to threads of the same priority only)
 }
 
 inline void outb(unsigned short port, unsigned char v) { __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(port)); }

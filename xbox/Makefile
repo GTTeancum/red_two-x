@@ -26,5 +26,9 @@ CXXFLAGS += -std=c++20 -O2 -fhosted -fbuiltin -fno-strict-overflow -fno-strict-a
             -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable -Wno-invalid-noreturn \
             -I$(SRC)/runtime -I$(SRC)/xbox -I$(GEN)/GSWE64 $(R2_DEFS)
 
+# The game's code for size: the Pentium III's 16 KiB of code cache and 128 KiB behind it are what it
+# waits for most (tools: p3cache in the port's notes).
+$(GEN)/GSWE64/%.obj: CXXFLAGS += -Os -ffunction-sections
+
 LDFLAGS += -map:$(CURDIR)/build/main.map
 include $(NXDK_DIR)/Makefile

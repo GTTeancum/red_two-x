@@ -723,6 +723,26 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
     }
     if (fi.entry != 0) label[size_t(fi.entry)] = 1;
 
+    // Return addresses: C++ has its own, and nothing looks at the guest's but the functions that
+    // do (hooks may): neither set nor kept elsewhere (Xbox build: each costs code and memory traffic).
+    const bool noLr = g_directMem1Only && !fi.lrUsed && !fi.full;
+    // A callee-saved register is a local here, and its place in the Ctx stays as the caller left it
+    // unless something called needs it there: saving it on the guest's stack and getting it back
+    // does nothing then (Xbox build, as above).
+    const RegSet kept = fi.savedFlush | fi.savedClob | fi.savedUse;
+    const auto idle = [&](const Node& n) {
+        if (n.k != NK::Op) return false;
+        if (n.lrOnly && noLr) return true;
+        if (!g_directMem1Only || fi.full) return false;
+        if (n.restores.any()) return !(n.restores & kept).any();
+        if (!(n.saves.g | n.saves.f | n.saves.p) || n.saves.c) return false;
+        const u32 d = rD(n.w), o = op(n.w);
+        if (o == 36) return !(n.saves & kept).any();
+        if (o == 47) return n.saves.g == ~0u << d && !(n.saves & kept).any();
+        if (o == 54) return !(kept.f >> d & 1);
+        if (o == 60 || o == 4) return n.saves.f && n.saves.p && !((kept.f | kept.p) >> d & 1);
+        return false;
+    };
     std::string body;
     bool usesJb = false;
     u32 inl = 0;
@@ -738,7 +758,7 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
             body += inl ? fmt("    // --- %08X expanded\n", inl) : std::string("    // ---\n");
         }
         body += fmt("    // %08X: %08X\n", n.pc, n.w);
-        if (!n.pre.empty()) body += "    " + n.pre + "\n";
+        if (!n.pre.empty() && !idle(n)) body += "    " + n.pre + "\n";
         const RegSet now = dirty[i] | n.def;
         std::string act;
         switch (n.k) {
@@ -751,7 +771,9 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
             break;
         case NK::Call: {
             const bool known = an_.funcs.count(n.target) != 0;
-            act = fmt("c.lr = %s; ", hex(n.pc + 4).c_str()) + flushText(prog_.flushSet(fi, n, now));
+            if (!g_directMem1Only || !known || n.saveCtx || prog_.info(n.target).lrUsed || prog_.info(n.target).hooked || prog_.info(n.target).full)
+                act = fmt("c.lr = %s; ", hex(n.pc + 4).c_str());
+            act += flushText(prog_.flushSet(fi, n, now));
             if (n.saveCtx && known) {
                 act += fmt("RT_SAVECTX_CALL(c, %s, jb);", fn(n.target).c_str());
                 usesJb = true;
@@ -829,7 +851,7 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
     // (left out where a function of a decompilation takes its place: tools/decomp.py)
     o += fmt("#ifndef R2_DECOMP_%08X\n", f.entry);
     o += "void " + name + "(Ctx& __restrict c) {\n";
-    o += fmt("    if (g_trace) [[unlikely]] traceEnter(c, %s);\n", hex(f.entry).c_str());
+    if (!g_directMem1Only) o += fmt("    if (g_trace) [[unlikely]] traceEnter(c, %s);\n", hex(f.entry).c_str());
     o += "    u8* const m = g_base;\n";
     if (usesJb) o += "    JmpBuf jb;\n";
     o += decl;

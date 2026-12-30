@@ -30,6 +30,7 @@ enum class V : u8 {
     Sp,       // r1 at entry + v
     Const,    // v
     Direct,   // an address in MEM1 (small data)
+    Lr,       // what LR held at entry
     EntryCr,  // an mfcr taken while cr2-cr4 held the caller's values
 };
 struct AV {
@@ -75,7 +76,7 @@ struct State {
         slots.erase(std::remove_if(slots.begin(), slots.end(),
                                    [](const Slot& s) {
                                        if (s.k != Slot::Gpr) return false;
-                                       return !(s.av.k == V::EntryCr || (s.av.k == V::Entry && s.av.v >= 13));
+                                       return !(s.av.k == V::EntryCr || s.av.k == V::Lr || (s.av.k == V::Entry && s.av.v >= 13));
                                    }),
                     slots.end());
     }
@@ -714,6 +715,16 @@ bool Program::interpret(FuncInfo& fi) {
                 }
             }
         }
+        n.restores = RegSet{};
+        // the return address on its way to its place on the stack and back
+        n.lrOnly = false;
+        if (o == 31 && xo10(w) == 339 && spr(w) == 8) n.lrOnly = true;
+        else if (o == 31 && xo10(w) == 467 && spr(w) == 8) n.lrOnly = s.g[D].k == V::Lr;
+        else if (o == 36 && ea.k == V::Sp && s.g[D].k == V::Lr) n.lrOnly = true;
+        else if (o == 32 && ea.k == V::Sp && s.slot(s32(ea.v), Slot::Gpr) && s.slot(s32(ea.v), Slot::Gpr)->av.k == V::Lr) n.lrOnly = true;
+        if (!n.lrOnly)
+            for (u32 i = 0; i < 32; i++)
+                if (n.use.g >> i & 1 && s.g[i].k == V::Lr) fi.lrUsed = true;
         n.table = 0;
         if (o == 31 && xo10(w) == 23) {
             if (A && s.g[A].k == V::Const) n.table = s.g[A].v;
@@ -753,6 +764,9 @@ bool Program::interpret(FuncInfo& fi) {
                 else if (b.k == V::Sp && a.k == V::Const) rd = {V::Sp, a.v + b.v}, setD = true;
                 break;
             }
+            case 339:
+                if (spr(w) == 8) rd = {V::Lr, 0}, setD = true;
+                break;
             case 19:  // mfcr
                 if ((s.cr & 0x1C) == 0x1C) rd = {V::EntryCr, 0}, setD = true;
                 break;
@@ -829,6 +843,16 @@ bool Program::interpret(FuncInfo& fi) {
                 }
             }
             if (m.update) ra = ea, setA = true;
+        }
+        if (m.is && !m.store && !m.update && ea.k == V::Sp) {
+            const auto own = [](const AV& v, u32 r) { return r >= 14 && v.k == V::Entry && v.v == r; };
+            if (o == 32 && setD && own(rd, D)) n.restores.g = 1u << D;
+            else if (o == 46 && many.size() == 32 - D) {
+                bool all = true;
+                for (auto& [r, v] : many) all &= own(v, r);
+                if (all) n.restores.g = ~0u << D;
+            } else if (o == 50 && setF && D >= 14 && fd.k == FV::Entry && fd.r == D) n.restores.f = 1u << D;
+            else if ((o == 56 || o == 4) && D >= 14 && pd.k == FV::Entry && pd.r == D) n.restores.p = n.restores.f = 1u << D;
         }
         killRegs(s, n.def);
         if (setD) s.g[D] = rd;

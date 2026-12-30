@@ -107,9 +107,11 @@ struct Node {
     Addr cls = Addr::Any;
     u32 caddr = 0;
     bool sA = false, sB = false, sC = false, sD = false;  // FPR operands that hold single values
+    bool lrOnly = false;        // only hands LR's value on: to or from its place on the stack, or to LR
     bool rawD = false;          // rD / rS's FPR still holds what an lfs loaded (its bits in a local)
     u8 crEntry = 0;             // CR fields (bit n = crn) that still hold the caller's values
     RegSet saves;               // callee-saved registers this only puts on the stack
+    RegSet restores;            // callee-saved registers this gets back from there, and nothing else
     u32 table = 0;              // lwzx: the constant one of its registers holds
     // from the emitted text
     std::string pre, cond, expr;
@@ -122,6 +124,7 @@ struct FuncInfo {
     int entry = 0;
     bool hooked = false;
     bool full = false;       // has a barrier: every register it touches goes through the Ctx there
+    bool lrUsed = false;     // looks at its return address
     bool careful = false;    // SDK / OS code: unknown addresses may be hardware registers
     RegSet touched;          // registers read or written here
     RegSet written;
