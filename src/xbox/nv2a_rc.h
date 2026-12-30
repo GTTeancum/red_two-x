@@ -22,7 +22,8 @@ struct RcKey {
 // ends the way the game's landscapes do: PREV = surface * light, and perhaps a fog from a texture
 // over it. Later passes multiply what is there, or blend over it. Any setup with such a fog can have
 // that in a pass of its own, and GX's own fog comes after everything.
-enum Part : u8 { kSurface = 1, kLight = 2, kHaze = 4, kDetail = 8, kMist = 16 };  // kDetail: the surface's last factor goes with the light; kMist: GX's fog
+enum Part : u8 { kSurface = 1, kLight = 2, kHaze = 4, kDetail = 8, kMist = 16, kBase = 32, kGlow = 64 };  // kDetail: the surface's last factor goes with the light; kMist: GX's fog
+// (kBase and kGlow: PREV = PREV + x * y, the highlights of the craft, is drawn as the one, then the other added)
 
 // Where a combiner stage's constant comes from
 enum : u8 {

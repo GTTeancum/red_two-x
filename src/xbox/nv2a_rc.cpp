@@ -176,9 +176,10 @@ bool slice(const RcKey& k, u32 part, RcKey& out) {
     if (part == (kSurface | kLight)) return m >= 0 && rest(m + 1);
     if (m < 1) return false;
     const Words w(k.color[m], false);
-    if (!plain(w) || w.a != 15 || w.d != 15 || !(w.b == 0 || w.c == 0)) return false;
+    const bool sum = part & (kBase | kGlow);
+    if (sum ? !plain(w) || w.a != 15 || w.d != 0 : !plain(w) || w.a != 15 || w.d != 15 || !(w.b == 0 || w.c == 0)) return false;
     u8 surface = w.b ? w.b : w.c;
-    if (surface != 2 && surface != 4 && surface != 6) return false;
+    if (!sum && surface != 2 && surface != 4 && surface != 6) return false;
     {
         // backwards from the register: what it is made of
         bool need[2][4] = {}, keep[16] = {};
@@ -192,7 +193,12 @@ bool slice(const RcKey& k, u32 part, RcKey& out) {
             by = d.b == surface ? d.c : d.c == surface ? d.b : 15;
             if (by != 8 && by != 2 && by != 4 && by != 6) return false;
         }
-        if (part & kSurface) {
+        if (part == kBase) {
+            need[0][0] = true;
+        } else if (part == kGlow) {
+            for (const u8 x : {w.b, w.c})
+                if (x < 8) need[x & 1][x >> 1] = true;
+        } else if (part & kSurface) {
             need[0][surface / 2] = true;
             if (factor >= 0) from = factor - 1;
         } else {
@@ -221,7 +227,15 @@ bool slice(const RcKey& k, u32 part, RcKey& out) {
         int n = 0;
         for (int s = 0; s < m; s++)
             if (keep[s]) take(n++, s);
-        if (!n) return false;
+        if (!n && part != kGlow) return false;
+        if (part == kGlow) take(n, m), out.color[n++] |= 15, out.alpha[n - 1] = 0x08FFC0;
+        // (the highlights do without the relief of the light: raster + map - the map a little further on)
+        for (int s = 0; part == kGlow && s + 1 < n; s++) {
+            const Words c(out.color[s], false), d(out.color[s + 1], false);
+            if (c.d == 10 && !c.sub && d.sub && d.d == c.dest * 2 && d.b == c.b && d.c == c.c && !((out.order[s] ^ out.order[s + 1]) & 0x47) && c.bias < 3 && d.bias < 3 &&
+                (out.alpha[s + 1] & 0xFFF0) == 0xFFF0)
+                out.color[s + 1] = 0x08FFFA | (u32(d.dest) << 22);
+        }
         if (by && !(part & kSurface)) {
             take(n, by == 8 ? factor : m);
             if (by != 8) out.order[n] = 0x380;
@@ -634,7 +648,8 @@ void rcGenerate(RcProgram& p) {
     if (!p.approximate || p.key.part) return;
     memset(p.parts, 0, sizeof p.parts);
     static const u8 ways[][4] = {{kSurface | kLight, kHaze}, {kSurface, kLight}, {kSurface | kDetail, kLight | kDetail},
-                                 {kSurface, kLight, kHaze}, {kSurface | kDetail, kLight | kDetail, kHaze}};
+                                 {kSurface, kLight, kHaze}, {kSurface | kDetail, kLight | kDetail, kHaze},
+                                 {kBase, kGlow}, {kBase, kGlow, kHaze}};
     Words last(p.key.color[p.key.stages - 1], false);
     const bool haze = last.a == 0 && last.b == 14;
     static RcProgram t;

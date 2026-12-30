@@ -832,7 +832,6 @@ float fogFloat(u32 v) {  // 1.8.11
 
 u32 s_zControl = 1;
 
-void dbgHaze();//DBG
 void flushState() {
     selectPrograms();
     if (s_load->normal) s_setNormal = ~0u;
@@ -1054,6 +1053,7 @@ void flushState() {
         if (s_pass) {  // over what the first pass left: times this one, or mixed with it
             if (s_part == kHaze) sf = 0x302, df = 0x303;
             else if (s_part == kMist) sf = 0x303, df = 0x302;
+            else if (s_part == kGlow) sf = df = 1;
             else sf = 0x306, df = 0;
         }
         p = put(p, NV097_SET_BLEND_ENABLE, blend || subtract);
@@ -1118,33 +1118,8 @@ void flushState() {
         r2gpu_commit(p);
     }
     s_dirty = 0;
-    dbgHaze();//DBG
 }
 
-//DBG<
-void dbgHaze() {
-    static u32 seen[128]; static int n = 0;
-    const u32 st = bits(s_bp[0], 10, 4), o = bits(s_bp[0x28 + st / 2], st & 1 ? 12 : 0, 10), cw = s_bp[0xC0 + 2 * st] & 0xFFFF;
-    if (cw != 0x0E8F || !(o & 0x40)) return;
-    const u32 m = o & 7, c = (o >> 3) & 7, g = s_xr[0x40 + c].u;
-    const u32 im = s_bp[(m < 4 ? 0x94 : 0xB0) + m], row = matrixRow(c), pr = s_xr[0x50 + c].u;
-    const u32 h = im * 31 + g * 7 + st + (s_bp[0xC0] << 3) + (s_bp[0xC2] << 5) + s_part * 99 + (s_xr[0x26].u << 9);
-    for (int i = 0; i < n; i++) if (seen[i] == h) return;
-    if (n == 128) return;
-    seen[n++] = h;
-    const float* f = &s_xf[4 * row].f; const float* q = &s_xf[0x500 + 4 * (pr & 63)].f;
-    logf("haze", "part %u units %u stages %u map %u coord %u texgen %X row %u image %06X size %06X mode %06X post %X vcd %X/%X c0 %06X c1 %06X", s_part, s_rc->units, st + 1, m, c, g, row, im, s_bp[(m < 4 ? 0x88 : 0xA4) + m], s_bp[(m < 4 ? 0x80 : 0x9C) + m], pr, s_sizer.vcdLo, s_sizer.vcdHi, s_bp[0xC0], s_bp[0xC2]);
-    logf("haze", "  m %g %g %g %g | %g %g %g %g | %g %g %g %g", f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11]);
-    logf("haze", "  p %g %g %g %g | %g %g %g %g | %g %g %g %g", q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11]);
-    const u8* tx = physPtr((im << 5) & 0x01FFFFFF, 128 * 64);
-    if (tx) for (int y = 0; y < 64; y += 8) {
-        char b[200]; int k = 0;
-        for (int x = 0; x < 128; x += 8) k += snprintf(b + k, sizeof b - k, " %02X", tx[(y / 4 * 16 + x / 8) * 32 + (x & 7)]);
-        logf("haze", "  tex %02d:%s", y, b);
-    }
-    logf("haze", "  type %u src %u proj %u post %u scaled %u copy su %g sv %g konst %06X %06X", s_vp->key.unit[0].type, s_vp->key.unit[s_rc->units - 1].src, s_vp->key.unit[s_rc->units - 1].proj, s_vp->key.unit[s_rc->units - 1].post, s_vp->key.unit[s_rc->units - 1].scaled, s_boundCopy[s_rc->units - 1].su, s_boundCopy[s_rc->units - 1].sv, s_konst[2][0], s_konst[2][1]);
-}
-//DBG>
 void toPass(int i) {
     if (s_pass == i) return;
     endBatch();

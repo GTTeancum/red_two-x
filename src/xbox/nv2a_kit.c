@@ -4,6 +4,7 @@
 // is waited for each frame, and render target changes through interrupts.
 #include <assert.h>
 #include <hal/video.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -56,11 +57,34 @@ static volatile int s_drawing;
 static VOID __stdcall kitDpc(PKDPC dpc, PVOID ctx, PVOID a, PVOID b);
 #define KeInitializeDpc(dpc, routine, ctx) (KeInitializeDpc)(dpc, kitDpc, ctx)
 
+// pbkit's messages. Most come from its interrupt routine, where nothing may wait (the log can): they
+// are kept for the next frame's end. A MARK_START that arrives while that routine is busy with
+// something else is one of them: it does not know the mark.
 extern void r2gpu_print(const char* fmt, ...);
+static char s_message[200];
+static volatile int s_hasMessage;
+static void kitMessage(const char* fmt, ...) {
+    va_list ap;
+    if (!strncmp(fmt, "Unknown subProgID", 17)) {
+        va_start(ap, fmt);
+        const DWORD id = va_arg(ap, DWORD);
+        va_end(ap);
+        if (id == MARK_START) {
+            s_drawStart = tsc();
+            s_drawing = 1;
+            return;
+        }
+    }
+    if (s_hasMessage) return;
+    va_start(ap, fmt);
+    vsnprintf(s_message, sizeof s_message, fmt, ap);
+    va_end(ap);
+    s_hasMessage = 1;
+}
 #define MmAllocateContiguousMemoryEx kitAlloc
 #define XVideoGetMode kitVideoMode
 #define NtPulseEvent vblankPulse
-#define debugPrint r2gpu_print  // (its errors: the screen is ours)
+#define debugPrint kitMessage  // (its errors: the screen is ours)
 #include <pbkit/pbkit.c>
 #undef MmAllocateContiguousMemoryEx
 #undef XVideoGetMode
@@ -204,6 +228,7 @@ void* r2gpu_backBufferPtr(void) { return (void*)pb_FBAddr[s_back]; }
 uint32_t r2gpu_zetaBuffer(void) { return pb_DSAddr & 0x03FFFFFF; }
 
 void r2gpu_flip(void) {
+    if (s_hasMessage) r2gpu_print("%s", s_message), s_hasMessage = 0;
     uint32_t* p = r2gpu_reserve(16);
     *p++ = R2_M(NV097_WAIT_FOR_IDLE, 1);
     *p++ = 0;
