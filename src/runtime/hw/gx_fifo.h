@@ -25,6 +25,12 @@ using GxSink = void (*)(const u8* cmds, u32 len);
 void gxSetSink(GxSink sink);
 // Display lists are offered whole first: true if the sink ran it (it held nothing but draws)
 void gxSetListSink(bool (*sink)(u32 addr, const u8* p, u32 size));
+// Or the renderer splits the stream itself: it runs the complete commands in [p, p + size), tells how
+// many bytes they took, and hands on what reaches outside it (display lists, gxSyncReg) before it
+// runs them. A list it has no use for as a whole comes back through the same function.
+using GxRunner = size_t (*)(const u8* p, size_t size, bool inList);
+void gxSetRunner(GxRunner run);
+void gxRunnerCommand(const u8* cmd, bool inList);
 void gxSetSyncHook(void (*hook)());  // called when the CPU reads the GP's status or pointers
 
 // FIFO registers: CP (0xCC000000) and the PI's CPU FIFO (0xCC00300C-0x14)

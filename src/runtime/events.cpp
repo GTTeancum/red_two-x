@@ -156,12 +156,11 @@ void timerThread() {
 }  // namespace
 
 #if defined(R2_XBOX)
+// The performance counter is the time stamp counter (733,333,333 Hz); read often, so no divisions
 u64 tbNow() {
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    const u64 d = u64(t.QuadPart - s_qpcStart.QuadPart);
-    const u64 f = u64(s_qpcFreq.QuadPart);
-    return (d / f) * kTbClock + (d % f) * kTbClock / f;
+    const u64 d = __builtin_ia32_rdtsc() - u64(s_qpcStart.QuadPart);
+    constexpr u32 k = u32((u64(kTbClock) << 32) / 733333333u);
+    return u64(u32(d >> 32)) * k + ((u64(u32(d)) * k) >> 32);
 }
 
 void eventsInit() {

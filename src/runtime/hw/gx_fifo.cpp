@@ -24,6 +24,7 @@ namespace {
 
 GxStats s_stats;
 GxSink s_sink = nullptr;
+GxRunner s_runner = nullptr;
 bool (*s_listSink)(u32 addr, const u8* p, u32 size) = nullptr;
 void (*s_syncHook)() = nullptr;  // the renderer catches up (the CPU looks at the GP's progress)
 bool s_log = false;
@@ -69,6 +70,7 @@ void unknownCommand(const u8* p, size_t pos, size_t size, bool dl) {
 // them in runs as they lie in memory, display list contents inline (not the CALL_DL), the ones
 // the CPU waits on alone (gxSyncReg).
 size_t runCommands(const u8* p, size_t size, bool dl) {
+    if (s_runner) return s_runner(p, size, dl);
     size_t pos = 0, run = 0;  // [run, pos): not handed over yet
     const auto handOver = [&](size_t end) {
         if (end > run && s_sink) s_sink(p + run, u32(end - run));
@@ -205,6 +207,17 @@ u32 regPair(u32 lo, u32 hi) { return (u32(s_cpReg[hi / 2] & 0x3FF) << 16) | s_cp
 GxStats& gxStats() { return s_stats; }
 void gxSetSink(GxSink sink) { s_sink = sink; }
 void gxSetListSink(bool (*sink)(u32 addr, const u8* p, u32 size)) { s_listSink = sink; }
+void gxSetRunner(GxRunner run) { s_runner = run; }
+void gxRunnerCommand(const u8* p, bool dl) {
+    if (p[0] == 0x40) {
+        if (!dl) runDisplayList(gxBe32(p + 1), gxBe32(p + 5));
+        return;
+    }
+    const u32 v = gxBe32(p + 1);
+    if (p[1] == 0x45 && (v & 2)) peFinish();
+    else if (p[1] == 0x47) peToken(u16(v), true);
+    else if (p[1] == 0x48) peToken(u16(v), false);
+}
 void gxSetSyncHook(void (*hook)()) { s_syncHook = hook; }
 void gxInit() {
     s_log = envFlag("R2_GX_LOG");
@@ -215,16 +228,50 @@ void gxInit() {
 // --- gather pipe ------------------------------------------------------------------------
 // The CPU's write-gather buffer: memory sees 32-byte bursts (the SDK pads with NOPs to flush).
 constexpr u32 kPipe = 2048;
-alignas(64) u8 g_pipeBuf[kPipe + 64];
+constexpr u32 kPipeRoom = 4096;  // in front of the buffer: the start of a command that is not complete yet (runPipe)
+alignas(64) static u8 s_pipeMem[kPipeRoom + kPipe + 64];
+u8* const g_pipeBuf = s_pipeMem + kPipeRoom;
 u8* g_pipe = g_pipeBuf;
 u8* g_pipeEnd = g_pipeBuf + kPipe;
+
+// Nearly always the GP has read all there was and nothing holds it up: then it takes the bursts from
+// the buffer as they are. Only the pointers move; the FIFO's memory does not get them (nothing reads
+// it but the GP).
+static bool s_inPipe = false;
+static bool runPipe(u32 n) {
+    const u32 wp = s_piWp & 0x03FFFFE0;
+    if (s_piEnd != s_cpEnd || s_piBase != s_cpBase || wp != s_cpWp || s_cpRp != s_cpWp || !s_piEnd) return false;
+    if ((s_cpCr & CR_BP) && s_cpBp - wp <= n) return false;
+    if (wp + n >= s_piEnd + 32 || !physPtr(wp, n)) return false;
+    const u32 before = u32(s_cmd.size());
+    if (before > kPipeRoom) return false;
+    if (before) {
+        memcpy(g_pipeBuf - before, s_cmd.data(), before);
+        s_cmd.clear();
+    }
+    s_piWp += n;
+    s_cpWp = s_cpRp = wp + n;
+    s_inPipe = true;
+    const u8* const p = g_pipeBuf - before;
+    const size_t used = runCommands(p, before + n, false);
+    s_inPipe = false;
+    if (used < before + n) s_cmd.assign(p + used, p + before + n);
+    return true;
+}
 
 // The complete bursts in the buffer go to the CPU FIFO; what is left of the last one stays.
 void pipeSync() {
     const u32 have = u32(g_pipe - g_pipeBuf), n = have & ~31u;
-    if (!n) return;
+    if (!n || s_inPipe) return;
     s_stats.bytes += n;
     const bool link = s_cpCr & CR_LINK;
+    if (link && (s_cpCr & CR_READ) && runPipe(n)) {
+        const u32 left = have - n;
+        for (u32 i = 0; i < left; i += 4) memcpy(g_pipeBuf + i, g_pipeBuf + n + i, 4);
+        g_pipe = g_pipeBuf + left;
+        if (s_cpCr & (CR_BPINT | CR_OVFINT | CR_UNFINT)) cpUpdateIrq();
+        return;
+    }
     for (u32 done = 0; done < n;) {
         const u32 wp = s_piWp & 0x03FFFFE0, end = s_piEnd + 32;
         u32 k = n - done;

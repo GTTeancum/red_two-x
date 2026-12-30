@@ -1525,7 +1525,25 @@ u32 clearMask() { return (s_bp[0x41] & 8 ? 0x70 : 0) | (s_bp[0x41] & 0x10 ? 0x80
 int s_nextShiftY = 0;
 int s_shownTop = 0, s_shownBottom = 480;  // screen rows the frame's copies show
 
+// Where the frames' time goes: the CPU's work, its waits for the GPU, and nothing to do (the game
+// waits for a retrace)
+struct {
+    u64 last = 0, idle = 0;
+    u32 work = 0, wait = 0, rest = 0, worst = 0, frames = 0;  // us, since the last report
+} s_time;
+void timeFrame() {
+    const u64 now = tbNow();
+    const u32 all = u32((now - s_time.last) * 10 / 405), rest = u32((g_idleTb - s_time.idle) * 10 / 405), wait = u32(r2gpu_waitTsc * 3 / 2200);
+    s_time.last = now, s_time.idle = g_idleTb;
+    r2gpu_waitTsc = 0;
+    const u32 work = all > rest + wait ? all - rest - wait : 0;
+    s_time.work += work, s_time.wait += wait, s_time.rest += rest;
+    s_time.worst = std::max(s_time.worst, work);
+    s_time.frames++;
+}
+
 void endFrame() {
+    timeFrame();
     s_passFresh = true;
     endBatch();
     // what the game drew outside the picture it copies is not seen
@@ -1769,7 +1787,7 @@ void bp(u32 raw) {
     s_bp[reg] = v;
     switch (reg >> 4) {
     case 0x0:
-        if (reg == 0) s_dirty |= kDTev | kDPixel | ((was ^ v) & 0x80000 ? kDProj : 0);
+        if (reg == 0) s_dirty |= ((was ^ v) & 0x3C00 ? kDTev : 0) | ((was ^ v) & 0xC000 ? kDPixel : 0) | ((was ^ v) & 0x80000 ? kDProj : 0);
         break;
     case 0x2:
         if (reg <= 0x21) s_dirty |= kDScissor;
@@ -1838,30 +1856,51 @@ void xf(u32 at, const u8* d, u32 n) {
     }
 }
 
-void sink(const u8* p, u32 len) {
-    if (!s_ready) return;
-    for (u32 pos = 0; pos < len;) {
-        const u8* q = p + pos;
-        const u8 op = q[0];
-        const u32 n = u32(s_sizer.length(q, len - pos));
-        if (!n) break;
-        pos += n;
-        if (op >= 0x80) {
-            if (op < 0xC0 && !s_skipDraws) draw(q, n);
-            continue;
-        }
-        switch (op) {
-        case 0x61: bp(gxBe32(q + 1)); break;
-        case 0x08: cp(q[1], gxBe32(q + 2)); break;
-        case 0x10: xf(gxBe32(q + 1) & 0xFFFF, q + 5, (n - 5) / 4); break;
-        case 0x20: case 0x28: case 0x30: case 0x38: {  // from arrays 12..15
-            const u32 a = 12 + (op - 0x20) / 8, w = gxBe16(q + 3), cnt = (w >> 12) + 1;
+// The command stream (GxRunner)
+size_t run(const u8* const from, size_t size, bool inList) {
+    const u8 *p = from, *const end = from + size;
+    while (p < end) {
+        const u8 op = *p;
+        const size_t left = size_t(end - p);
+        if (op == 0x61) {
+            if (left < 5) break;
+            if (gxSyncReg(p[1])) [[unlikely]] gxRunnerCommand(p, inList);
+            bp(gxBe32(p + 1));
+            p += 5;
+        } else if (op >= 0x80) {
+            if (op >= 0xC0) {
+                p++;
+                continue;
+            }
+            const size_t n = s_sizer.length(p, left);
+            if (!n || n > left) break;
+            if (!s_skipDraws) draw(p, u32(n));
+            p += n;
+        } else if (op == 0x10) {
+            if (left < 5) break;
+            const u32 n = gxBe16(p + 1) + 1;
+            if (left < 5 + 4 * n) break;
+            xf(gxBe16(p + 3), p + 5, n);
+            p += 5 + 4 * n;
+        } else if (op == 0x08) {
+            if (left < 6) break;
+            cp(p[1], gxBe32(p + 2));
+            p += 6;
+        } else if (op == 0x40) {
+            if (left < 9) break;
+            gxRunnerCommand(p, inList);
+            p += 9;
+        } else if (op == 0x20 || op == 0x28 || op == 0x30 || op == 0x38) {  // XF from arrays 12..15
+            if (left < 5) break;
+            const u32 a = 12 + (op - 0x20) / 8, w = gxBe16(p + 3), cnt = (w >> 12) + 1;
             const u32 stride = s_cp[0xB0 + a] & 0xFF;
-            if (const u8* d = physPtr((s_cp[0xA0 + a] & 0x03FFFFFF) + gxBe16(q + 1) * (stride ? stride : 4), cnt * 4)) xf(w & 0xFFF, d, cnt);
-            break;
-        }
+            if (const u8* d = physPtr((s_cp[0xA0 + a] & 0x03FFFFFF) + gxBe16(p + 1) * (stride ? stride : 4), cnt * 4)) xf(w & 0xFFF, d, cnt);
+            p += 5;
+        } else {
+            p++;  // NOP, or nothing we know
         }
     }
+    return size_t(p - from);
 }
 
 void initState() {
@@ -1914,7 +1953,7 @@ bool init(int, char**, std::string&, const std::string&) {
     s_shownTop = s_height, s_shownBottom = 0;
     r2gpu_kick();
     s_ready = true;
-    gxSetSink(sink);
+    gxSetRunner(run);
     gxSetListSink(drawList);
     return true;
 }
@@ -1929,12 +1968,14 @@ void vblank() {
         logf("gfx", "display lists a frame: %u called, %u made, %u changed, %u dropped, %u not kept; pool %u of %u KiB", u32(s_listStats.calls / f), u32(s_listStats.made / f),
              u32(s_listStats.changed / f), u32(s_listStats.dropped / f), u32(s_listStats.loose / f), s_listNext / 256, s_listPoolWords / 256);
         s_listStats = {};
-        logf("gfx", "%u frames in 300 vblanks; a frame: %u draws, %u batches, %u vertices; textures %u of %u KiB, %u entries, %u uploads (%u KiB), %u evicted, %u in place (%u KiB); %u programs, %u combiner setups; waited %u ms",
+        logf("gfx", "%u frames in 300 vblanks; a frame: %u draws, %u batches, %u vertices; textures %u of %u KiB, %u entries, %u uploads (%u KiB), %u evicted, %u in place (%u KiB); %u programs, %u combiner setups",
              u32(s_frames - frames), u32(s_draws / f), u32(s_batches / f), u32(s_verts / f), t.used >> 10, t.pool >> 10, t.entries, t.uploads,
-             t.uploadBytes >> 10, t.evictions, t.inPlace, t.inPlaceBytes >> 10, s_vpCount, s_rcCount, u32(r2gpu_waitTsc / 733333));
+             t.uploadBytes >> 10, t.evictions, t.inPlace, t.inPlaceBytes >> 10, s_vpCount, s_rcCount);
+        if (const u32 k = s_time.frames)
+            logf("time", "%u frames in 5 s; a frame: CPU %u us (worst %u), waiting for the GPU %u us, idle %u us", k, s_time.work / k, s_time.worst, s_time.wait / k, s_time.rest / k);
+        s_time.work = s_time.wait = s_time.rest = s_time.worst = s_time.frames = 0;
         frames = s_frames;
         s_draws = s_batches = s_verts = 0;
-        r2gpu_waitTsc = 0;
     }
 }
 u64 frames() { return s_frames; }

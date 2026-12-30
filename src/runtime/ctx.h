@@ -57,7 +57,7 @@ void memWritten(u32 phys, u32 len);
 void watchHost(u32 phys, u32 len, const char* who);  // DMA/HLE writes (call after writing)
 
 // The write-gather pipe's buffer (hw/gx_fifo.cpp; gen.h gp32 ...)
-extern u8 g_pipeBuf[];
+extern u8* const g_pipeBuf;
 extern u8* g_pipe;
 extern u8* g_pipeEnd;
 void pipeFull();
