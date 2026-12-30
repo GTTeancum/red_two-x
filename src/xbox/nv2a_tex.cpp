@@ -35,6 +35,7 @@ extern u32 g_mem1Phys;
 
 namespace rt::nv {
 extern u32 g_texHoleGen;
+extern void (*g_texBeforeWait)();
 namespace {
 
 constexpr u32 kGranule = 512;
@@ -165,6 +166,7 @@ Entry* allocate(u64 key, u32 bytes, Kind kind) {
         if (evictOne(true)) continue;
         // everything left is in use by the frame being built: the GPU finishes what it has, then
         // the oldest of this frame's textures go (they are converted again if they come back)
+        g_texBeforeWait();
         r2gpu_wait(r2gpu_fence());
         s_frame++;
         s_fences[s_frame - 1 & 3] = r2gpu_fence();
@@ -858,6 +860,7 @@ const Tex* inPlace(u32 addr, u32 fmt, u32 image0, u32 w, u32 h, u32 levels) {
 }  // namespace
 
 u32 g_texHoleGen = 0;
+void (*g_texBeforeWait)() = nullptr;
 bool texHoled(u32 image3) {
     const u32 a = (image3 & 0x1FFFFF) << 5, h = holedHash(a);
     if (!(s_holedFilter[h >> 5] >> (h & 31) & 1)) return false;
@@ -1111,7 +1114,7 @@ const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, bool depth, u32 gxForm
     const u32 pitch = (w * bpp / 8 + 63) & ~63u;
     Entry* e = find(key);
     if (e && (e->tex.rect != ((w << 16) | h) || (e->tex.pitchReg >> 16) != pitch)) {
-        if (!idle(*e)) r2gpu_wait(e->lastUse == s_frame ? r2gpu_fence() : s_fences[e->lastUse & 3]);
+        if (!idle(*e)) g_texBeforeWait(), r2gpu_wait(e->lastUse == s_frame ? r2gpu_fence() : s_fences[e->lastUse & 3]);
         drop(int(e - s_entries));
         e = nullptr;
     }

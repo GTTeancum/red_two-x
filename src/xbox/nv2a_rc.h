@@ -45,6 +45,7 @@ struct RcProgram {
     u8 count;        // combiner stages
     u8 units;        // textures
     bool ras1;       // uses color channel 1
+    u8 reads;        // a bit a color channel the combiners read
     bool approximate;
     struct {
         u8 map, coord;

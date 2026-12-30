@@ -164,7 +164,7 @@ void vpGenerate(VpProgram& p) {
     }
     // colors
     bool lit = false;
-    for (u32 i = 0; i < k.numChans; i++) lit |= ((k.chan[i] | k.chan[2 + i]) & 2) != 0;
+    for (u32 i = 0; i < k.numChans; i++) lit |= !(k.unread >> i & 1) && ((k.chan[i] | k.chan[2 + i]) & 2) != 0;
     if (lit && k.normal) {
         a.op(DP3, X, 1, v(2), cA(kCNrm));
         a.op(DP3, Y, 1, v(2), cA(kCNrm + 1));
@@ -176,6 +176,7 @@ void vpGenerate(VpProgram& p) {
         a.op(MOV, XYZ, 1, c(kCOne, "xxyx"));
     }
     for (u32 i = 0; i < 2; i++) {
+        if (k.unread >> i & 1) continue;
         if (i >= k.numChans) {
             if (i == 0) {
                 if (k.colors & 1) a.out(MOV, XYZW, oD0, v(3), Asm::none, XYZW, 8);

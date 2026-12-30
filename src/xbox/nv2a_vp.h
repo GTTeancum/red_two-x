@@ -32,6 +32,7 @@ struct VpKey {
     u8 normal;     // a normal
     u8 colors;     // bit 0, 1: color 0, 1 per vertex
     u8 numChans;
+    u8 unread;     // a bit a color nobody reads
     u8 numUnits;   // texture units
     u8 fog;
     u8 texMtxIdx;  // bit u: unit u's matrix row comes per vertex (v15)

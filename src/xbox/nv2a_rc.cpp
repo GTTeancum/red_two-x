@@ -723,6 +723,14 @@ bool whole(RcProgram& p, u8 holes) {
     p.holes = holes;
     generate(p, true);
     if (p.approximate) generate(p, false);  // (constants read where they are can be too many for a stage)
+    p.reads = 0;
+    const auto look = [&](u32 in) {
+        for (; in; in >>= 8)
+            if ((in & 15) == rV0) p.reads |= 1;
+            else if ((in & 15) == rV1) p.reads |= 2;
+    };
+    for (int i = 0; i < p.count; i++) look(p.colorIn[i]), look(p.alphaIn[i]);
+    look(p.final0), look(p.final1);
     return !p.approximate;
 }
 

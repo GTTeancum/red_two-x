@@ -146,6 +146,19 @@ int s_drawnTop = 0x7FFF, s_drawnBottom = -1;  // rows drawn to since they were c
 int s_clipTop = 0, s_clipBottom = 0;   // rows the current scissor lets through (back buffer pixels)
 u32 s_draws = 0, s_batches = 0, s_verts = 0;
 
+// Where commands go: to the GPU's push buffer, or while something is prepared to be sent more than once into memory
+u32* s_capture = nullptr;
+bool s_running = false;  // (runDraw)
+void runEnd();
+inline u32* reserve(u32 n) {
+    if (s_capture) return s_capture;
+    if (s_running) runEnd();
+    return r2gpu_reserve(n);
+}
+inline void commit(u32* p) {
+    if (s_capture) s_capture = p;
+    else r2gpu_commit(p);
+}
 inline u32* put(u32* p, u32 method, u32 v) {
     p[0] = R2_M(method, 1);
     p[1] = v;
@@ -160,9 +173,9 @@ inline u32* putf(u32* p, float v) {
 u32 s_open = 0;  // the NV2A primitive of the open batch, 0: none
 void endBatch() {
     if (!s_open) return;
-    u32* p = r2gpu_reserve(2);
+    u32* p = reserve(2);
     p = put(p, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_END);
-    r2gpu_commit(p);
+    commit(p);
     s_open = 0;
 }
 
@@ -220,7 +233,7 @@ struct VertexFormat {
 };
 u32 s_lastFormat[16];
 
-void uploadVp(VpProgram* v) {
+void loadVp(VpProgram* v) {
     if (v->at < 0) {
         const int n = v->length;
         if (s_vpNext + n > kVpSlots) s_vpNext = 0;
@@ -230,7 +243,7 @@ void uploadVp(VpProgram* v) {
         }
         v->at = s16(s_vpNext);
         s_vpNext += n;
-        u32* p = r2gpu_reserve(2 + n * 5);
+        u32* p = r2gpu_reserve(2 + n * 5);  // (at once, not with what is captured: runStart)
         p = put(p, NV097_SET_TRANSFORM_PROGRAM_LOAD, v->at);
         for (int i = 0; i < n; i += 8) {
             const int k = std::min(8, n - i);
@@ -240,9 +253,12 @@ void uploadVp(VpProgram* v) {
         }
         r2gpu_commit(p);
     }
-    u32* p = r2gpu_reserve(2);
+}
+void uploadVp(VpProgram* v) {
+    loadVp(v);
+    u32* p = reserve(2);
     p = put(p, NV097_SET_TRANSFORM_PROGRAM_START, v->at);
-    r2gpu_commit(p);
+    commit(p);
 }
 
 VpProgram* findVp(const VpKey& k) {
@@ -695,7 +711,7 @@ void selectPrograms() {
         if (r != s_rc) {
             s_rc = r;
             s_dirty |= kDVp | kDFormat | kDTex | kDTevConst;
-            u32* p = r2gpu_reserve(64);
+            u32* p = reserve(64);
             const u32 n = r->count;
             *p++ = R2_M(NV097_SET_COMBINER_ALPHA_ICW, n);
             memcpy(p, r->alphaIn, 4 * n), p += n;
@@ -712,7 +728,7 @@ void selectPrograms() {
             u32 modes = 0;
             for (u32 u = 0; u < r->units; u++) modes |= 1u << (5 * u);  // 2D, projective
             p = put(p, NV097_SET_SHADER_STAGE_PROGRAM, modes);
-            r2gpu_commit(p);
+            commit(p);
         }
         s_dirty &= ~(kDTev | kDPass);
     }
@@ -724,10 +740,10 @@ void selectPrograms() {
         s_dirty |= kDMisc | kDVp;
         if (memcmp(s_lastFormat, s_load->fmt, sizeof s_lastFormat)) {
             memcpy(s_lastFormat, s_load->fmt, sizeof s_lastFormat);
-            u32* p = r2gpu_reserve(17);
+            u32* p = reserve(17);
             *p++ = R2_M(NV097_SET_VERTEX_DATA_ARRAY_FORMAT, 16);
             memcpy(p, s_load->fmt, 64);
-            r2gpu_commit(p + 16);
+            commit(p + 16);
         }
         s_dirty &= ~kDFormat;
     }
@@ -739,10 +755,16 @@ void selectPrograms() {
         k.mtxIdx = L.pn;
         k.colors = L.colors;
         k.numChans = u8(std::min(2u, s_xr[0x09].u & 7));
+        k.unread = u8(~s_rc->reads & 3);  // (a later pass of the ground does without the lighting)
+        for (u32 u = 0; u < s_rc->units; u++) {
+            const u32 type = bits(s_xr[0x40 + s_rc->unit[u].coord].u, 4, 3);
+            if (type == 2 || type == 3) k.unread &= u8(~(1u << (type - 2)));
+        }
         k.numUnits = s_rc->units;
         k.fog = s_rc->fog;
         bool lit = false;
         for (u32 i = 0; i < k.numChans; i++) {
+            if (k.unread >> i & 1) continue;
             k.chan[i] = u16(s_xr[0x0E + i].u & 0x7FFF);
             k.chan[2 + i] = u16(s_xr[0x10 + i].u & 0x7FFF);
             for (const u32 c : {k.chan[i], k.chan[2 + i]})
@@ -805,6 +827,14 @@ void selectPrograms() {
 }
 
 Tex s_boundCopy[4];
+struct Bound {
+    u32 regs[5];
+    bool operator==(const Bound& b) const { return !memcmp(regs, b.regs, sizeof regs); }
+};
+Bound s_bound[4];  // the registers the units' textures were bound for; the first is ~0 when they have to be again
+void unbind() {
+    for (Bound& b : s_bound) b.regs[0] = ~0u;
+}
 u32 s_hole[4];  // the units' Tex::hole
 
 // The textures of the units, and what of them the vertex program has to know
@@ -812,17 +842,23 @@ void bindTextures(VpKey& k) {
     for (u32 u = 0; u < s_rc->units; u++) {
         const u32 m = s_rc->unit[u].map, base = m < 4 ? 0x80 + m : 0xA0 + m - 4;
         const u32 mode0 = s_bp[base], mode1 = s_bp[base + 4];
+        const Bound now{{mode0, mode1, s_bp[base + 8], s_bp[base + 20], s_bp[base + 24]}};
+        if (now == s_bound[u]) {
+            k.unit[u].scaled = s_boundCopy[u].scaled || (k.unit[u].type == 4);
+            continue;
+        }
+        s_bound[u] = now;
         const u32 minF = bits(mode0, 5, 3);
         const bool mips = minF & 3 && bits(mode1, 8, 8) > 0;
         const u32 levels = mips ? (bits(mode1, 8, 8) + 15) / 16 + 1 : 1;
         const Tex* t = texGet(s_bp[base + 8], s_bp[base + 20], s_bp[base + 24], levels);
         if (!t) t = texWhite();  // (a stage that reads a disabled texture stops XEMU)
-        u32* p = r2gpu_reserve(24);
+        u32* p = reserve(24);
         const u32 at = 64 * u;
         if (!t) {
             s_boundCopy[u] = Tex{};
             p = put(p, NV097_SET_TEXTURE_CONTROL0 + at, 0);
-            r2gpu_commit(p);
+            commit(p);
             continue;
         }
         s_boundCopy[u] = *t;
@@ -845,7 +881,7 @@ void bindTextures(VpKey& k) {
         *p++ = R2_M(NV097_SET_TEXTURE_IMAGE_RECT + at, 2);
         *p++ = t->rect;
         *p++ = t->palette;
-        r2gpu_commit(p);
+        commit(p);
     }
 }
 
@@ -861,20 +897,20 @@ void flushMatrices() {
     };
     for (u32 w = 0; w < 2; w++) {
         runs(s_mtxDirty[w], [&](u32 at, u32 n) {
-            u32* p = r2gpu_reserve(3 + 4 * n);
+            u32* p = reserve(3 + 4 * n);
             p = constants(p, kCMtx + 32 * w + at, n);
             const Word* from = &s_xf[4 * (32 * w + at)];
             for (u32 i = 0; i < 4 * n; i++) p[i] = from[i].u;
-            r2gpu_commit(p + 4 * n);
+            commit(p + 4 * n);
         });
         s_mtxDirty[w] = 0;
     }
     runs(s_nrmDirty, [&](u32 at, u32 n) {
-        u32* p = r2gpu_reserve(3 + 4 * n);
+        u32* p = reserve(3 + 4 * n);
         p = constants(p, kCNrm + at, n);
         const Word* from = &s_xf[0x400 + 3 * at];
         for (; n; n--, p += 4, from += 3) p[0] = from[0].u, p[1] = from[1].u, p[2] = from[2].u, p[3] = 0;
-        r2gpu_commit(p);
+        commit(p);
     });
     s_nrmDirty = 0;
 }
@@ -885,6 +921,47 @@ float fogFloat(u32 v) {  // 1.8.11
     return w.f;
 }
 
+void tevConstants() {  // the combiners' factors
+    const auto part = [](u32 v, int at) { return u32(std::clamp(s32(v << (21 - at)) >> 21, 0, 255)); };  // 11 bits, signed
+    // (value + 1) / 2 of a value in -1..1
+    const auto half = [](u32 v, int at) { return u32((std::clamp(s32(v << (21 - at)) >> 21, -255, 255) + 256) >> 1); };
+    const auto rgbOf = [&](u32 f) -> u32 {
+        if (f >= kFacHole) return s_hole[f - kFacHole];
+        if (f >= kFacSigned) {
+            const u32* c = s_tevReg[f - kFacSigned];
+            return (half(c[0], 0) << 16) | (half(c[1], 12) << 8) | half(c[1], 0);
+        }
+        if (f >= kFacKonst) {
+            const u32 sel = f - kFacKonst;
+            if (sel < 8) return (255 * (8 - sel) / 8) * 0x010101u;
+            if (sel < 12) return 0;
+            const u32 *c = s_konst[sel & 3], r = c[0] & 255, a = bits(c[0], 12, 8), g = bits(c[1], 12, 8), b = c[1] & 255;
+            switch (sel >> 2) {
+            case 3: return (r << 16) | (g << 8) | b;
+            case 4: return r * 0x010101u;
+            case 5: return g * 0x010101u;
+            case 6: return b * 0x010101u;
+            default: return a * 0x010101u;
+            }
+        }
+        if (!f) return 0;
+        const u32* c = s_tevReg[f - kFacReg];
+        return (part(c[0], 0) << 16) | (part(c[1], 12) << 8) | part(c[1], 0);
+    };
+    const auto alphaOf = [&](u32 f) -> u32 {
+        if (f >= kFacSigned) return half(s_tevReg[f - kFacSigned][0], 12);
+        if (f >= kFacKonst) return rgbOf(f) & 255;  // (a color constant's selectors repeat one component)
+        return f ? part(s_tevReg[f - kFacReg][0], 12) : 0;
+    };
+    const u32 n = s_rc->count;
+    u32* p = reserve(18);
+    for (int k = 0; k < 2; k++) {
+        *p++ = R2_M(k ? NV097_SET_COMBINER_FACTOR1 : NV097_SET_COMBINER_FACTOR0, n);
+        for (u32 i = 0; i < n; i++) *p++ = (alphaOf(s_rc->fac[i][k].a) << 24) | rgbOf(s_rc->fac[i][k].rgb);
+    }
+    commit(p);
+}
+
 u32 s_zControl = 1;
 
 void flushState() {
@@ -893,10 +970,10 @@ void flushState() {
     else if (s_vp->key.normal && s_lastNormal != s_setNormal) {
         s_setNormal = s_lastNormal;
         const auto part = [](int at, int n) { return float(s32(s_lastNormal << (32 - at - n)) >> (32 - n)) / float((1 << (n - 1)) - 1); };
-        u32* p = r2gpu_reserve(5);
+        u32* p = reserve(5);
         *p++ = R2_M(NV097_SET_VERTEX_DATA4F_M + 16 * 2, 4);
         p = putf(putf(putf(putf(p, part(0, 11)), part(11, 11)), part(22, 10)), 1.f);
-        r2gpu_commit(p);
+        commit(p);
     }
     const u32 d = s_dirty;
     if (d & kDMtx) flushMatrices();
@@ -916,7 +993,7 @@ void flushState() {
         // to pixels: x' = x scale + w origin
         const float s[3] = {vp[0] * s_scaleX, vp[1] * s_scaleY, vp[2]};
         const float o[3] = {(vp[3] - s_bias) * s_scaleX, (vp[4] - s_bias + s_shiftY) * s_scaleY, vp[5]};
-        u32* p = r2gpu_reserve(5 + 16 + 7);
+        u32* p = reserve(5 + 16 + 7);
         // The near and far planes clip; but a viewport deeper than the depth buffer (the front
         // end's film) saturates on the GameCube, so there depth is clamped instead
         const u32 z = vp[5] > 16777216.f || vp[5] - vp[2] < -1.f ? 0x10 : 1;
@@ -934,11 +1011,11 @@ void flushState() {
         for (int c = 0; c < 4; c++) p = putf(p, m[3][c]);
         p = constants(p, kCScreen, 1);
         p = putf(putf(putf(putf(p, o[0]), o[1]), oz), 0.f);
-        r2gpu_commit(p);
+        commit(p);
         s_dirty |= kDFog;
     }
     if (d & kDMisc) {
-        u32* p = r2gpu_reserve(3 + 4 + 3 + 4 + 3 + 16);
+        u32* p = reserve(3 + 4 + 3 + 4 + 3 + 16);
         p = constants(p, kCMisc, 1);
         p = putf(p, s_load->posScale);
         p = putf(p, float(s_xr[0x18].u & 63));
@@ -957,17 +1034,17 @@ void flushState() {
                 p = putf(p, 1.f);
             }
         }
-        r2gpu_commit(p);
+        commit(p);
         for (u32 u = 0; u < s_rc->units; u++) {
             if (s_vp->key.unit[u].post || s_vp->key.depth[u].post) s_dirty |= kDPost;
             if (const u32 z = s_rc->unit[u].shadow) {
-                p = r2gpu_reserve(7);
+                p = reserve(7);
                 p = constants(p, kCShadow + u, 1);
                 p = putf(p, float(matrixRow(z - 1)));
                 p = putf(p, 65536.f);
                 p = putf(p, 0.f);
                 p = putf(p, 0.f);
-                r2gpu_commit(p);
+                commit(p);
             }
         }
     }
@@ -975,44 +1052,44 @@ void flushState() {
         for (u32 u = 0; u < s_rc->units; u++) {
             if (s_vp->key.depth[u].post) {
                 const u32 row = s_xr[0x50 + s_rc->unit[u].shadow - 1].u & 63;
-                u32* p = r2gpu_reserve(3 + 8);
+                u32* p = reserve(3 + 8);
                 p = constants(p, kCShadowPost + 2 * u, 2);
                 for (u32 r = 0; r < 3; r += 2, p += 4) memcpy(p, &s_xf[0x500 + 4 * ((row + r) & 63)], 16);
-                r2gpu_commit(p);
+                commit(p);
             }
             if (!s_vp->key.unit[u].post) continue;
             const u32 row = s_xr[0x50 + s_rc->unit[u].coord].u & 63;
-            u32* p = r2gpu_reserve(3 + 12);
+            u32* p = reserve(3 + 12);
             p = constants(p, kCPost + 3 * u, 3);
             for (u32 r = 0; r < 3; r++, p += 4) memcpy(p, &s_xf[0x500 + 4 * ((row + r) & 63)], 16);
-            r2gpu_commit(p);
+            commit(p);
         }
     }
     if (d & kDChan) {
-        u32* p = r2gpu_reserve(3 + 16);
+        u32* p = reserve(3 + 16);
         p = constants(p, kCMat, 4);
         for (const u32 reg : {0x0C, 0x0D, 0x0A, 0x0B}) {
             const u32 c = s_xr[reg].u;
             for (int sh = 24; sh >= 0; sh -= 8) p = putf(p, float((c >> sh) & 255) * (1.f / 255.f));
         }
-        r2gpu_commit(p);
+        commit(p);
     }
     if (d & kDLight) {
         for (u32 l = 0; l < 8; l++) {
             const Word* w = &s_xf[0x600 + 16 * l];
-            u32* p = r2gpu_reserve(3 + 20);
+            u32* p = reserve(3 + 20);
             p = constants(p, kCLight + 5 * l, 5);
             p = putf(p, w[10].f), p = putf(p, w[11].f), p = putf(p, w[12].f), p = putf(p, 1.f);
             p = putf(p, w[13].f), p = putf(p, w[14].f), p = putf(p, w[15].f), p = putf(p, 0.f);
             for (int sh = 24; sh >= 0; sh -= 8) p = putf(p, float((w[3].u >> sh) & 255) * (1.f / 255.f));
             p = putf(p, w[4].f), p = putf(p, w[5].f), p = putf(p, w[6].f), p = putf(p, 0.f);
             p = putf(p, w[7].f), p = putf(p, w[8].f), p = putf(p, w[9].f), p = putf(p, 0.f);
-            r2gpu_commit(p);
+            commit(p);
         }
     }
     if (s_dirty & kDFog) {
         const u32 type = bits(s_bp[0xF1], 21, 3);
-        u32* p = r2gpu_reserve(24);
+        u32* p = reserve(24);
         p = put(p, NV097_SET_FOG_ENABLE, type != 0);
         if (type) {
             // GX: depth a / (b - z) - c for perspective, a z - c for orthographic views, from the
@@ -1047,50 +1124,11 @@ void flushState() {
             p = constants(p, kCFog, 1);
             p = putf(p, k), p = putf(p, o - c), p = putf(p, 0.f), p = putf(p, 0.f);
         }
-        r2gpu_commit(p);
+        commit(p);
     }
-    if (d & kDTevConst) {
-        const auto part = [](u32 v, int at) { return u32(std::clamp(s32(v << (21 - at)) >> 21, 0, 255)); };  // 11 bits, signed
-        // (value + 1) / 2 of a value in -1..1
-        const auto half = [](u32 v, int at) { return u32((std::clamp(s32(v << (21 - at)) >> 21, -255, 255) + 256) >> 1); };
-        const auto rgbOf = [&](u32 f) -> u32 {
-            if (f >= kFacHole) return s_hole[f - kFacHole];
-            if (f >= kFacSigned) {
-                const u32* c = s_tevReg[f - kFacSigned];
-                return (half(c[0], 0) << 16) | (half(c[1], 12) << 8) | half(c[1], 0);
-            }
-            if (f >= kFacKonst) {
-                const u32 sel = f - kFacKonst;
-                if (sel < 8) return (255 * (8 - sel) / 8) * 0x010101u;
-                if (sel < 12) return 0;
-                const u32 *c = s_konst[sel & 3], r = c[0] & 255, a = bits(c[0], 12, 8), g = bits(c[1], 12, 8), b = c[1] & 255;
-                switch (sel >> 2) {
-                case 3: return (r << 16) | (g << 8) | b;
-                case 4: return r * 0x010101u;
-                case 5: return g * 0x010101u;
-                case 6: return b * 0x010101u;
-                default: return a * 0x010101u;
-                }
-            }
-            if (!f) return 0;
-            const u32* c = s_tevReg[f - kFacReg];
-            return (part(c[0], 0) << 16) | (part(c[1], 12) << 8) | part(c[1], 0);
-        };
-        const auto alphaOf = [&](u32 f) -> u32 {
-            if (f >= kFacSigned) return half(s_tevReg[f - kFacSigned][0], 12);
-            if (f >= kFacKonst) return rgbOf(f) & 255;  // (a color constant's selectors repeat one component)
-            return f ? part(s_tevReg[f - kFacReg][0], 12) : 0;
-        };
-        const u32 n = s_rc->count;
-        u32* p = r2gpu_reserve(18);
-        for (int k = 0; k < 2; k++) {
-            *p++ = R2_M(k ? NV097_SET_COMBINER_FACTOR1 : NV097_SET_COMBINER_FACTOR0, n);
-            for (u32 i = 0; i < n; i++) *p++ = (alphaOf(s_rc->fac[i][k].a) << 24) | rgbOf(s_rc->fac[i][k].rgb);
-        }
-        r2gpu_commit(p);
-    }
+    if (d & kDTevConst) tevConstants();
     if (d & kDPixel) {
-        u32* p = r2gpu_reserve(48);
+        u32* p = reserve(48);
         // depth
         const u32 z = s_bp[0x40];
         const bool zOn = z & 1, byAlpha = s_part == kMask || (s_bp[0x41] & 1), over = s_pass && !(byAlpha && s_pass == 1);  // over: a later pass on the first one's surface
@@ -1148,7 +1186,7 @@ void flushState() {
         const u32 cull = bits(s_bp[0], 14, 2);
         p = put(p, NV097_SET_CULL_FACE_ENABLE, cull != 0);
         if (cull) p = put(p, NV097_SET_CULL_FACE, cull == 1 ? NV097_SET_CULL_FACE_V_BACK : cull == 2 ? NV097_SET_CULL_FACE_V_FRONT : NV097_SET_CULL_FACE_V_FRONT_AND_BACK);
-        r2gpu_commit(p);
+        commit(p);
     }
     if (d & kDScissor) {
         const u32 s0 = s_bp[0x20], s1 = s_bp[0x21];
@@ -1168,20 +1206,20 @@ void flushState() {
         }
         if (r <= l || b <= t) l = t = 0, r = b = 0;
         s_clipTop = t, s_clipBottom = b;
-        u32* p = r2gpu_reserve(18);
+        u32* p = reserve(18);
         const u32 h = r ? (u32(r - 1) << 16) | l : 0, v = b ? (u32(b - 1) << 16) | t : 0;
         *p++ = R2_M(NV097_SET_WINDOW_CLIP_HORIZONTAL, 8);
         for (int i = 0; i < 8; i++) *p++ = h;
         *p++ = R2_M(NV097_SET_WINDOW_CLIP_VERTICAL, 8);
         for (int i = 0; i < 8; i++) *p++ = v;
-        r2gpu_commit(p);
+        commit(p);
     }
     if (d & kDLine) {
         const u32 v = s_bp[0x22];
-        u32* p = r2gpu_reserve(4);
+        u32* p = reserve(4);
         p = put(p, NV097_SET_LINE_WIDTH, std::max(4u, u32(float(v & 255) * (8.f / 6.f) * s_scaleY)));
         p = put(p, NV097_SET_POINT_SIZE, std::max(4u, u32(float(bits(v, 8, 8)) * (8.f / 6.f) * s_scaleY)));
-        r2gpu_commit(p);
+        commit(p);
     }
     static u32 holeGen = 0;  // (a texture just converted: the next draw's combiners know about it)
     s_dirty = holeGen != g_texHoleGen ? kDTev : 0;
@@ -1193,6 +1231,182 @@ void toPass(int i) {
     endBatch();
     s_pass = i;
     s_dirty |= kDPass | kDPixel;
+}
+
+// --- surfaces of several passes, a run of draws at a time ----------------------------------------
+// The ground is thousands of small pieces with textures and matrices of their own, but the same
+// combiners, each drawn two or three times. Changing the combiners, the vertex program and the
+// pixel state for every pass of every piece costs far more than the pieces. So for draws in a row
+// that differ in nothing else, the first pass goes out at once, and what the later passes need is
+// kept, for all of them together after the last. (Later passes draw only where the depth is equal,
+// so what lies on top stays right.)
+constexpr u32 kRunBits = kDMtx | kDTex | kDTevConst, kRunWords = 6144, kRunDraw = 1536;  // kRunDraw: words of the longest draw taken into a run
+struct RunPass {
+    RcProgram* rc;
+    VpProgram* vp;
+    u16 part;
+    Tex copy[4];
+    Bound bound[4];
+    u32 hole[4];
+    u32* words;  // what is kept
+    u32 count;
+};
+RunPass s_run[4];
+int s_runPasses = 0;
+u32 s_runKept[3][kRunWords];
+u32 s_runMtx[2] = {}, s_runNrm = 0;  // the matrix rows such draws change
+
+void toRunPass(int i) {
+    RunPass& r = s_run[i];
+    s_pass = i, s_rc = r.rc, s_vp = r.vp, s_part = r.part;
+    memcpy(s_boundCopy, r.copy, sizeof s_boundCopy);
+    memcpy(s_bound, r.bound, sizeof s_bound);
+    memcpy(s_hole, r.hole, sizeof s_hole);
+}
+void keepRunPass(int i) {
+    RunPass& r = s_run[i];
+    r.rc = s_rc, r.vp = s_vp, r.part = s_part;
+    memcpy(r.copy, s_boundCopy, sizeof s_boundCopy);
+    memcpy(r.bound, s_bound, sizeof s_bound);
+    memcpy(r.hole, s_hole, sizeof s_hole);
+}
+constexpr u32 kRunOver = kDPass | kDPixel | kDVp | kDTex | kDTevConst | kDMisc;
+
+void runEnd() {
+    if (!s_running) return;
+    s_running = false;
+    for (int i = 1; i < s_runPasses; i++) {
+        u32* p = r2gpu_reserve(s_run[i].count);
+        memcpy(p, s_run[i].words, 4 * s_run[i].count);
+        r2gpu_commit(p + s_run[i].count);
+    }
+    s_capture = nullptr;
+    toRunPass(s_runPasses - 1);  // (what the GPU is left with)
+    s_dirty |= kRunOver;
+}
+
+// After a flush for the first pass: whether the draws from here on go in a run
+bool runStart() {
+    if (s_passes < 2 || s_passes > 4 || s_dirty || s_load->texIdxUsed || !drawsPlain() || (s_bp[0x40] & 0x11) != 0x11) return false;
+    const u32 loader = s_load->id;
+    bool packed = false;
+again:
+    keepRunPass(0);
+    bool good = true;
+    int i = 1;
+    for (; i < s_passes && good; i++) {
+        RunPass& r = s_run[i];
+        r.words = s_capture = s_runKept[i - 1];
+        s_pass = i;
+        s_dirty = kDPass | kDPixel;
+        flushState();
+        s_dirty = 0;
+        // the matrices as they are now: the pieces to come change them before this is drawn
+        const auto rows = [&](u32 mask, u32 to, const Word* from, u32 step) {
+            for (; mask; mask &= mask - 1) {
+                const u32 at = u32(__builtin_ctz(mask));
+                u32* p = constants(s_capture, to + at, 1);
+                p[3] = 0;
+                for (u32 k = 0; k < step; k++) p[k] = from[step * at + k].u;
+                s_capture = p + 4;
+            }
+        };
+        rows(s_runMtx[0], kCMtx, s_xf, 4), rows(s_runMtx[1], kCMtx + 32, s_xf + 128, 4), rows(s_runNrm, kCNrm, s_xf + 0x400, 3);
+        r.count = u32(s_capture - r.words);
+        keepRunPass(i);
+        good = s_load->id == loader && s_pass == i;
+    }
+    s_capture = nullptr;
+    // the vertex programs have to be in the GPU's memory all at once
+    bool there = true;
+    u32 slots = 0;
+    for (int k = 0; k < i; k++) there &= s_run[k].vp->at >= 0, slots += s_run[k].vp->length;
+    if (good && !there && !packed && slots <= u32(kVpSlots)) {
+        for (int k = 0; k < s_vps.count; k++) s_vps.list[k]->at = -1;
+        s_vpNext = 0;
+        for (int k = 0; k < i; k++) loadVp(s_run[k].vp);
+        toRunPass(0);
+        uploadVp(s_vp);
+        packed = true;
+        goto again;
+    }
+    good &= there;
+    if (!good) {  // nothing of it was sent but programs
+        toRunPass(0);
+        s_rc = nullptr, s_vp = nullptr;
+        unbind();
+        memset(s_lastFormat, 0xFF, sizeof s_lastFormat);
+        s_dirty = kDTev | kDFormat | kRunOver;
+        flushState();
+        return false;
+    }
+    toRunPass(0);
+    s_runPasses = s_passes;
+    s_running = true;
+    return true;
+}
+
+// Adds a draw (the commands for it, the same in every pass) with the state changed since the last
+// one. false: it has to be drawn the other way, the run is over.
+bool runDraw(const u32* words, u32 count) {
+    static u32 shared[3 * 96 + 4 * 96], own[4][128];
+    u32 sharedCount = 0, ownCount[4] = {};
+    const u32 d = s_dirty;
+    if (d) {
+        if (d & kDMtx) {
+            if ((s_mtxDirty[0] & ~s_runMtx[0]) | (s_mtxDirty[1] & ~s_runMtx[1]) | (s_nrmDirty & ~s_runNrm)) {
+                s_runMtx[0] |= s_mtxDirty[0], s_runMtx[1] |= s_mtxDirty[1], s_runNrm |= s_nrmDirty;
+                runEnd();
+                return false;
+            }
+        }
+        for (int i = 0; i < s_runPasses; i++) {
+            toRunPass(i);
+            s_capture = own[i];
+            s_dirty = 0;
+            if (d & kDTex) {
+                VpKey k = s_vp->key;
+                bindTextures(k);
+                bool same = s_running && !memcmp(&k, &s_vp->key, sizeof k);
+                for (u32 u = 0; u < s_rc->units && same; u++) same = s_boundCopy[u].su == s_run[i].copy[u].su && s_boundCopy[u].sv == s_run[i].copy[u].sv;
+                if (!same) {
+                    s_capture = nullptr;
+                    s_dirty = d;
+                    if (s_running) runEnd();
+                    toRunPass(s_runPasses - 1);
+                    unbind();
+                    s_dirty |= kRunOver;
+                    return false;
+                }
+            }
+            if ((d | s_dirty) & kDTevConst) tevConstants();
+            ownCount[i] = u32(s_capture - own[i]);
+            keepRunPass(i);
+        }
+        toRunPass(0);
+        if (d & kDMtx) {
+            s_capture = shared;
+            flushMatrices();
+            sharedCount = u32(s_capture - shared);
+        }
+        s_capture = nullptr;
+        s_dirty = 0;
+    }
+    const auto add = [&](u32* p, int i) {
+        memcpy(p, shared, 4 * sharedCount), p += sharedCount;
+        memcpy(p, own[i], 4 * ownCount[i]), p += ownCount[i];
+        memcpy(p, words, 4 * count);
+        return p + count;
+    };
+    r2gpu_commit(add(r2gpu_reserve(sharedCount + ownCount[0] + count), 0));
+    bool full = false;
+    for (int i = 1; i < s_runPasses; i++) {
+        RunPass& r = s_run[i];
+        r.count = u32(add(r.words + r.count, i) - r.words);
+        full |= r.count > kRunWords - (sizeof shared + sizeof own[0]) / 4 - kRunDraw;
+    }
+    if (full) runEnd();
+    return true;
 }
 
 // --- depth from a reference triangle --------------------------------------------------------------
@@ -1360,11 +1574,15 @@ void draw(const u8* p, u32 len) {
     }
     if (s_passFresh) choosePlace();
     if (vat != s_vatIndex) s_vatIndex = vat, s_dirty |= kDFormat;
-    toPass(0);
-    if (s_dirty) {
-        if (s_wide) widen(p + 3, (len - 3) / n, vat, n);
-        endBatch();
-        flushState();
+    if (s_dirty && s_wide) widen(p + 3, (len - 3) / n, vat, n);
+    const bool again = !(s_dirty & ~kRunBits) && s_passes > 1 && !s_tracing;  // like the draw before
+    if (s_running && !again) runEnd();
+    if (!s_running) {
+        toPass(0);
+        if (s_dirty) {
+            endBatch();
+            flushState();
+        }
     }
     if (s_clipBottom <= s_clipTop) return;
     s_drawnTop = std::min(s_drawnTop, s_clipTop);
@@ -1382,22 +1600,35 @@ void draw(const u8* p, u32 len) {
     if (s_open && (s_open != nv || !joins)) endBatch();
     s_draws++;
     s_verts += count;
+    if (again && count * s_load->dwords < kRunDraw - 8 && (s_running || runStart())) {
+        static u32 words[kRunDraw];
+        u32* o = put(words, NV097_SET_BEGIN_END, nv);
+        *o++ = R2_MN(NV097_INLINE_ARRAY, count * s_load->dwords);
+        convert(p + 3, count, o);
+        o = put(o, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_END);
+        if (runDraw(words, u32(o - words))) {
+            s_batches++;
+            return;
+        }
+        toPass(0);
+        flushState();
+    }
     for (int pass = 0;;) {
         const u8* s = p + 3;
         const u32 dw = s_load->dwords;
         if (!s_open) {
-            u32* o = r2gpu_reserve(2);
+            u32* o = reserve(2);
             o = put(o, NV097_SET_BEGIN_END, nv);
-            r2gpu_commit(o);
+            commit(o);
             s_open = nv;
             s_batches++;
         }
         for (u32 left = count; left;) {
             const u32 k = std::min(left, 2040 / dw);
-            u32* o = r2gpu_reserve(1 + k * dw);
+            u32* o = reserve(1 + k * dw);
             *o++ = R2_MN(NV097_INLINE_ARRAY, k * dw);
             s = convert(s, k, o);
-            r2gpu_commit(o);
+            commit(o);
             left -= k;
         }
         if (!joins) endBatch();
@@ -1601,15 +1832,17 @@ bool drawList(u32 addr, const u8* p, u32 size) {
     const u32 vat = *s & 7;
     if (s_passFresh) choosePlace();
     if (vat != s_vatIndex) s_vatIndex = vat, s_dirty |= kDFormat;
-    endBatch();
-    toPass(0);
-    if (s_dirty) {
-        if (s_wide) {  // (by the list's first draw)
-            const u32 n = gxBe16(s + 1);
-            const size_t len = n ? s_sizer.length(s, size_t(p + size - s)) : 0;
-            if (len > 3) widen(s + 3, u32(len - 3) / n, vat, n);
-        }
-        flushState();
+    if (s_dirty && s_wide) {  // (by the list's first draw)
+        const u32 n = gxBe16(s + 1);
+        const size_t len = n ? s_sizer.length(s, size_t(p + size - s)) : 0;
+        if (len > 3) widen(s + 3, u32(len - 3) / n, vat, n);
+    }
+    const bool again = !(s_dirty & ~kRunBits) && s_passes > 1;  // like the draw before
+    if (s_running && !again) runEnd();
+    if (!s_running) {
+        endBatch();
+        toPass(0);
+        if (s_dirty) flushState();
     }
     if (s_clipBottom <= s_clipTop) return true;
     u32 bases = 0;
@@ -1674,11 +1907,20 @@ bool drawList(u32 addr, const u8* p, u32 size) {
     s_drawnBottom = std::max(s_drawnBottom, s_clipBottom);
     s_draws += e.draws, s_verts += e.verts;
     s_listStats.calls++;
+    if (again && (s_running || runStart())) {
+        const u32 call = (s_listPoolPhys + 4 * e.at) | 2;
+        if (runDraw(&call, 1)) {
+            s_batches++;
+            return true;
+        }
+        toPass(0);
+        flushState();
+    }
     for (int pass = 0;;) {
         s_batches++;
-        u32* o = r2gpu_reserve(1);
+        u32* o = reserve(1);
         *o++ = (s_listPoolPhys + 4 * e.at) | 2;  // call
-        r2gpu_commit(o);
+        commit(o);
         if (++pass >= s_passes) break;
         toPass(pass);
         flushState();
@@ -1704,7 +1946,7 @@ bool listInit(u32 bytes) {
 
 // --- frames and copies ----------------------------------------------------------------------------
 void setTarget() {
-    u32* p = r2gpu_reserve(16);
+    u32* p = reserve(16);
     *p++ = R2_M(NV097_SET_SURFACE_CLIP_HORIZONTAL, 6);
     *p++ = u32(s_width) << 16;
     *p++ = u32(s_height) << 16;
@@ -1713,7 +1955,7 @@ void setTarget() {
     *p++ = r2gpu_colorPitch | (r2gpu_zetaPitch << 16);
     *p++ = r2gpu_backBuffer();
     *p++ = r2gpu_zetaBuffer();
-    r2gpu_commit(p);
+    commit(p);
 }
 
 // back buffer pixels [x0, x1) x [y0, y1)
@@ -1721,7 +1963,7 @@ void clearRect(int x0, int y0, int x1, int y1, u32 what, u32 argb, u32 z) {
     x0 = std::max(x0, 0), y0 = std::max(y0, 0), x1 = std::min(x1, s_width), y1 = std::min(y1, s_height);
     if (x1 <= x0 || y1 <= y0 || !what) return;
     endBatch();
-    u32* p = r2gpu_reserve(10);
+    u32* p = reserve(10);
     *p++ = R2_M(NV097_SET_CLEAR_RECT_HORIZONTAL, 2);
     *p++ = (u32(x1 - 1) << 16) | x0;
     *p++ = (u32(y1 - 1) << 16) | y0;
@@ -1729,7 +1971,7 @@ void clearRect(int x0, int y0, int x1, int y1, u32 what, u32 argb, u32 z) {
     *p++ = z << 8;
     *p++ = r2gpu_cfg.bytesPerPixel == 4 ? argb : ((argb >> 8) & 0xF800) | ((argb >> 5) & 0x7E0) | ((argb >> 3) & 31);
     *p++ = what;
-    r2gpu_commit(p);
+    commit(p);
 }
 u32 clearColor() { return (bits(s_bp[0x4F], 8, 8) << 24) | ((s_bp[0x4F] & 255) << 16) | (bits(s_bp[0x50], 8, 8) << 8) | (s_bp[0x50] & 255); }
 constexpr u32 kClearColor = 0xF0, kClearDepth = 0x03;
@@ -1770,6 +2012,7 @@ void endFrame() {
     // what the game drew outside the picture it copies is not seen
     clearRect(0, 0, s_width, s_shownTop, 0x70, 0, 0);
     clearRect(0, s_shownBottom, s_width, s_height, 0x70, 0, 0);
+    runEnd();
     const u32 fence = r2gpu_fence();
     r2gpu_flip();
     texFrameEnd(fence);
@@ -1785,6 +2028,7 @@ void endFrame() {
     s_doneTop = s_doneBottom = 0;
     s_topCopied = false;
     s_shownTop = s_height, s_shownBottom = 0;
+    unbind();
     s_dirty |= kDTex | kDScissor;
     s_wantShiftY = s_nextShiftY;
     s_frames++;
@@ -1830,7 +2074,7 @@ void copyToTexture(u32 v, int x0, int y0, u32 w, u32 h) {
     static int codeLength = 0;
     if (!codeLength) codeLength = vpCopyProgram(code);
 
-    u32* p = r2gpu_reserve(200);
+    u32* p = reserve(200);
     p = put(p, NV097_WAIT_FOR_IDLE, 0);
     *p++ = R2_M(NV097_SET_SURFACE_CLIP_HORIZONTAL, 6);
     *p++ = dw << 16;
@@ -1932,12 +2176,13 @@ void copyToTexture(u32 v, int x0, int y0, u32 w, u32 h) {
     memcpy(p, q, sizeof q), p += 16;
     p = put(p, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_END);
     p = put(p, NV097_WAIT_FOR_IDLE, 0);
-    r2gpu_commit(p);
+    commit(p);
     setTarget();
     s_rc = nullptr;
     s_vp = nullptr;
     s_load = &s_noLoader;
     memset(s_lastFormat, 0xFF, sizeof s_lastFormat);
+    unbind();
     s_dirty = kDAll;
 }
 
@@ -2015,6 +2260,7 @@ void bp(u32 raw) {
     if (reg == 0x52) return copy(v);
     if (reg == 0x65) {
         texTlutLoad(v & 0x3FF, (s_bp[0x64] & 0x1FFFFF) << 5, bits(v, 10, 11) * 16);
+        unbind();
         s_dirty |= kDTex;
         return;
     }
@@ -2153,7 +2399,7 @@ size_t run(const u8* const from, size_t size, bool inList) {
 }
 
 void initState() {
-    u32* p = r2gpu_reserve(120);
+    u32* p = reserve(120);
     p = put(p, NV097_SET_CONTROL0, 0x00100001);  // perspective textures, depth not by w
     p = put(p, NV097_SET_SPECULAR_ENABLE, 1);
     p = put(p, NV097_SET_LIGHT_CONTROL, 0x00020001);
@@ -2172,7 +2418,7 @@ void initState() {
     for (const float f : {0.f, 1.f, 0.5f, -1.f}) p = putf(p, f);
     for (int u = 0; u < 4; u++) p = put(p, NV097_SET_TEXTURE_CONTROL0 + 64 * u, 0);
     p = put(p, 0x1E6C, 4);  // SET_SHADOW_DEPTH_FUNC: the shadow map's depth > the fragment's (R)
-    r2gpu_commit(p);
+    commit(p);
 }
 
 }  // namespace
@@ -2188,6 +2434,7 @@ bool init(int, char**, std::string&, const std::string&) {
         XVideoSetFB(reinterpret_cast<unsigned char*>(r2gpu_backBuffer()));  // (a physical address)
         MmFreeContiguousMemory(fb);
     }
+    g_texBeforeWait = runEnd;
     if (!texInit(2 * 1024 * 1024)) {
         logf("gfx", "no memory for textures");
         return false;
