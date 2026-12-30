@@ -17,6 +17,9 @@ std::string musyxDspStats();  // lists and voice frames since the last call
 const s16* musyxDiscreteBlock(const u8* stereo, u32 frames);
 
 u8* aramBase();  // hw.cpp: the 16 MiB of ARAM
+#ifdef R2_XBOX
+const u8* aramPiece(u32 x);  // hw.cpp: the 64 KiB piece of ARAM that holds x (the original Xbox keeps ARAM in pieces)
+#endif
 void aiTraceEvent(char kind, u32 v);  // hw.cpp: R2_AI_LOG's audio event trail
 
 namespace audio {

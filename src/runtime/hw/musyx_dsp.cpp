@@ -111,7 +111,12 @@ struct DiscreteBlock {
 DiscreteBlock s_blocks[8];
 int s_blockNext = 0;
 
+#ifdef R2_XBOX
+inline u8 aramByte(u32 x) { return aramPiece(x)[x & 0xFFFF]; }
+#else
 u8* aram() { return aramBase(); }
+inline u8 aramByte(u32 x) { return aram()[x]; }
+#endif
 constexpr u32 kAramMask = 0x00FFFFFF;
 
 u8* mem(u32 a, u32 len) { return physPtr(a & 0x01FFFFFF, len); }
@@ -155,16 +160,15 @@ struct Voice {
 
 // One sample from ARAM through the accelerator, advancing (and looping) the address.
 s16 fetch(Voice& v) {
-    const u8* ar = aram();
     u32 a = v.cur();
     s32 val = 0;
     switch (v.w[PB_FORMAT]) {
     case 0x00: {  // ADPCM: nibble addresses, 8-byte frames (header byte + 14 nibbles)
         if ((a & 15) == 0) {
-            v.w[PB_PS] = ar[(a >> 1) & kAramMask];
+            v.w[PB_PS] = aramByte((a >> 1) & kAramMask);
             a += 2;
         }
-        const u8 byte = ar[(a >> 1) & kAramMask];
+        const u8 byte = aramByte((a >> 1) & kAramMask);
         int nib = (a & 1) ? (byte & 15) : (byte >> 4);
         if (nib >= 8) nib -= 16;
         const u16 ps = v.w[PB_PS];
@@ -178,12 +182,13 @@ s16 fetch(Voice& v) {
         break;
     }
     case 0x0A: {  // PCM16: sample addresses
-        const u8* p = ar + ((a * 2) & kAramMask);
-        val = clamp16((s64(s16(be16(p))) * v.w[PB_GAIN]) >> 11);
+        const u32 x = (a * 2) & kAramMask;
+        const s16 smp = s16(u16(aramByte(x)) << 8 | aramByte((x + 1) & kAramMask));
+        val = clamp16((s64(smp) * v.w[PB_GAIN]) >> 11);
         break;
     }
     case 0x19:  // PCM8: byte addresses
-        val = clamp16(s64(s8(ar[a & kAramMask])) * v.w[PB_GAIN]);
+        val = clamp16(s64(s8(aramByte(a & kAramMask))) * v.w[PB_GAIN]);
         break;
     default:
         val = 0;

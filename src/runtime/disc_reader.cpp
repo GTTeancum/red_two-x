@@ -37,8 +37,8 @@ constexpr u64 kBlock = 64 * 1024;
 // 64 MB: a small cache (the game reads mostly in order, and the Xbox's DVD drive or hard disk
 // is not the PC's network share)
 constexpr u64 kAhead = 128 * 1024;
-constexpr size_t kMaxBlocks = 24;        // 1.5 MiB
-constexpr u64 kMaxRun = 8;               // 512 KiB
+constexpr size_t kMaxBlocks = 8;         // 512 KiB
+constexpr u64 kMaxRun = 4;               // 256 KiB
 #else
 constexpr u64 kAhead = 512 * 1024;       // read past each read the game makes
 constexpr size_t kMaxBlocks = 512;       // 32 MiB

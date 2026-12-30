@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 
 #include "gen.h"
@@ -50,8 +51,22 @@ u8* physPtr(u32 phys, u32 len) {
 u8* fiberStackRegion() { return nullptr; }
 u8* fiberStackCommit(int i) {
     if (i < 0 || i >= int(kMaxFibers)) return nullptr;
-    if (!s_stacks[i]) s_stacks[i] = static_cast<u8*>(VirtualAlloc(nullptr, kFiberStackSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!s_stacks[i]) {
+        s_stacks[i] = static_cast<u8*>(VirtualAlloc(nullptr, kFiberStackSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (s_stacks[i]) memset(s_stacks[i], 0xA5, kFiberStackSize);  // (fiberStackUsedKiB measures what was used)
+    }
     return s_stacks[i];
+}
+// the deepest any fiber's stack went, in KiB (from the untouched fill)
+u32 fiberStackUsedKiB() {
+    u32 most = 0;
+    for (u8* s : s_stacks) {
+        if (!s) continue;
+        u32 untouched = 0;
+        while (untouched < kFiberStackSize && s[untouched] == 0xA5) untouched++;
+        most = std::max(most, u32(kFiberStackSize) - untouched);
+    }
+    return most >> 10;
 }
 
 HostLayout hostLayout() { return {0, 0, u64(uintptr_t(g_base)), 0}; }

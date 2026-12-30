@@ -951,7 +951,32 @@ void exiWrite(u32 off, u32 v) {
 // =======================================================================================
 u32 ai[4] = {};
 u16 dsp[0x20] = {};  // 16-bit registers 0x00..0x3E
+#ifdef R2_XBOX
+// The original Xbox: ARAM in 64 KiB pieces allocated as the game first writes them (the intro
+// uses 10 of the 16 MiB; 64 MB has no room to spare). Reads of a piece never written give zeros.
+u8* g_aramChunks[256];
+static u8 s_aramZero[0x10000];
+static u8* aramChunkW(u32 x) {
+    u8*& c = g_aramChunks[x >> 16];
+    if (!c) {
+        c = static_cast<u8*>(calloc(1, 0x10000));
+        if (!c) fatal("out of memory for ARAM (piece %u)", x >> 16);
+    }
+    return c;
+}
+const u8* aramChunkR(u32 x) {
+    const u8* c = g_aramChunks[x >> 16];
+    return c ? c : s_aramZero;
+}
+u32 aramTouchedCount() {
+    u32 n = 0;
+    for (u8* c : g_aramChunks) n += c != nullptr;
+    return n * 64;
+}
+void aramNoteWrite(u32, u32) {}
+#else
 std::vector<u8> s_aram(16 * 1024 * 1024);
+#endif
 u32 s_mailToDsp = 0;
 bool s_mailToDspFull = false;
 std::vector<u32> s_mailsFromDsp;  // queued DSP->CPU mails
@@ -1062,6 +1087,25 @@ void aramDma() {
     // a write below 4 MiB lands 4 MiB higher too; Dolphin's DSP.cpp Do_ARAM_DMA does the same.
     constexpr u32 kAramSize = 16 * 1024 * 1024;
     const bool map4 = (dsp[0x12 / 2] & 0xF) == 4;
+
+#ifdef R2_XBOX
+    for (u32 i = 0; i < cnt;) {  // a piece at a time
+        const u32 x = ar + i;
+        if (x >= kAramSize) {
+            if (toMram) memset(m + i, 0, cnt - i);
+            break;
+        }
+        const u32 n = std::min(cnt - i, 0x10000u - (x & 0xFFFF));
+        if (toMram) {
+            memcpy(m + i, aramChunkR(x) + (x & 0xFFFF), n);
+        } else {
+            memcpy(aramChunkW(x) + (x & 0xFFFF), m + i, n);
+            if (map4 && x < 0x400000)
+                for (u32 j = 0; j < n && x + j < 0x400000; j++) aramChunkW(x + j + 0x400000)[(x + j + 0x400000) & 0xFFFF] = m[i + j];
+        }
+        i += n;
+    }
+#else
     for (u32 i = 0; i < cnt; i++) {
         const u32 x = ar + i;
         if (x >= kAramSize) {
@@ -1076,6 +1120,7 @@ void aramDma() {
             if (map4 && x < 0x400000) s_aram[x + 0x400000] = m[i];
         }
     }
+#endif
     if (toMram) watchHost(mm, cnt, "ARAM DMA");
     if (static const bool aramLog = envFlag("R2_ARAM_LOG"); aramLog) logf("aram", "%s mram %08X aram %08X len %X", toMram ? "A->M" : "M->A", mm, ar, cnt);
     // The game's pager busy-waits on this flag for every 4 KiB page it brings in (the intro
@@ -1362,7 +1407,14 @@ bool aiCatchUpStep() {
 
 bool viIsFramebuffer(u32 addr) { return std::find(s_viFbs.begin(), s_viFbs.end(), addr) != s_viFbs.end(); }
 
+#ifndef R2_XBOX
 u8* aramBase() { return s_aram.data(); }
+#else
+const u8* aramPiece(u32 x) { return aramChunkR(x); }
+#endif
+#ifdef R2_XBOX
+u32 aramTouchedKiB() { return aramTouchedCount(); }
+#endif
 
 // Lines in the frame buffer the VI scans out: active lines per field (VTR ACV), times two
 // when interlaced (DCR NIN clear).
@@ -1601,7 +1653,9 @@ void hwSaveState(state::Writer& w) {
     w.pod(s_aiDue);
     w.pod(pe);
     w.pod(mi);
+#ifndef R2_XBOX
     w.vec(s_aram);
+#endif
 }
 
 void hwLoadState(state::Reader& r) {
@@ -1646,8 +1700,10 @@ void hwLoadState(state::Reader& r) {
     r.pod(s_aiDue);
     r.pod(pe);
     r.pod(mi);
+#ifndef R2_XBOX
     if (r.get<u64>() == s_aram.size()) r.bytes(s_aram.data(), s_aram.size());  // (aramBase() stays put)
     else r.ok = false;
+#endif
     s_viFrameStartTb = r.time(s_viFrameStartTb);
     s_viDueTb = r.time(s_viDueTb);
     s_aramDoneTb = r.time(s_aramDoneTb);

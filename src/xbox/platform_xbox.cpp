@@ -313,6 +313,9 @@ void vblank();  // gfx_xbox.cpp
 u64 frames();
 }  // namespace gfx
 
+u32 aramTouchedKiB();  // hw.cpp
+
+u32 fiberStackUsedKiB();  // threads.cpp (R2_XBOX)
 static u32 s_frames = 0;
 void viFrameHook() {
     s_frames++;
@@ -322,9 +325,11 @@ void viFrameHook() {
         MM_STATISTICS ms;
         ms.Length = sizeof ms;
         MmQueryStatistics(&ms);
-        logf("perf", "vblank %u, frames %llu, %.1f s: fifo %llu bytes, %llu draws, %llu verts; %u KiB free", s_frames,
-             (unsigned long long)gfx::frames(), double(tbNow() - s_t0Tb) / double(kTbClock), (unsigned long long)g.bytes,
-             (unsigned long long)g.draws, (unsigned long long)g.vertices, unsigned(ms.AvailablePages * 4));
+        logf("perf", "vblank %u, frames %llu, %.1f s: fifo %llu bytes, %llu draws, %llu verts; %u KiB free, ARAM %u KiB, stacks %u KiB",
+             s_frames, (unsigned long long)gfx::frames(), double(tbNow() - s_t0Tb) / double(kTbClock), (unsigned long long)g.bytes,
+             (unsigned long long)g.draws, (unsigned long long)g.vertices, unsigned(ms.AvailablePages * 4), aramTouchedKiB(),
+             fiberStackUsedKiB());
+
     }
 }
 
