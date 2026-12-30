@@ -7,7 +7,12 @@
 // uncached mirror (0xC0000000) and the locked cache (0xE0000000) are translated by hpOther;
 // anything else - reads past the end of MEM1, which the game does (memory.cpp, pastMem1) -
 // reads zeros from a scratch page and writes there go nowhere.
+//
+// The block is physically contiguous, so the GPU can read textures where the game has them
+// (nv2a_tex.cpp), and aligned to 4 MiB, so it can be mapped with 4 MiB pages: a Pentium III has
+// 64 TLB entries for 4 KiB pages, 256 KiB of the game's memory, and a miss costs two reads.
 #include <windows.h>
+#include <xboxkrnl/xboxkrnl.h>
 
 #include <cstdlib>
 #include <algorithm>
@@ -25,13 +30,40 @@ static u8* s_block = nullptr;
 static u8* s_stacks[kMaxFibers] = {};
 alignas(4096) static u8 s_scratch[0x2000];  // reads past MEM1 (zeros), writes there (discarded)
 
+u32 g_mem1Phys = 0;  // the block's physical address; 0: it is not contiguous
+
+// Maps [phys, phys + bytes) at va, 4 MiB aligned both, with large pages. The kernel leaves
+// 0x90000000..0xAFFFFFFF unused, and the page directory is mapped at 0xC0300000.
+static u8* mapLarge(u32 va, u32 phys, u32 bytes) {
+    u32 cr4;
+    __asm__ volatile("movl %%cr4, %0" : "=r"(cr4));
+    volatile u32* pde = reinterpret_cast<volatile u32*>(0xC0300000u) + (va >> 22);
+    const u32 n = (bytes + 0x3FFFFF) >> 22;
+    for (u32 i = 0; i < n; i++)
+        if (pde[i] & 1) return nullptr;
+    if (!(cr4 & 0x10)) return nullptr;  // (PSE: the kernel sets it)
+    for (u32 i = 0; i < n; i++) {
+        pde[i] = (phys + (i << 22)) | 0xE3;  // present, writable, accessed, dirty, large
+        __asm__ volatile("invlpg (%0)" : : "r"(va + (i << 22)) : "memory");
+    }
+    return reinterpret_cast<u8*>(va);
+}
+
 bool memInit() {
-    s_block = static_cast<u8*>(VirtualAlloc(nullptr, kXboxLinear, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    void* m = MmAllocateContiguousMemoryEx(kXboxLinear, 0, 0x03FFFFFF, 0x400000, PAGE_READWRITE);
+    if (m) {
+        g_mem1Phys = MmGetPhysicalAddress(m);
+        s_block = mapLarge(0x90000000u, g_mem1Phys, kXboxLinear);
+        if (!s_block) s_block = static_cast<u8*>(m);
+    } else {
+        logf("mem", "no contiguous block for the guest's memory");
+        s_block = static_cast<u8*>(VirtualAlloc(nullptr, kXboxLinear, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    }
     g_lockedCache = static_cast<u8*>(VirtualAlloc(nullptr, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!s_block || !g_lockedCache) return false;
     memset(s_block, 0, kXboxLinear);
     g_base = reinterpret_cast<u8*>(reinterpret_cast<uintptr_t>(s_block) - 0x80000000u);
-    logf("mem", "guest memory: %u KiB at %p (MEM1 + extension + port arena)", kXboxLinear >> 10, s_block);
+    logf("mem", "guest memory: %u KiB at %p, physical %08X (MEM1 + extension + port arena)", kXboxLinear >> 10, s_block, g_mem1Phys);
     return true;
 }
 

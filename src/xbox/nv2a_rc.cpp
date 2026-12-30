@@ -154,6 +154,7 @@ void rcGenerate(RcProgram& p) {
             a.kind = Arg::Reg;
             a.reg = u8(rT0 + unitOf[s]);
             a.alpha = alpha ? swapTex[3] == 3 : (swapTex[0] == 3 && swapTex[1] == 3 && swapTex[2] == 3);
+            if (k.intensity >> (k.order[s] & 7) & 1) a.alpha = false;  // (all four are the same)
             return a;
         };
         const auto rasc = [&](bool alpha) {

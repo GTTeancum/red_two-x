@@ -8,7 +8,8 @@ namespace rt::nv {
 struct RcKey {
     u8 stages;       // 1..16
     u8 fog;
-    u16 pad;
+    u8 intensity;    // a bit a texture map: I4 or I8, its alpha is its blue
+    u8 pad;
     u32 color[16], alpha[16];  // BP 0xC0.., 0xC1..
     u16 order[16];   // the stage's half of BP 0x28..: map, coordinate, enable, raster color
     u16 konst[16];   // color selector | alpha selector << 5

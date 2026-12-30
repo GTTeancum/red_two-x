@@ -5,7 +5,14 @@
 // by square through a buffer that fits the L1 cache, into one pool of write-combined memory, and
 // stays there until the pool needs the room (least recently used first, once the GPU is done
 // with it) or the game changed the texels. Formats keep their size where the NV2A has the same
-// one, so the pool holds about what the game keeps in its own memory.
+// one.
+//
+// Most of what the game draws with is CMPR and I4 textures of 512x512 with mipmaps, more than
+// there is memory for a second copy of. Those are converted where they are: CMPR is DXT1 in
+// another order, and an I4 texture becomes a grey DXT1 one, which has the same size too (the
+// combiners read an intensity texture's alpha from its blue, nv2a_rc.cpp). The GPU wants
+// textures at multiples of 128 bytes and the GameCube's are at multiples of 32, so the texture
+// moves up by as much as 96 bytes, over its own last mipmap levels, which are dropped.
 #include "nv2a_tex.h"
 
 #include <xboxkrnl/xboxkrnl.h>
@@ -21,6 +28,10 @@ extern "C" {
 #include <pbkit/nv_regs.h>
 }
 
+namespace rt {
+extern u32 g_mem1Phys;
+}
+
 namespace rt::nv {
 namespace {
 
@@ -31,7 +42,7 @@ std::vector<u32> s_bits;  // a bit a granule: taken
 u32 s_next = 0;           // where the last search ended
 u32 s_usedGranules = 0;
 
-enum Kind : u8 { kFree, kTexture, kPalette, kCopy };
+enum Kind : u8 { kFree, kTexture, kPalette, kCopy, kInPlace };  // kInPlace: in the game's memory, nothing in the pool
 struct Entry {
     Tex tex;
     u64 key = 0;
@@ -112,7 +123,7 @@ bool evictOne(bool wait) {
     int best = -1;
     for (int i = 0; i < kEntries; i++) {
         const Entry& e = s_entries[i];
-        if (e.kind == kFree || e.lastUse == s_frame) continue;
+        if (e.kind == kFree || e.kind == kInPlace || e.lastUse == s_frame) continue;
         if (best < 0 || s_frame - e.lastUse > s_frame - s_entries[best].lastUse) best = i;
     }
     if (best < 0) return false;
@@ -424,6 +435,228 @@ u32 formatReg(u32 color, u32 w, u32 h, u32 levels, bool linear) {
            (linear ? 0 : (log2of(w) << 20) | (log2of(h) << 24));
 }
 
+// --- textures converted in the game's own memory ----------------------------------------------
+// Writes past the cache: the GPU does not look into it.
+void stream(u8* dst, const void* src, u32 bytes) {  // multiples of 8
+    const u8* s = static_cast<const u8*>(src);
+    for (u32 i = 0; i < bytes; i += 8)
+        __asm__ volatile("movq (%0), %%mm0\n\tmovntq %%mm0, (%1)" : : "r"(s + i), "r"(dst + i) : "mm0", "memory");
+    __asm__ volatile("sfence\n\temms" : : : "memory", "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)");
+}
+
+// what a converted texture's memory sums up to: the game may move it (to ARAM and back, or to
+// another place), and it must not be converted twice
+struct Converted {
+    u32 sum = 0, dims = 0;  // dims: image0's size and format
+    u8 shift = 0, levels = 0;
+};
+Converted s_converted[1024];
+u32 s_convertedNext = 0;
+u32 s_inPlace = 0, s_inPlaceBytes = 0;
+
+u8 s_dxtIndex[16][16];  // [max - min][max - v]
+
+inline void greyBlock(const u8* s, u32* out) {  // 4 x 4 texels of an I4 tile: two bytes in each of four rows
+    u8 v[16];
+    u32 lo = 15, hi = 0;
+    for (int y = 0; y < 4; y++)
+        for (int x = 0; x < 2; x++) {
+            const u32 b = s[4 * y + x], a = b >> 4, c = b & 15;
+            v[4 * y + 2 * x] = u8(a), v[4 * y + 2 * x + 1] = u8(c);
+            lo = std::min({lo, a, c}), hi = std::max({hi, a, c});
+        }
+    const auto grey = [](u32 i) { return ((i << 1 | i >> 3) << 11) | ((i << 2 | i >> 2) << 5) | (i << 1 | i >> 3); };
+    out[0] = grey(hi) | (grey(lo) << 16);
+    u32 idx = 0;
+    if (hi != lo) {
+        const u8* t = s_dxtIndex[hi - lo];
+        for (int i = 0; i < 16; i++) idx |= u32(t[hi - v[i]]) << (2 * i);
+    }
+    out[1] = idx;
+}
+
+// How far off a grey DXT1 texture is from the I4 texels: the mean over the blocks that vary, in 1/256 of an I4 step
+u32 greyError(const u8* src, u32 w, u32 h) {
+    u32 err = 0, texels = 0;
+    for (u32 t = 0, n = (w / 8) * (h / 8); t < n; t += 5, src += 5 * 32) {
+        for (int q = 0; q < 4; q++) {
+            const u8* s = src + (q & 1) * 2 + (q >> 1) * 16;
+            u32 lo = 15, hi = 0;
+            for (int i = 0; i < 8; i++) {
+                const u32 b = s[(i >> 1) * 4 + (i & 1)], a = b >> 4, c = b & 15;
+                lo = std::min({lo, a, c}), hi = std::max({hi, a, c});
+            }
+            const int r = int(hi - lo);
+            if (!r) continue;
+            texels += 16;
+            for (int i = 0; i < 8; i++) {
+                const u32 b = s[(i >> 1) * 4 + (i & 1)];
+                for (const u32 v : {b >> 4, b & 15}) {
+                    const int d = int(hi - v) * 3, n3 = (d + r / 2) / r * r;
+                    err += u32(d > n3 ? d - n3 : n3 - d);
+                }
+            }
+        }
+    }
+    return texels ? err * 256 / 3 / texels : 0;
+}
+
+struct Fit {
+    u32 shift = 0, levels = 0;  // 0: it does not fit
+    u32 gcBytes = 0;
+};
+Fit fitInPlace(u32 addr, u32 w, u32 h, u32 levels) {
+    Fit f;
+    f.shift = (0u - addr) & 127;
+    u32 nv = 0;
+    for (u32 l = 0, lw = w, lh = h; l < levels; l++) f.gcBytes += levelBytes(14, lw, lh), lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2);
+    for (u32 l = 0, lw = w, lh = h; l < levels; l++) {
+        nv += std::max(1u, lw / 4) * std::max(1u, lh / 4) * 8;
+        if (f.shift + nv <= f.gcBytes) f.levels = l + 1;
+        lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2);
+    }
+    return f;
+}
+
+void convertInPlace(u8* mem, u32 fmt, u32 w, u32 h, const Fit& f) {
+    alignas(8) static u8 tail[8192], line[4096 + 8], made[4096 + 8];
+    // the levels up to 64 x 64 through a copy: their sizes start to differ there
+    u32 first = 0, firstAt = 0;
+    {
+        u32 lw = w, lh = h;
+        while (first < f.levels && lw * lh > 4096) firstAt += levelBytes(14, lw, lh), first++, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2);
+    }
+    const u32 tailBytes = std::min<u32>(f.gcBytes - firstAt, sizeof tail);
+    memcpy(tail, mem + firstAt, tailBytes);
+    const auto rowOf = [&](const u8* s, u32 tilesX) {  // a row of tiles in s to two rows of blocks in made
+        u32 *a = reinterpret_cast<u32*>(made), *b = a + tilesX * 4;
+        for (u32 t = 0; t < tilesX; t++, s += 32, a += 4, b += 4) {
+            if (fmt == 14) {
+                const u32* q = reinterpret_cast<const u32*>(s);
+                const auto block = [](const u32* q, u32* o) {
+                    const u32 c = q[0];
+                    o[0] = ((c & 0x00FF00FFu) << 8) | ((c >> 8) & 0x00FF00FFu);
+                    o[1] = dxtBits(q[1]);
+                };
+                block(q, a), block(q + 2, a + 2), block(q + 4, b), block(q + 6, b + 2);
+            } else {
+                greyBlock(s, a), greyBlock(s + 2, a + 2), greyBlock(s + 16, b), greyBlock(s + 18, b + 2);
+            }
+        }
+    };
+    u32 at = firstAt;
+    for (int l = int(first) - 1; l >= 0; l--) {
+        const u32 lw = std::max(1u, w >> l), lh = std::max(1u, h >> l), tilesX = (lw + 7) / 8, row = tilesX * 32;
+        at -= levelBytes(14, lw, lh);
+        for (int r = int((lh + 7) / 8) - 1; r >= 0; r--) {
+            memcpy(line, mem + at + r * row, row);
+            rowOf(line, tilesX);
+            // (a level 4 texels high has one row of blocks; 4 wide does not come here)
+            stream(mem + f.shift + at + r * row, made, row);
+        }
+    }
+    const u8* s = tail;
+    u8* d = mem + f.shift + firstAt;
+    for (u32 l = first; l < f.levels; l++) {
+        const u32 lw = std::max(1u, w >> l), lh = std::max(1u, h >> l), tilesX = (lw + 7) / 8;
+        const u32 bx = std::max(1u, lw / 4), by = std::max(1u, lh / 4);
+        for (u32 r = 0; r * 2 < by; r++) {
+            rowOf(s + r * tilesX * 32, tilesX);
+            stream(d, made, bx * 8), d += bx * 8;
+            if (r * 2 + 1 < by) stream(d, made + tilesX * 16, bx * 8), d += bx * 8;
+        }
+        s += levelBytes(14, lw, lh);
+    }
+}
+
+// The texture at addr, used where it is; nullptr: it cannot be
+const Tex* inPlace(u32 addr, u32 fmt, u32 image0, u32 w, u32 h, u32 levels) {
+    const u64 key = (1ull << 62) | (u64(addr) << 26) | (image0 & 0xFFFFFF);
+    Entry* e = find(key);
+    if (e) {
+        if (e->checked != s_frame) {
+            e->checked = s_frame;
+            const u8* s = physPtr(addr, e->bytes);
+            if (s && sumOf(s, e->bytes) != e->sum) {  // something else was loaded there
+                s_inPlace--, s_inPlaceBytes -= e->bytes;
+                drop(int(e - s_entries));
+                e = nullptr;
+            }
+        }
+        if (e) {
+            if (levels > e->gxW) {
+                static int logs = 0;
+                if (logs++ < 20) logf("tex", "%08X fmt %u %ux%u: %u levels, was converted with %u", addr, fmt, w, h, levels, e->gxW);
+            }
+            e->lastUse = s_frame;
+            return &e->tex;
+        }
+    }
+    Fit f = fitInPlace(addr, w, h, levels);
+    if (!f.levels || (levels > 1 && f.levels < 2)) return nullptr;
+    u8* mem = physPtr(addr, f.gcBytes);
+    if (!mem) return nullptr;
+    const u32 sum = sumOf(mem, f.gcBytes), dims = image0 & 0xFFFFFF;
+    const Converted* was = nullptr;
+    for (const Converted& c : s_converted)
+        if (c.sum == sum && c.dims == dims && c.levels) was = &c;
+    if (!was && fmt == 0) {
+        const u32 err = greyError(mem, w, h);
+        static int logs = 0;
+        if (logs++ < 60) logf("tex", "%08X I4 %ux%u: error %u", addr, w, h, err);
+        if (err > 110) return nullptr;
+    }
+    // what was there before is gone
+    for (int i = 0; i < kEntries; i++) {
+        Entry& o = s_entries[i];
+        if (o.kind != kInPlace || o.addr >= addr + f.gcBytes || addr >= o.addr + o.bytes) continue;
+        const u8* s = physPtr(o.addr, o.bytes);
+        if (s && sumOf(s, o.bytes) == o.sum) {
+            static int logs = 0;
+            if (logs++ < 40) logf("tex", "%08X fmt %u %ux%u overlaps the converted %08X fmt %u, %u bytes", addr, fmt, w, h, o.addr, o.gxFormat, o.bytes);
+        }
+        s_inPlace--, s_inPlaceBytes -= o.bytes;
+        drop(i);
+    }
+    int slot;
+    while ((slot = freeEntry()) < 0)
+        if (!evictOne(true)) return nullptr;
+    if (was) {
+        static int logs = 0;
+        if (logs++ < 40) logf("tex", "%08X fmt %u %ux%u is a converted texture moved (shift %u, now %u)", addr, fmt, w, h, was->shift, f.shift);
+        if (was->shift != f.shift) {
+            u32 n = 0;
+            for (u32 l = 0; l < f.levels; l++) n += std::max(1u, (w >> l) / 4) * std::max(1u, (h >> l) / 4) * 8;
+            std::vector<u8> t(mem + was->shift, mem + was->shift + n);
+            stream(mem + f.shift, t.data(), n);
+        }
+        __asm__ volatile("wbinvd");  // (the game wrote it through the cache)
+    } else {
+        convertInPlace(mem, fmt, w, h, f);
+    }
+    Entry& n = s_entries[slot];
+    n = Entry{};
+    n.key = key;
+    n.kind = kInPlace;
+    n.lastUse = n.checked = s_frame;
+    n.addr = addr, n.bytes = f.gcBytes;
+    n.gxFormat = fmt, n.gxW = levels;
+    n.sum = sumOf(mem, f.gcBytes);
+    s16& b = s_buckets[bucketOf(key)];
+    n.next = b;
+    b = s16(slot);
+    s_entryCount++;
+    s_inPlace++, s_inPlaceBytes += f.gcBytes;
+    s_uploads++;
+    s_uploadBytes += f.gcBytes;
+    s_converted[s_convertedNext++ % 1024] = {n.sum, dims, u8(f.shift), u8(levels)};
+    n.tex.offset = g_mem1Phys + addr + f.shift;
+    n.tex.levels = u8(f.levels);
+    n.tex.format = formatReg(0x0C, w, h, f.levels, false);
+    n.tex.rect = (w << 16) | h;
+    return &n.tex;
+}
+
 }  // namespace
 
 bool texInit(u32 poolBytes) {
@@ -432,6 +665,11 @@ bool texInit(u32 poolBytes) {
     s_granules = poolBytes / kGranule;
     s_bits.assign((s_granules + 31) / 32, 0);
     for (s16& b : s_buckets) b = -1;
+    for (int r = 1; r < 16; r++)
+        for (int d = 0; d <= r; d++) {
+            static const u8 kIndex[4] = {0, 2, 3, 1};  // from the maximum down
+            s_dxtIndex[r][d] = kIndex[(d * 6 + r) / (2 * r)];
+        }
     return true;
 }
 
@@ -480,6 +718,9 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
             return &c->tex;
         }
     }
+
+    if ((fmt == 14 || fmt == 0) && p2 && w >= 8 && h >= 8 && g_mem1Phys)
+        if (const Tex* x = inPlace(addr, fmt, image0, w, h, levels)) return x;
 
     const Tlut* t = nullptr;
     u32 tlutFmt = 0;
@@ -660,7 +901,7 @@ const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, u32 gxFormat, u32 gxW,
 }
 
 TexStats texStats() {
-    return {s_usedGranules * kGranule, s_granules * kGranule, u32(s_entryCount), s_uploads, s_uploadBytes, s_evictions};
+    return {s_usedGranules * kGranule, s_granules * kGranule, u32(s_entryCount), s_uploads, s_uploadBytes, s_evictions, s_inPlace, s_inPlaceBytes};
 }
 
 }  // namespace rt::nv

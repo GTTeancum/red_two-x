@@ -496,6 +496,10 @@ void selectPrograms() {
             k.color[i] = s_bp[0xC0 + 2 * i] & 0xFFFFFF;
             k.alpha[i] = s_bp[0xC1 + 2 * i] & 0xFFFFFF;
             k.order[i] = u16(bits(s_bp[0x28 + i / 2], i & 1 ? 12 : 0, 10));
+            if (k.order[i] & 0x40) {
+                const u32 m = k.order[i] & 7;
+                if (bits(s_bp[(m < 4 ? 0x88 : 0xA4) + m], 20, 4) < 2) k.intensity |= u8(1u << m);
+            }
             k.konst[i] = u16(bits(s_bp[0xF6 + i / 2], i & 1 ? 14 : 4, 10));
         }
         for (u32 t = 0; t < 4; t++) {
@@ -1191,7 +1195,8 @@ void bp(u32 raw) {
         s_dirty |= kDTex;
         return;
     }
-    if (s_bp[reg] == v) return;
+    const u32 was = s_bp[reg];
+    if (was == v) return;
     s_bp[reg] = v;
     switch (reg >> 4) {
     case 0x0:
@@ -1208,7 +1213,10 @@ void bp(u32 raw) {
     case 0x5:
         if (reg == 0x59) s_boxX = s32(2 * (v & 0x3FF)) - s_bias, s_boxY = s32(2 * bits(v, 10, 10)) - s_bias;
         break;
-    case 0x8: case 0x9: case 0xA: case 0xB: s_dirty |= kDTex; break;
+    case 0x8: case 0x9: case 0xA: case 0xB:
+        s_dirty |= kDTex;
+        if (((reg & 0xDC) == 0x88) && (bits(was, 20, 4) < 2) != (bits(v, 20, 4) < 2)) s_dirty |= kDTev;
+        break;
     case 0xC: case 0xD: s_dirty |= kDTev; break;
     case 0xE:
         if (reg >= 0xEE) s_dirty |= kDFog;
@@ -1345,9 +1353,9 @@ void vblank() {
         const TexStats t = texStats();
         static u64 frames = 0;
         const u64 f = s_frames - frames ? s_frames - frames : 1;
-        logf("gfx", "%u frames in 300 vblanks; a frame: %u draws, %u batches, %u vertices; textures %u of %u KiB, %u entries, %u uploads (%u KiB), %u evicted; %u programs, %u combiner setups; waited %u ms",
+        logf("gfx", "%u frames in 300 vblanks; a frame: %u draws, %u batches, %u vertices; textures %u of %u KiB, %u entries, %u uploads (%u KiB), %u evicted, %u in place (%u KiB); %u programs, %u combiner setups; waited %u ms",
              u32(s_frames - frames), u32(s_draws / f), u32(s_batches / f), u32(s_verts / f), t.used >> 10, t.pool >> 10, t.entries, t.uploads,
-             t.uploadBytes >> 10, t.evictions, s_vpCount, s_rcCount, u32(r2gpu_waitTsc / 733333));
+             t.uploadBytes >> 10, t.evictions, t.inPlace, t.inPlaceBytes >> 10, s_vpCount, s_rcCount, u32(r2gpu_waitTsc / 733333));
         frames = s_frames;
         s_draws = s_batches = s_verts = 0;
         r2gpu_waitTsc = 0;

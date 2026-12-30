@@ -29,7 +29,7 @@ void texInvalidate();              // BP 0x66: the game says textures in memory 
 const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, u32 gxFormat, u32 gxW, u32 gxH);
 
 struct TexStats {
-    u32 used, pool, entries, uploads, uploadBytes, evictions;
+    u32 used, pool, entries, uploads, uploadBytes, evictions, inPlace, inPlaceBytes;
 };
 TexStats texStats();
 
