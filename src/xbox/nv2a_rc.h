@@ -22,9 +22,11 @@ struct RcKey {
 // ends the way the game's landscapes do: PREV = surface * light, and perhaps a fog from a texture
 // over it. Later passes multiply what is there, or blend over it. Any setup with such a fog can have
 // that in a pass of its own, and GX's own fog comes after everything.
-enum Part : u16 { kSurface = 1, kLight = 2, kHaze = 4, kDetail = 8, kMist = 16, kBase = 32, kGlow = 64, kMask = 128, kPaint = 192, kCut = 256 };  // kDetail: the surface's last factor goes with the light; kMist: GX's fog
+enum Part : u16 { kSurface = 1, kLight = 2, kHaze = 4, kDetail = 8, kMist = 16, kBase = 32, kGlow = 64, kMask = 128, kPaint = 192, kCut = 256, kUnder = 512, kOver = 1024 };  // kDetail: the surface's last factor goes with the light; kMist: GX's fog
 // (kMask: only the alpha, kPaint: only the color; what is blended by its alpha is drawn so: first the
 // alpha into the back buffer's, which the game does not use, then the color by that)
+// (kUnder and kOver: PREV where the register's alpha is 0, else the register, blended by its alpha: the
+// screen of the Millennium Falcon's guns; one is blended after the other)
 // (kCut, with a first pass: the alpha is right too, for the alpha test)
 // (kBase and kGlow: PREV = PREV + x * y, the highlights of the craft, is drawn as the one, then the other added)
 
@@ -54,6 +56,7 @@ struct RcProgram {
     u8 passes;       // of a setup that does not fit: how many draw it (0: it can't be taken apart)
     u16 parts[4];    // what each does
     bool masks;      // it can be blended by its alpha: fits as kMask, then those
+    bool stacks;     // fits as kUnder and kOver
     bool cuts;       // the first of them fits with kCut
     bool fog;        // reads the fog
 };

@@ -172,6 +172,32 @@ bool slice(const RcKey& k, u32 part, RcKey& out) {
         for (int s = n; s < 16; s++) out.color[s] = out.alpha[s] = 0, out.order[s] = out.konst[s] = 0;
         return true;
     };
+    if (part == kUnder || part == kOver) {
+        const u32 c = k.color[k.stages - 1], a = k.alpha[k.stages - 1];
+        const u32 r = (c & 15) / 2;  // d: the register, a: its alpha, compared for equality with b: zero; c: PREV
+        if (k.stages < 3 || !r || c != (0x0F0F00u | (2 * r + 1) << 12 | 2 * r) || (a & 0xFFFFF0) != (0x0F1C00u | r << 13 | r << 4)) return false;
+        const u32 want = part == kOver ? r : 0;
+        bool need[2][4] = {}, keep[16] = {};
+        need[0][want] = need[1][want] = true;
+        for (int s = k.stages - 2; s >= 0; s--) {
+            const Words x(k.color[s], false), y(k.alpha[s], true);
+            const bool color = need[0][x.dest], alpha = need[1][y.dest];
+            if (!color && !alpha) continue;
+            keep[s] = true;
+            if (color) need[0][x.dest] = false;
+            if (alpha) need[1][y.dest] = false;
+            if (color)
+                for (const u8 i : {x.a, x.b, x.c, x.d})
+                    if (i < 8) need[i & 1][i >> 1] = true;
+            if (alpha)
+                for (const u8 i : {y.a, y.b, y.c, y.d})
+                    if (i < 4) need[1][i] = true;
+        }
+        int n = 0;
+        for (int s = 0; s < k.stages - 1; s++)
+            if (keep[s]) take(n++, s);
+        return n && rest(n);
+    }
     if (part == kMist) {  // (generate() does the rest)
         out.color[0] = 0x08FFFF, out.alpha[0] = 0x08FFF0, out.order[0] = 0x380;
         return rest(1);
@@ -674,7 +700,7 @@ void rcGenerate(RcProgram& p) {
     generate(p, true);
     if (p.approximate) generate(p, false);  // (constants read where they are can be too many for a stage)
     p.passes = 0;
-    p.masks = p.cuts = false;
+    p.masks = p.cuts = p.stacks = false;
     memset(p.parts, 0, sizeof p.parts);
     if (!p.approximate || p.key.part) return;
     static const u8 ways[][4] = {{kSurface | kLight, kHaze}, {kSurface, kLight}, {kSurface | kDetail, kLight | kDetail},
@@ -693,6 +719,10 @@ void rcGenerate(RcProgram& p) {
         if (t.approximate) generate(t, false);
         return !t.approximate;
     };
+    if (fitsAs(kUnder) && fitsAs(kOver)) {
+        p.stacks = true;
+        return;
+    }
     if (fitsAs(kPaint)) {  // (what is not blended does without the alpha)
         p.passes = 1;
         p.parts[0] = kPaint;

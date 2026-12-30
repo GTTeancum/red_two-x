@@ -613,7 +613,7 @@ void selectPrograms() {
     // the combiners first: they say which textures and coordinates are used
     static RcKey k;
     static u16 parts[4];
-    static bool masks, cuts, unfit;
+    static bool masks, cuts, stacks, unfit;
     static int splits = 0;
     if (s_dirty & (kDTev | kDFog)) {
         memset(&k, 0, sizeof k);
@@ -636,7 +636,7 @@ void selectPrograms() {
             k.swap[t][0] = rg & 3, k.swap[t][1] = (rg >> 2) & 3, k.swap[t][2] = ba & 3, k.swap[t][3] = (ba >> 2) & 3;
         }
         const RcProgram* r = findRc(k);
-        splits = r->passes, masks = r->masks, cuts = r->cuts, unfit = r->approximate;
+        splits = r->passes, masks = r->masks, cuts = r->cuts, stacks = r->stacks, unfit = r->approximate;
         memcpy(parts, r->parts, sizeof parts);
         s_setupCoords = 0;
         for (u32 i = 0; i < k.stages; i++)
@@ -644,8 +644,9 @@ void selectPrograms() {
     }
     if (s_dirty & (kDTev | kDFog | kDPixel | kDFormat | kDPass)) {
         const bool cut = drawsCut(), plain = splits && (!cut || cuts) && drawsPlain(), masked = masks && !plain && drawsByAlpha();
-        const int passes = plain ? splits : masked ? splits + 1 : 1;
-        if (kLogSetups && unfit && !plain && !masked) {  // drawn with something left out
+        const bool stacked = stacks && (s_bp[0x41] & 0x801) == 1;
+        const int passes = plain ? splits : masked ? splits + 1 : stacked ? 2 : 1;
+        if (kLogSetups && unfit && !plain && !masked && !stacked) {  // drawn with something left out
             static u32 seen[64];
             static int n = 0;
             const u32 h = s_bp[0x41] ^ s_bp[0xF3] * 7 ^ s_bp[0x40] << 24 ^ s_sizer.vcdLo * 77 ^ k.stages << 27;
@@ -655,7 +656,7 @@ void selectPrograms() {
                 seen[n++] = h, logf("gfx", "not taken apart: blend %06X alpha %06X z %06X vcd %X stages %u color %06X.. fog %u, ways %d %u %u %u, masks %d cuts %d", s_bp[0x41], s_bp[0xF3], s_bp[0x40],
                                     s_sizer.vcdLo, k.stages, k.color[0], k.fog, splits, parts[0], parts[1], parts[2], masks, cuts);
         }
-        const u16 part = plain ? u16(parts[s_pass] | (cut && !s_pass ? kCut : 0)) : masked ? (s_pass ? parts[s_pass - 1] : u16(kMask)) : 0;
+        const u16 part = plain ? u16(parts[s_pass] | (cut && !s_pass ? kCut : 0)) : masked ? (s_pass ? parts[s_pass - 1] : u16(kMask)) : stacked ? u16(s_pass ? kOver : kUnder) : 0;
         if (part != s_part || passes != s_passes) s_dirty |= kDPixel | kDFormat;
         s_part = part, s_passes = passes;
         k.part = part;
@@ -1076,7 +1077,7 @@ void flushState() {
             if (df == 0x305) df = 0;
         }
         if (subtract) sf = df = 1;
-        if (s_pass && !over) {  // through the alpha that kMask left
+        if (s_pass && !over && s_part != kOver) {  // through the alpha that kMask left
             for (u32* f : {&sf, &df})
                 if (*f == 0x302 || *f == 0x303) *f += 2;
         }
