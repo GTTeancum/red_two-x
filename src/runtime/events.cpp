@@ -6,7 +6,7 @@
 // back-edges (safepoint), runs due events there and takes interrupts if enabled.
 #if defined(R2_XBOX)
 #include <windows.h>
-#include <condition_variable>
+#include <xboxkrnl/xboxkrnl.h>
 #elif defined(_WIN32)
 #include <windows.h>
 #include <timeapi.h>
@@ -75,6 +75,19 @@ void sleepUs(u64 us, bool wakeable) {
     HANDLE hs[2] = {s_timer, s_wakeEv};
     WaitForMultipleObjects(wakeable ? 2 : 1, hs, FALSE, INFINITE);
 }
+#elif defined(R2_XBOX)
+// The kernel's own timer, a call every millisecond at dispatch level (no thread to switch to), looks
+// whether an event is due.
+KEVENT s_guestEv;
+KTIMER s_tick;
+KDPC s_tickDpc;
+void wakeTimer() {}
+void signalGuest() { KeSetEvent(&s_guestEv, 0, FALSE); }
+void waitGuest(u32 ms) {
+    LARGE_INTEGER t;
+    t.QuadPart = -10000ll * ms;
+    KeWaitForSingleObject(&s_guestEv, Executive, KernelMode, FALSE, &t);
+}
 #else
 // Linux: auto-reset events from a mutex and a condition variable; the timer thread asks for a
 // 1 us timer slack (the default 50 us would make every retrace late by that much).
@@ -99,9 +112,7 @@ Event s_wakeEv, s_guestEv;
 void wakeTimer() { s_wakeEv.signal(); }
 void signalGuest() { s_guestEv.signal(); }
 void waitGuest(u32 ms) { s_guestEv.wait(u64(ms) * 1000); }
-#if defined(R2_XBOX)
-void cpuRelax() { __builtin_ia32_pause(); }
-#elif defined(__aarch64__)
+#if defined(__aarch64__)
 void cpuRelax() { asm volatile("yield"); }
 #else
 void cpuRelax() { __builtin_ia32_pause(); }
@@ -112,13 +123,9 @@ void sleepUs(u64 us, bool wakeable) {
         s_wakeEv.wait(us);
         return;
     }
-#ifdef R2_XBOX
-    Sleep(DWORD((us + 999) / 1000));
-#else
     timespec ts{time_t(us / 1000000), long(us % 1000000) * 1000};
     while (nanosleep(&ts, &ts) != 0) {
     }
-#endif
 }
 #endif
 
@@ -127,6 +134,16 @@ void raisePending() {
     signalGuest();
 }
 
+#ifdef R2_XBOX
+VOID __stdcall tick(PKDPC, PVOID, PVOID, PVOID) {
+    // (it may have come between the two halves of a store: then the value is off for one tick)
+    // (in halves: a 64-bit load goes through the FPU, whose state is the interrupted thread's)
+    const auto* h = reinterpret_cast<const volatile u32*>(&s_earliest);
+    if ((u64(h[1]) << 32 | h[0]) > tbNow()) return;
+    raisePending();
+    g_timerFlags++;
+}
+#else
 void timerThread() {
     for (;;) {
         const u64 e = s_earliest.load();
@@ -143,16 +160,12 @@ void timerThread() {
             continue;
         }
         const u64 waitUs = (e - now) * 1000000 / kTbClock;
-#ifdef R2_XBOX
-        // one CPU: never spin (the game thread would lose it); the kernel's tick is 1 ms
-        sleepUs(waitUs < 1000 ? 1000 : waitUs, true);
-        continue;
-#endif
         if (waitUs > 300) sleepUs(waitUs - 150, true);  // wake a little early, then spin
         else
             while (tbNow() < e && s_earliest.load() == e) cpuRelax();
     }
 }
+#endif
 }  // namespace
 
 #if defined(R2_XBOX)
@@ -166,7 +179,12 @@ u64 tbNow() {
 void eventsInit() {
     QueryPerformanceFrequency(&s_qpcFreq);
     QueryPerformanceCounter(&s_qpcStart);
-    std::thread(timerThread).detach();
+    KeInitializeEvent(&s_guestEv, SynchronizationEvent, FALSE);
+    KeInitializeTimerEx(&s_tick, SynchronizationTimer);
+    KeInitializeDpc(&s_tickDpc, tick, nullptr);
+    LARGE_INTEGER due;
+    due.QuadPart = -10000;
+    KeSetTimerEx(&s_tick, due, 1, &s_tickDpc);
 }
 #elif defined(_WIN32)
 u64 tbNow() {
