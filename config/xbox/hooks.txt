@@ -1,3 +1,6 @@
 # Hooks of the original Xbox build only (src/xbox/hle_xbox.cpp), on top of GSWE64's
 hle     BootIntro
 hle     FrontEnd
+# (musyx_reverb_xbox.cpp)
+hle     ReverbHiChannel
+hle     ReverbHiCrosstalk

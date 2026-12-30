@@ -14,7 +14,7 @@ xb="$root/xbox"
 disc=""
 pack=0
 jobs="$(nproc)"
-defs=""
+defs="${R2_XBOX_DEFS:-}"
 while [ $# -gt 0 ]; do
     case "$1" in
     --disc) disc="$(realpath "$2")"; shift 2 ;;
@@ -64,7 +64,7 @@ if [ "$(cat "$stamp" 2>/dev/null)" != "$defs" ]; then
     find "$xb/build/gen" -name '*.obj' -delete
     echo "$defs" > "$stamp"
 fi
-rm -f "$xb/build/out/GSWE64.ciso" "$xb/build/out/GSWE64.iso"
+rm -f "$xb/build/out/RedTwo.iso" "$xb/build/out/GSWE64.ciso" "$xb/build/out/GSWE64.iso"
 if [ $pack -eq 1 ]; then
     [ -n "$disc" ] || { echo "--pack-disc needs --disc" >&2; exit 2; }
     case "$disc" in *.ciso) ext=ciso ;; *.gcm) ext=iso ;; *) ext=iso ;; esac
