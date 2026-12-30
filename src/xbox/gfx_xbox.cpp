@@ -107,6 +107,7 @@ inline bool set(u32& reg, u32 v) {
     reg = v;
     return true;
 }
+u8 s_negative = 0;  // RcKey::negative
 inline u32 bits(u32 v, int at, int n) { return (v >> at) & ((1u << n) - 1); }
 
 // --- the screen --------------------------------------------------------------------------------
@@ -211,6 +212,7 @@ RcProgram* s_rcs[kRcMax];
 int s_rcCount = 0;
 RcProgram* s_rc = nullptr;
 
+constexpr bool kLogSetups = true;
 RcProgram* findRc(const RcKey& k) {
     static u32 clock = 0;
     for (int i = 0; i < s_rcCount; i++)
@@ -223,11 +225,15 @@ RcProgram* findRc(const RcKey& k) {
     else r = s_rcs[kRcMax / 2 + clock++ % (kRcMax / 2)];
     r->key = k;
     rcGenerate(*r);
-    if (r->approximate) {
+    if (kLogSetups || r->approximate) {
         static int logs = 0;
-        if (logs++ < 24)
-            logf("gfx", "TEV setup drawn approximately: %u stages, %u units, %06X %06X | %06X %06X | %06X %06X, order %03X %03X %03X", k.stages,
-                 r->units, k.color[0], k.alpha[0], k.color[1], k.alpha[1], k.color[2], k.alpha[2], k.order[0], k.order[1], k.order[2]);
+        if (logs++ < 200) {
+            char t[640];
+            int n = snprintf(t, sizeof t, "%s %u: %u stages, %u units, %u combiners, %u channels %04X %04X;", r->approximate ? "approximate TEV setup" : "TEV setup",
+                             s_rcCount, k.stages, r->units, r->count, s_xr[0x09].u, s_xr[0x0E].u, s_xr[0x10].u);
+            for (int i = 0; i < k.stages && n < 600; i++) n += snprintf(t + n, sizeof t - n, " %06X %06X %03X %03X;", k.color[i], k.alpha[i], k.order[i], k.konst[i]);
+            logf("gfx", "%s", t);
+        }
     }
     return r;
 }
@@ -412,6 +418,10 @@ u32 colorOf(const u8* s, u32 f) {  // -> A8R8G8B8
     }
 }
 
+// The normal of the last vertex that had one: the GameCube lights vertices without a normal with
+// it (the film behind the title screen relies on that)
+u32 s_lastNormal = 0, s_setNormal = ~0u;
+
 const u8* convert(const u8* s, u32 n, u32*& out) {
     const Loader& L = s_loader;
     u32* d = out;
@@ -456,13 +466,13 @@ const u8* convert(const u8* s, u32 n, u32*& out) {
                 d += 3;
                 if (L.pn) *d++ = pn;
                 break;
-            case sNrmS8: *d++ = pack3(s8(a[0]) * 8, s8(a[1]) * 8, s8(a[2]) * 8); break;
-            case sNrmS16: *d++ = pack3(bes16(a) >> 5, bes16(a + 2) >> 5, bes16(a + 4) >> 5); break;
+            case sNrmS8: *d++ = s_lastNormal = pack3(s8(a[0]) * 8, s8(a[1]) * 8, s8(a[2]) * 8); break;
+            case sNrmS16: *d++ = s_lastNormal = pack3(bes16(a) >> 5, bes16(a + 2) >> 5, bes16(a + 4) >> 5); break;
             case sNrmF32: {
                 Word w[3];
                 for (int k = 0; k < 3; k++) w[k].u = __builtin_bswap32(load32(a + 4 * k));
                 const auto q = [](float f) { return int(std::clamp(f, -1.f, 1.f) * 1022.f); };
-                *d++ = pack3(q(w[0].f), q(w[1].f), q(w[2].f));
+                *d++ = s_lastNormal = pack3(q(w[0].f), q(w[1].f), q(w[2].f));
                 break;
             }
             case sColor: *d++ = colorOf(a, o.color); break;
@@ -504,6 +514,7 @@ void selectPrograms() {
         memset(&k, 0, sizeof k);
         k.stages = u8(std::min(16u, bits(s_bp[0], 10, 4) + 1));
         k.fog = bits(s_bp[0xF1], 21, 3) != 0;
+        k.negative = s_negative;
         for (u32 i = 0; i < k.stages; i++) {
             k.color[i] = s_bp[0xC0 + 2 * i] & 0xFFFFFF;
             k.alpha[i] = s_bp[0xC1 + 2 * i] & 0xFFFFFF;
@@ -584,7 +595,7 @@ void selectPrograms() {
                         }
                 }
         }
-        k.normal = lit && L.normal;
+        k.normal = lit;
         for (u32 u = 0; u < k.numUnits; u++) {
             VpKey::Unit& t = k.unit[u];
             const u32 coord = s_rc->unit[u].coord, g = s_xr[0x40 + coord].u, type = bits(g, 4, 3), row = bits(g, 7, 5);
@@ -599,7 +610,7 @@ void selectPrograms() {
                 const u32 m = matrixRow(coord);
                 const bool perVertex = L.texIdx[u] != 0xFF;
                 if (perVertex) k.texMtxIdx |= u8(1u << u);
-                if (row == 1) k.normal = L.normal;
+                if (row == 1) k.normal = true;
                 if (s_xr[0x12].u & 1) {
                     const u32 pr = s_xr[0x50 + coord].u & 63;
                     t.post = pr != 61;
@@ -702,8 +713,19 @@ float fogFloat(u32 v) {  // 1.8.11
     return w.f;
 }
 
+u32 s_zControl = 1;
+
 void flushState() {
     selectPrograms();
+    if (s_loader.normal) s_setNormal = ~0u;
+    else if (s_vp->key.normal && s_lastNormal != s_setNormal) {
+        s_setNormal = s_lastNormal;
+        const auto part = [](int at, int n) { return float(s32(s_lastNormal << (32 - at - n)) >> (32 - n)) / float((1 << (n - 1)) - 1); };
+        u32* p = r2gpu_reserve(5);
+        *p++ = R2_M(NV097_SET_VERTEX_DATA4F_M + 16 * 2, 4);
+        p = putf(putf(putf(putf(p, part(0, 11)), part(11, 11)), part(22, 10)), 1.f);
+        r2gpu_commit(p);
+    }
     const u32 d = s_dirty;
     if (d & kDMtx) flushMatrices();
     if (d & kDProj) {
@@ -718,7 +740,11 @@ void flushState() {
         // to pixels: x' = x scale + w origin
         const float s[3] = {vp[0] * s_scaleX, vp[1] * s_scaleY, vp[2]};
         const float o[3] = {(vp[3] - s_bias) * s_scaleX, (vp[4] - s_bias) * s_scaleY, vp[5]};
-        u32* p = r2gpu_reserve(3 + 16);
+        u32* p = r2gpu_reserve(5 + 16);
+        // The near and far planes clip; but a viewport deeper than the depth buffer (the front
+        // end's film) saturates on the GameCube, so there depth is clamped instead
+        const u32 z = vp[5] > 16777216.f || vp[5] - vp[2] < -1.f ? 0x10 : 1;
+        if (z != s_zControl) p = put(p, NV097_SET_ZMIN_MAX_CONTROL, s_zControl = z);
         p = constants(p, kCProj, 4);
         for (int r = 0; r < 3; r++)
             for (int c = 0; c < 4; c++) p = putf(p, m[r][c] * s[r] + m[3][c] * o[r]);
@@ -823,7 +849,13 @@ void flushState() {
     }
     if (d & kDTevConst) {
         const auto part = [](u32 v, int at) { return u32(std::clamp(s32(v << (21 - at)) >> 21, 0, 255)); };  // 11 bits, signed
+        // (value + 1) / 2 of a value in -1..1
+        const auto half = [](u32 v, int at) { return u32((std::clamp(s32(v << (21 - at)) >> 21, -255, 255) + 256) >> 1); };
         const auto rgbOf = [&](u32 f) -> u32 {
+            if (f >= kFacSigned) {
+                const u32* c = s_tevReg[f - kFacSigned];
+                return (half(c[0], 0) << 16) | (half(c[1], 12) << 8) | half(c[1], 0);
+            }
             if (f >= kFacKonst) {
                 const u32 sel = f - kFacKonst;
                 if (sel < 8) return (255 * (8 - sel) / 8) * 0x010101u;
@@ -842,6 +874,7 @@ void flushState() {
             return (part(c[0], 0) << 16) | (part(c[1], 12) << 8) | part(c[1], 0);
         };
         const auto alphaOf = [&](u32 f) -> u32 {
+            if (f >= kFacSigned) return half(s_tevReg[f - kFacSigned][0], 12);
             if (f >= kFacKonst) return rgbOf(f) & 255;  // (a color constant's selectors repeat one component)
             return f ? part(s_tevReg[f - kFacReg][0], 12) : 0;
         };
@@ -1198,7 +1231,15 @@ void bp(u32 raw) {
     s_bpMask = 0xFFFFFF;
     if (reg >= 0xE0 && reg < 0xE8) {
         s_bp[reg] = v;
-        if (set((v & 0x800000 ? s_konst : s_tevReg)[(reg - 0xE0) >> 1][reg & 1], v)) s_dirty |= kDTevConst;
+        const u32 r = (reg - 0xE0) >> 1;
+        if (!set((v & 0x800000 ? s_konst : s_tevReg)[r][reg & 1], v)) return;
+        s_dirty |= kDTevConst;
+        if (!(v & 0x800000)) {
+            const u32* c = s_tevReg[r];
+            const bool color = (c[0] | c[1] | (c[1] >> 12)) & 0x400, alpha = (c[0] >> 12) & 0x400;
+            const u8 n = u8((s_negative & ~(0x11u << r)) | (u32(color) << r) | (u32(alpha) << (4 + r)));
+            if (n != s_negative) s_negative = n, s_dirty |= kDTev;
+        }
         return;
     }
     if (reg == 0x52) return copy(v);

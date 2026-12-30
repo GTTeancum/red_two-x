@@ -81,7 +81,8 @@ struct Gen {
         case Arg::Reg: return u8(a.reg | al | map);
         case Arg::Fac: {
             const bool alpha = a.facA != 0;
-            const u8 r = factor(s, alpha ? a.facA : a.facRgb, alpha);
+            const u8 src = alpha ? a.facA : a.facRgb, r = factor(s, src, alpha);
+            if (src >= kFacSigned) map = mEXP;
             return u8(r | (alpha ? kAlpha : 0) | map);
         }
         }
@@ -221,8 +222,18 @@ void rcGenerate(RcProgram& p) {
         for (int al = 0; al < 2; al++) {
             const u32 w = al ? aw : cw;
             Arg a, b, c, d;
+            bool signedConst = false;
             if (al) a = alphaArg((w >> 13) & 7), b = alphaArg((w >> 10) & 7), c = alphaArg((w >> 7) & 7), d = alphaArg((w >> 4) & 7);
             else a = colorArg((w >> 12) & 15), b = colorArg((w >> 8) & 15), c = colorArg((w >> 4) & 15), d = colorArg(w & 15);
+            // d alone has a sign (a, b and c are the registers' low 8 bits)
+            if (d.kind == Arg::Fac) {
+                const bool fromAlpha = d.facA != 0;
+                u8& f = fromAlpha ? d.facA : d.facRgb;
+                if (f >= kFacReg && f < kFacReg + 4 && (k.negative >> (f - kFacReg + (fromAlpha ? 4 : 0)) & 1)) {
+                    f = u8(f - kFacReg + kFacSigned);
+                    signedConst = true;
+                }
+            }
             u32 bias = (w >> 16) & 3, scale = (w >> 20) & 3;
             const bool sub = (w >> 18) & 1, clamp = (w >> 19) & 1;
             Side& o = side[al];
@@ -251,7 +262,7 @@ void rcGenerate(RcProgram& p) {
             static const u32 kScale[4] = {0, 2, 4, 6};
             o.op = kScale[scale];
             if (bias == 2) o.op = scale == 1 ? 3 : scale == 0 ? 1 : o.op;
-            o.sign = !clamp && (sub || bias == 2 || d.sign);
+            o.sign = !clamp && (sub || bias == 2 || d.sign || signedConst);
             const auto fill = [](Half& h, const Term& x, int at) {
                 h.x[at] = x.x, h.x[at + 1] = x.y;
                 h.map[at] = x.mx, h.map[at + 1] = x.my;

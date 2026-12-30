@@ -9,7 +9,7 @@ struct RcKey {
     u8 stages;       // 1..16
     u8 fog;
     u8 intensity;    // a bit a texture map: I4 or I8, its alpha is its blue
-    u8 pad;
+    u8 negative;     // a bit a TEV register whose color has a component below 0, << 4: its alpha
     u32 color[16], alpha[16];  // BP 0xC0.., 0xC1..
     u16 order[16];   // the stage's half of BP 0x28..: map, coordinate, enable, raster color
     u16 konst[16];   // color selector | alpha selector << 5
@@ -21,6 +21,7 @@ enum : u8 {
     kFacNone = 0,
     kFacReg = 1,     // + 0..3: TEV register PREV, C0, C1, C2 (its color, or its alpha)
     kFacKonst = 8,   // + the selector (5 bits)
+    kFacSigned = 40, // + 0..3: a TEV register as (value + 1) / 2, read back with the expanding map
 };
 
 struct RcProgram {
