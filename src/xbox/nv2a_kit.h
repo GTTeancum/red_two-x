@@ -38,6 +38,14 @@ void r2gpu_flip(void);               // the back buffer is complete: shown at th
 
 extern volatile uint32_t r2gpu_vblanks;     // vertical blanks since the start
 extern volatile uint64_t r2gpu_vblankTsc;   // the time stamp counter at the last one
+extern volatile uint32_t r2gpu_drawTsc;     // cycles the GPU took from the start to the end of the last frame it finished
+extern volatile uint32_t r2gpu_samples, r2gpu_busySamples;  // times a timer looked at the GPU (1 kHz), and found it working
+typedef struct {
+    uint32_t source, cls, method, data;
+} R2GpuError;
+extern volatile uint32_t r2gpu_errorCount;  // commands the GPU refused (they are skipped)
+extern R2GpuError r2gpu_errors[16];         // the last of them, by count & 15
+void r2gpu_state(char* text, int size);     // for the log
 extern uint64_t r2gpu_waitTsc;              // time the CPU has waited for the GPU
 
 #define R2_M(method, count) (((uint32_t)(count) << 18) | (uint32_t)(method))

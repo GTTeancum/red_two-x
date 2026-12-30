@@ -70,5 +70,8 @@ if [ $pack -eq 1 ]; then
     case "$disc" in *.ciso) ext=ciso ;; *.gcm) ext=iso ;; *) ext=iso ;; esac
     ln "$disc" "$xb/build/out/GSWE64.$ext" 2>/dev/null || cp "$disc" "$xb/build/out/GSWE64.$ext"
 fi
-make -C "$xb" -j"$jobs" R2_EXTRA_DEFS="$defs"
+# (the commit shows in the log)
+commit="$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo unknown)$(git -C "$root" diff --quiet HEAD -- src config 2>/dev/null || echo +)"
+rm -f "$xb/build/src/xbox/platform_xbox.obj"
+make -C "$xb" -j"$jobs" R2_EXTRA_DEFS="$defs" R2_COMMIT="$commit"
 echo "built $xb/build/out/default.xbe and $xb/build/out/RedTwo.iso"

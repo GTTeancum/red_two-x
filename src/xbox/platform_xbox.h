@@ -2,6 +2,8 @@
 #pragma once
 #include <string>
 
+#include "../runtime/ctx.h"
+
 namespace rt::xbox {
 extern bool g_traceFrame;  // log the next frame's draws (gfx_xbox.cpp)
 extern int g_testMission;  // the mission a test build starts with (hle_xbox.cpp), -1: none
@@ -17,7 +19,16 @@ const Video& video();  // read from the dashboard's settings (once)
 void videoInit();      // sets the mode
 
 void serialInit();                            // the debug log over XEMU's serial port (R2_XBOX_SERIAL builds)
+// The log (diag_xbox.cpp)
+void logOpen();                               // E:\RedTwo\red_two.log
+void logWatch();                              // the game thread starts: watched from now on
 void logWrite(const char* text, size_t len);  // serial, screen while booting, and the log file
+void logAtOnce(bool on);                      // each line on the disk before the program goes on (while booting)
+void logFlush();
+void screenLog(bool on);                      // (until the renderer takes the picture)
+bool screenLogs();
+void step(const char* what, u32 value = 0);   // what the program is about to do, told if it gets stuck (what: a constant)
+void at(const char* what, u32 value = 0);     // the same for things done many times a frame: only the last is kept
 std::string dataDir();                        // where the program sits (D:\), for the disc image
 std::string saveDir();                        // the memory card's folder on the hard disk (E:\UDATA\...)
 

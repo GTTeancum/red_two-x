@@ -4,6 +4,7 @@
 // is waited for each frame, and render target changes through interrupts.
 #include <assert.h>
 #include <hal/video.h>
+#include <stdio.h>
 #include <string.h>
 #include <windows.h>
 #include <xboxkrnl/xboxkrnl.h>
@@ -44,6 +45,15 @@ static VIDEO_MODE kitVideoMode(void) {
     return vm;
 }
 
+volatile uint32_t r2gpu_drawTsc, r2gpu_samples, r2gpu_busySamples, r2gpu_errorCount;
+R2GpuError r2gpu_errors[16];
+static uint64_t s_drawStart;
+static volatile int s_drawing;
+#define MARK_START 0x7252  // the GPU starts a frame (NV097_NO_OPERATION's data; pbkit's own are small)
+
+static VOID __stdcall kitDpc(PKDPC dpc, PVOID ctx, PVOID a, PVOID b);
+#define KeInitializeDpc(dpc, routine, ctx) (KeInitializeDpc)(dpc, kitDpc, ctx)
+
 extern void r2gpu_print(const char* fmt, ...);
 #define MmAllocateContiguousMemoryEx kitAlloc
 #define XVideoGetMode kitVideoMode
@@ -54,6 +64,7 @@ extern void r2gpu_print(const char* fmt, ...);
 #undef XVideoGetMode
 #undef NtPulseEvent
 #undef debugPrint
+#undef KeInitializeDpc
 
 static uint32_t *s_head, *s_end;  // the ring; s_end leaves room for the jump back
 static uint32_t* s_w;             // where the next command goes
@@ -62,6 +73,52 @@ static uint32_t* s_limit;         // up to here (exclusive) nothing unread is ov
 static int s_back = 1;            // index of the buffer being drawn
 static uint32_t s_fence;          // the last mark sent
 static volatile uint32_t* s_mark; // the GPU writes the marks here
+
+// pbkit's interrupt routine halts the console at the first command the GPU refuses; and it has no
+// use for the marks a frame starts and ends with. Both are taken here before it runs.
+static VOID __stdcall kitDpc(PKDPC dpc, PVOID ctx, PVOID a, PVOID b) {
+    if (VIDEOREG(NV_PMC_INTR_0) & NV_PMC_INTR_0_PGRAPH_PENDING) {
+        const DWORD status = VIDEOREG(NV_PGRAPH_INTR), source = VIDEOREG(NV_PGRAPH_NSOURCE);
+        if ((status & (NV_PGRAPH_INTR_NOTIFY_PENDING | NV_PGRAPH_INTR_ERROR_PENDING)) && source) {
+            const DWORD method = VIDEOREG(NV_PGRAPH_TRAPPED_ADDR) & NV_PGRAPH_TRAPPED_ADDR_MTHD, data = VIDEOREG(NV_PGRAPH_TRAPPED_DATA_LOW);
+            if (method == 0x100 && !(source & NV_PGRAPH_NSOURCE_ILLEGAL_MTHD_PENDING)) {
+                if (data == PB_FINISHED) {
+                    r2gpu_drawTsc = (uint32_t)(tsc() - s_drawStart);
+                    s_drawing = 0;
+                } else if (data == MARK_START) {
+                    s_drawStart = tsc();
+                    s_drawing = 1;
+                    VIDEOREG(NV_PGRAPH_INTR) = NV_PGRAPH_INTR_ERROR_RESET;
+                    VIDEOREG(NV_PGRAPH_FIFO) = NV_PGRAPH_FIFO_ACCESS_ENABLE;
+                }
+            } else {
+                R2GpuError* e = &r2gpu_errors[r2gpu_errorCount & 15];
+                e->source = source;
+                e->cls = VIDEOREG(NV_PGRAPH_CTX_SWITCH1) & NV_PGRAPH_CTX_SWITCH1_GRCLASS;
+                e->method = method;
+                e->data = data;
+                r2gpu_errorCount++;
+                VIDEOREG(NV_PGRAPH_INTR) = NV_PGRAPH_INTR_NOTIFY_RESET | NV_PGRAPH_INTR_ERROR_RESET;
+                VIDEOREG(NV_PGRAPH_FIFO) = NV_PGRAPH_FIFO_ACCESS_ENABLE;
+            }
+        }
+    }
+    DPC(dpc, ctx, a, b);
+}
+
+static KTIMER s_sampleTimer;
+static KDPC s_sampleDpc;
+static VOID __stdcall sample(PKDPC dpc, PVOID ctx, PVOID a, PVOID b) {
+    r2gpu_samples++;
+    if (s_drawing && VIDEOREG(NV_PGRAPH_STATUS)) r2gpu_busySamples++;
+}
+
+void r2gpu_state(char* text, int size) {
+    snprintf(text, size, "marks %X of %X, reads at %08X, told to go to %08X (ring from %08X), graphics %08X, interrupts %08X source %08X, fifo %08X, %u errors, drawing %d",
+             (unsigned)*s_mark, (unsigned)s_fence, (unsigned)*(pb_DmaUserAddr + 0x44 / 4), (unsigned)*(pb_DmaUserAddr + 0x40 / 4), (unsigned)s_head & 0x03FFFFFF,
+             (unsigned)VIDEOREG(NV_PGRAPH_STATUS), (unsigned)VIDEOREG(NV_PGRAPH_INTR), (unsigned)VIDEOREG(NV_PGRAPH_NSOURCE), (unsigned)VIDEOREG(NV_PFIFO_INTR_0),
+             (unsigned)r2gpu_errorCount, s_drawing);
+}
 
 // Where the GPU reads; inside a called list (gfx_xbox.cpp) it says nothing about the ring: 0
 static inline uint32_t* gpuGet(void) {
@@ -156,6 +213,8 @@ void r2gpu_flip(void) {
     *p++ = 0;
     *p++ = R2_M(NV097_FLIP_STALL, 1);  // the GPU waits here while the next buffer is on screen
     *p++ = 0;
+    *p++ = R2_M(NV20_TCL_PRIMITIVE_3D_FIRE_INTERRUPT, 1);
+    *p++ = MARK_START;
     r2gpu_commit(p);
     r2gpu_kick();
     s_back = (s_back + 1) % r2gpu_cfg.buffers;
@@ -202,5 +261,10 @@ int r2gpu_init(const R2GpuConfig* cfg) {
     *p++ = cfg->buffers;
     r2gpu_commit(p);
     r2gpu_kick();
+    KeInitializeTimerEx(&s_sampleTimer, SynchronizationTimer);
+    KeInitializeDpc(&s_sampleDpc, sample, NULL);
+    LARGE_INTEGER due;
+    due.QuadPart = -10000;
+    KeSetTimerEx(&s_sampleTimer, due, 1, &s_sampleDpc);
     return 0;
 }

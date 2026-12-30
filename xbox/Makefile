@@ -11,7 +11,7 @@ SRC ?= $(CURDIR)/build/src
 
 RUNTIME := cpu events threads sjlj vm interp hle_musyx hle_os hle_game codes card_image disc_reader memory_xbox \
            hw/hw hw/gx_fifo
-XBOX := platform_xbox printf_xbox mem_xbox math_xbox musyx_dsp_xbox gfx_xbox nv2a_tex nv2a_vp nv2a_rc input_xbox audio_xbox settings_xbox stubs_xbox hle_xbox
+XBOX := platform_xbox diag_xbox printf_xbox mem_xbox math_xbox musyx_dsp_xbox gfx_xbox nv2a_tex nv2a_vp nv2a_rc input_xbox audio_xbox settings_xbox stubs_xbox hle_xbox
 
 SRCS := $(addprefix $(SRC)/runtime/,$(addsuffix .cpp,$(RUNTIME))) \
         $(addprefix $(SRC)/xbox/,$(addsuffix .cpp,$(XBOX))) \
@@ -19,7 +19,7 @@ SRCS := $(addprefix $(SRC)/runtime/,$(addsuffix .cpp,$(RUNTIME))) \
         $(SRC)/common/disc_image.cpp \
         $(sort $(wildcard $(GEN)/GSWE64/*.cpp)) $(GEN)/regions.cpp
 
-R2_DEFS := -DR2_XBOX=1 -DR2_NO_FASTMEM=1 -DR2_NO_ZSTD=1 -D_CRT_SECURE_NO_WARNINGS -DNOMINMAX $(R2_EXTRA_DEFS)
+R2_DEFS := -DR2_XBOX=1 -DR2_NO_FASTMEM=1 -DR2_NO_ZSTD=1 -D_CRT_SECURE_NO_WARNINGS -DNOMINMAX -DR2_COMMIT='"$(or $(R2_COMMIT),unknown)"' $(R2_EXTRA_DEFS)
 # -fhosted -fbuiltin: memcpy and friends inline again (nxdk turns builtins off); -fno-strict-overflow: guest
 # memory is reached through a biased pointer that wraps (memory_xbox.cpp)
 CXXFLAGS += -std=c++20 -O2 -fhosted -fbuiltin -fno-strict-overflow -fno-strict-aliasing -fno-math-errno -ffp-contract=off \

@@ -43,20 +43,6 @@ extern "C" time_t time(time_t* out) {
 
 // --- platform -----------------------------------------------------------------------------
 namespace rt::xbox {
-namespace {
-FILE* s_log = nullptr;
-bool s_serial = false;
-bool s_screenLog = true;  // the boot log on screen until the renderer takes the picture
-std::atomic<int> s_logLock{0};
-
-inline void outb(unsigned short port, unsigned char v) { __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(port)); }
-inline unsigned char inb(unsigned short port) {
-    unsigned char v;
-    __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
-    return v;
-}
-}  // namespace
-
 const Video& video() {
     static const Video v = [] {
         Video r;
@@ -85,46 +71,8 @@ void videoInit() {
     if (!XVideoSetMode(v.width, v.height, 32, REFRESH_DEFAULT)) XVideoSetMode(640, 480, 32, REFRESH_DEFAULT);
 }
 
-// XEMU's Super I/O serial port (-device lpc47m157 -serial file:...): enabled in R2_XBOX_SERIAL
-// builds only (a retail console has no such chip, and the ports would reach nothing there).
-void serialInit() {
-#ifdef R2_XBOX_SERIAL
-    for (unsigned short cfg : {0x2E, 0x4E}) {
-        outb(cfg, 0x55);
-        outb(cfg, 0x07), outb(cfg + 1, 0x04);  // device 4: serial port 1
-        outb(cfg, 0x60), outb(cfg + 1, 0x03);
-        outb(cfg, 0x61), outb(cfg + 1, 0xF8);  // at 0x3F8
-        outb(cfg, 0x30), outb(cfg + 1, 0x01);  // activate
-        outb(cfg, 0xAA);
-    }
-    s_serial = true;
-#endif
-}
-
-void logWrite(const char* text, size_t len) {
-    while (s_logLock.exchange(1)) Sleep(0);
-    if (s_serial)
-        for (size_t i = 0; i < len; i++) outb(0x3F8, u8(text[i]));
-    if (s_log) {
-        fwrite(text, 1, len, s_log);
-        fflush(s_log);
-    }
-    if (s_screenLog) {
-        std::string line(text, len);
-        debugPrint("%s", line.c_str());
-    }
-    s_logLock = 0;
-}
-void screenLog(bool on) { s_screenLog = on; }
-bool screenLogs() { return s_screenLog; }
-
 std::string dataDir() { return "D:\\"; }
 std::string saveDir() { return "E:\\RedTwo\\"; }
-
-static void openLogFile() {
-    CreateDirectoryA("E:\\RedTwo", nullptr);
-    s_log = fopen("E:\\RedTwo\\red_two.log", "w");
-}
 
 }  // namespace rt::xbox
 
@@ -172,6 +120,7 @@ void fatal(const char* fmt, ...) {
     logf("fatal", "%s", buf);
     const std::string trace = guestBacktrace();
     logf("fatal", "%s", trace.c_str());
+    xbox::logFlush();
     // then on the screen: once the renderer has the picture, nxdk's own frame buffer is gone
     if (!xbox::screenLogs()) {
         const xbox::Video& v = xbox::video();
@@ -184,6 +133,7 @@ void fatal(const char* fmt, ...) {
 
 void quit(int code) {
     logf("session", "quit (%d)", code);
+    xbox::logFlush();
     XReboot();
     for (;;) Sleep(1000);
 }
@@ -416,12 +366,21 @@ int main(int argc, char** argv) {
         __asm__ volatile("fnstcw %0" : "=m"(cw));
         cw = u16((cw & ~0x0F00) | 0x0200);
         __asm__ volatile("fldcw %0" : : "m"(cw));
+        // SSE: results too small to be normal become zero (they would take the slow path)
+        const unsigned csr = 0x9F80;
+        __asm__ volatile("ldmxcsr %0" : : "m"(csr));
     }
     xbox::videoInit();
     nxMountDrive('E', "\\Device\\Harddisk0\\Partition1\\");
-    xbox::openLogFile();
+    xbox::logOpen();
     eventsInit();
     s_t0Tb = tbNow();
+#ifndef R2_COMMIT
+#define R2_COMMIT "unknown"
+#endif
+    logf("session", "build " R2_COMMIT "; kernel %u.%u.%u, hardware %02X, GPU %02X, MCP %02X, AV pack %u, encoder settings %08lX", XboxKrnlVersion.Major,
+         XboxKrnlVersion.Minor, XboxKrnlVersion.Build, unsigned(XboxHardwareInfo.Flags), XboxHardwareInfo.GpuRevision, XboxHardwareInfo.McpRevision,
+         unsigned(XVideoGetEncoderSettings() & 0xFF), XVideoGetEncoderSettings());
     {
         const xbox::Video& v = xbox::video();
         MM_STATISTICS ms;
@@ -430,13 +389,20 @@ int main(int argc, char** argv) {
         logf("session", "Red Two for the original Xbox: %dx%d %s%s%s, %u KiB free", v.width, v.height,
              v.hd720 ? "720p" : v.progressive ? "480p" : "480i", v.widescreen ? " 16:9" : " 4:3", v.pal ? " PAL" : "",
              unsigned(ms.AvailablePages * 4));
+        logf("session", "%lu MiB of memory", ms.TotalPhysicalPages / 256);
     }
+    xbox::step("guest memory");
     if (!memInit()) fatal("could not allocate the guest memory");
+    xbox::step("looking for the disc image");
     std::string disc = findDisc();
     if (disc.empty()) fatal("no disc image: put your Rogue Leader (USA) disc image next to default.xbe as GSWE64.iso or GSWE64.ciso");
     setDiscPathForId(&disc);
+    logf("disc", "%s", disc.c_str());
+    xbox::step("starting the GPU");
     gfx::init(argc, argv, disc, "");
+    xbox::step("starting USB");
     input::init(true);
+    xbox::step("opening the disc image");
     if (!discOpen(disc)) fatal("cannot open the disc image %s", disc.c_str());
     {
         char id[8] = {};
@@ -451,11 +417,14 @@ int main(int argc, char** argv) {
     threadsInit(boot);
     Ctx& c = *boot;
     const u32 entry = bootDisc();
+    xbox::step("starting sound");
     audio::init();
     hwInit();
     clockInit();
     c.msr = 0x2032;
     logf("boot", "%u recompiled functions; jumping to %s", g_region->funcCount, describeAddr(entry).c_str());
+    xbox::step("the game");
+    xbox::logWatch();
     threadsRun(entry);
     return 0;
 }

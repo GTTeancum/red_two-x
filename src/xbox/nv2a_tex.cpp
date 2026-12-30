@@ -51,6 +51,8 @@ struct Entry {
     u32 sum = 0;                 // of the texels when converted
     u32 checked = 0;             // frame the texels were last looked at
     u32 lastUse = 0;             // frame
+    u32 gens = 0;                // its pages' write counters then (g_memGen)
+    u16 looks = 0;               // times it was found unchanged, up to 64
     Kind kind = kFree;
     s16 next = -1;               // hash chain
     u32 gxFormat = 0, gxW = 0, gxH = 0;  // kCopy: what the game thinks is there
@@ -208,6 +210,25 @@ u32 sumOf(const u8* p, u32 bytes) {
         }
     }
     return h;
+}
+
+// Whether the texels at addr are not the ones the entry was made from any more, looked at once a
+// frame and, as reading them costs cache misses, only when the game has written to their pages
+// since (its cache write-backs and DMA show, g_memGen); now and then all the same.
+u32 gensOf(u32 addr, u32 bytes) {
+    u32 g = 0;
+    for (u32 p = (addr & 0x01FFFFFF) >> 12, last = ((addr + bytes - 1) & 0x01FFFFFF) >> 12; p <= last; p++) g += g_memGen[p];
+    return g;
+}
+bool changed(Entry& e, u32 addr, u32 bytes) {
+    if (e.checked == s_frame) return false;
+    e.checked = s_frame;
+    const u32 g = gensOf(addr, bytes);
+    if (g == e.gens && (s_frame + addr / 32) % (1 + e.looks)) return false;
+    e.gens = g;
+    e.looks = u16(std::min(63, e.looks + 1));
+    const u8* s = physPtr(addr, bytes);
+    return s && sumOf(s, bytes) != e.sum;
 }
 
 u32 log2of(u32 v) { return 31 - __builtin_clz(v); }
@@ -577,14 +598,10 @@ const Tex* inPlace(u32 addr, u32 fmt, u32 image0, u32 w, u32 h, u32 levels) {
     const u64 key = (1ull << 62) | (u64(addr) << 26) | (image0 & 0xFFFFFF);
     Entry* e = find(key);
     if (e) {
-        if (e->checked != s_frame) {
-            e->checked = s_frame;
-            const u8* s = physPtr(addr, e->bytes);
-            if (s && sumOf(s, e->bytes) != e->sum) {  // something else was loaded there
-                s_inPlace--, s_inPlaceBytes -= e->bytes;
-                drop(int(e - s_entries));
-                e = nullptr;
-            }
+        if (changed(*e, addr, e->bytes)) {  // something else was loaded there
+            s_inPlace--, s_inPlaceBytes -= e->bytes;
+            drop(int(e - s_entries));
+            e = nullptr;
         }
         if (e) {
             if (levels > e->gxW) {
@@ -645,6 +662,7 @@ const Tex* inPlace(u32 addr, u32 fmt, u32 image0, u32 w, u32 h, u32 levels) {
     n.addr = addr, n.bytes = f.gcBytes;
     n.gxFormat = fmt, n.gxW = levels;
     n.sum = sumOf(mem, f.gcBytes);
+    n.gens = gensOf(addr, f.gcBytes);
     s16& b = s_buckets[bucketOf(key)];
     n.next = b;
     b = s16(slot);
@@ -708,13 +726,9 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
 
     // rendered by the game?
     if (Entry* c = find((1ull << 63) | addr)) {
-        const u8* s = physPtr(addr, 32);
-        if (s && c->checked != s_frame) {
-            c->checked = s_frame;
-            if (c->sum != sumOf(s, c->bytes)) {  // the game loaded something else there
-                drop(int(c - s_entries));
-                c = nullptr;
-            }
+        if (changed(*c, addr, c->bytes)) {  // the game loaded something else there
+            drop(int(c - s_entries));
+            c = nullptr;
         }
         if (c) {
             c->lastUse = s_frame;
@@ -743,21 +757,17 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
     }
     Entry* e = find(key);
     if (e) {
-        if (e->checked != s_frame) {
-            e->checked = s_frame;
-            const u8* s = physPtr(addr, bytes);
-            if (s && sumOf(s, bytes) != e->sum) {
-                if (idle(*e)) {  // (same size: converted in place below)
-                    drop(int(e - s_entries));
-                } else {  // the GPU may still read it: a new one, this one goes when it is done
-                    unlink(int(e - s_entries));
-                    e->key = ~u64(0) - u32(e - s_entries);
-                    s16& b = s_buckets[bucketOf(e->key)];
-                    e->next = b;
-                    b = s16(e - s_entries);
-                }
-                e = nullptr;
+        if (changed(*e, addr, bytes)) {
+            if (idle(*e)) {  // (same size: converted in place below)
+                drop(int(e - s_entries));
+            } else {  // the GPU may still read it: a new one, this one goes when it is done
+                unlink(int(e - s_entries));
+                e->key = ~u64(0) - u32(e - s_entries);
+                s16& b = s_buckets[bucketOf(e->key)];
+                e->next = b;
+                b = s16(e - s_entries);
             }
+            e = nullptr;
         }
         if (e) {
             e->lastUse = s_frame;
@@ -865,6 +875,7 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
     e->addr = addr;
     e->bytes = bytes;
     e->sum = sumOf(src, bytes);
+    e->gens = gensOf(addr, bytes);
     e->checked = s_frame;
     Tex& x = e->tex;
     x.levels = u8(levels);
@@ -914,6 +925,7 @@ const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, bool depth, u32 gxForm
     e->bytes = levelBytes(gxFormat & 15, gxW, gxH);
     const u8* s = physPtr(addr, e->bytes);
     e->sum = s ? sumOf(s, e->bytes) : 0;
+    e->gens = gensOf(addr, e->bytes);
     e->checked = s_frame;
     e->lastUse = s_frame;
     return &e->tex;

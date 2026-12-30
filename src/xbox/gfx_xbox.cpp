@@ -1524,7 +1524,8 @@ int s_shownTop = 0, s_shownBottom = 480;  // screen rows the frame's copies show
 // waits for a retrace)
 struct {
     u64 last = 0, idle = 0;
-    u32 work = 0, wait = 0, rest = 0, worst = 0, frames = 0;  // us, since the last report
+    u32 work = 0, wait = 0, rest = 0, worst = 0, frames = 0, gpu = 0, gpuWorst = 0;  // us, since the last report
+    u32 length[7] = {};  // frames by how many retraces long they were
 } s_time;
 void timeFrame() {
     const u64 now = tbNow();
@@ -1534,6 +1535,9 @@ void timeFrame() {
     const u32 work = all > rest + wait ? all - rest - wait : 0;
     s_time.work += work, s_time.wait += wait, s_time.rest += rest;
     s_time.worst = std::max(s_time.worst, work);
+    const u32 gpu = r2gpu_drawTsc / 733;
+    s_time.gpu += gpu, s_time.gpuWorst = std::max(s_time.gpuWorst, gpu);
+    s_time.length[std::min(6u, (all + 8000) / 16683)]++;
     s_time.frames++;
 }
 
@@ -1548,6 +1552,7 @@ void endFrame() {
     r2gpu_flip();
     texFrameEnd(fence);
     s_listFences[u32(s_frames) & 3] = fence;
+    xbox::at("waiting for the GPU, frame", u32(s_frames));
     r2gpu_wait(s_frameFence);  // the CPU works at most a frame ahead
     s_frameFence = fence;
     setTarget();
@@ -1561,6 +1566,8 @@ void endFrame() {
     s_frames++;
     if (s_tracing = xbox::g_traceFrame) xbox::g_traceFrame = false, logf("draw", "frame");
     if (s_frames == 1) xbox::screenLog(false);
+    if (s_frames == 120) xbox::logAtOnce(false);  // (it got going)
+    xbox::at("drawing frame", u32(s_frames));
 }
 
 // A rectangle of the back buffer into a texture, as the EFB copy hardware converts it
@@ -1979,8 +1986,15 @@ void vblank() {
         logf("gfx", "%u frames in 300 vblanks; a frame: %u draws, %u batches, %u vertices; textures %u of %u KiB, %u entries, %u uploads (%u KiB), %u evicted, %u in place (%u KiB); %u programs, %u combiner setups",
              u32(s_frames - frames), u32(s_draws / f), u32(s_batches / f), u32(s_verts / f), t.used >> 10, t.pool >> 10, t.entries, t.uploads,
              t.uploadBytes >> 10, t.evictions, t.inPlace, t.inPlaceBytes >> 10, s_vpCount, s_rcCount);
-        if (const u32 k = s_time.frames)
-            logf("time", "%u frames in 5 s; a frame: CPU %u us (worst %u), waiting for the GPU %u us, idle %u us", k, s_time.work / k, s_time.worst, s_time.wait / k, s_time.rest / k);
+        if (const u32 k = s_time.frames) {
+            const u32* n = s_time.length;
+            logf("time", "%u frames in 5 s; a frame: CPU %u us (worst %u), waiting for the GPU %u us, idle %u us; GPU %u us (worst %u), busy %u%%; long: 1:%u 2:%u 3:%u 4:%u 5:%u more:%u",
+                 k, s_time.work / k, s_time.worst, s_time.wait / k, s_time.rest / k, s_time.gpu / k, s_time.gpuWorst,
+                 r2gpu_samples ? 100 * r2gpu_busySamples / r2gpu_samples : 0, n[0] + n[1], n[2], n[3], n[4], n[5], n[6]);
+        }
+        r2gpu_samples = r2gpu_busySamples = 0;
+        s_time.gpu = s_time.gpuWorst = 0;
+        for (u32& n : s_time.length) n = 0;
         s_time.work = s_time.wait = s_time.rest = s_time.worst = s_time.frames = 0;
         frames = s_frames;
         s_draws = s_batches = s_verts = 0;
