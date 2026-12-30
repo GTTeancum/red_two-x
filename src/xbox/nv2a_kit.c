@@ -33,6 +33,8 @@ static NTSTATUS vblankPulse(HANDLE event, PLONG was) {
 // pbkit allocates the color buffers (three) and then the depth buffer with 16 KiB alignment
 static int s_bigAllocs;
 static PVOID kitAlloc(SIZE_T size, PHYSICAL_ADDRESS low, PHYSICAL_ADDRESS high, ULONG align, ULONG protect) {
+    // the few words the GPU writes for the processor (s_mark): it does not tell the cache
+    if (size <= 32) return MmAllocateContiguousMemoryEx(0x1000, low, high, 0, PAGE_READWRITE | PAGE_NOCACHE);
     if (align == 0x4000 && s_bigAllocs++ == 0) size = size / 3 * r2gpu_cfg.buffers;
     size = (size + 0x3FFF) & ~(SIZE_T)0x3FFF;
     return MmAllocateContiguousMemoryEx(size, low, high, align, protect);

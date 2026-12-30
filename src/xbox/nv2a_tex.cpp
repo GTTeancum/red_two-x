@@ -650,10 +650,12 @@ const Tex* inPlace(u32 addr, u32 fmt, u32 image0, u32 w, u32 h, u32 levels) {
             std::vector<u8> t(mem + was->shift, mem + was->shift + n);
             stream(mem + f.shift, t.data(), n);
         }
-        __asm__ volatile("wbinvd");  // (the game wrote it through the cache)
     } else {
         convertInPlace(mem, fmt, w, h, f);
     }
+    // What the game wrote is in the cache, and a Pentium III may keep what stream() writes there too
+    // when it holds the line already: the GPU must find it all in memory. (Only while loading.)
+    __asm__ volatile("wbinvd");
     Entry& n = s_entries[slot];
     n = Entry{};
     n.key = key;
