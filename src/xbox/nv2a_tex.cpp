@@ -10,7 +10,8 @@
 // Most of what the game draws with is CMPR and I4 textures of 512x512 with mipmaps, more than
 // there is memory for a second copy of. Those are converted where they are: CMPR is DXT1 in
 // another order, and an I4 texture becomes a grey DXT1 one, which has the same size too (the
-// combiners read an intensity texture's alpha from its blue, nv2a_rc.cpp). The GPU wants
+// combiners read an intensity texture's alpha from its blue, nv2a_rc.cpp). I8 ones with mipmaps are
+// swizzled in place (Ison Corridor's nebula is one of 1.4 MB). The GPU wants
 // textures at multiples of 128 bytes and the GameCube's are at multiples of 32, so the texture
 // moves up by as much as 96 bytes, over its own last mipmap levels, which are dropped.
 #include "nv2a_tex.h"
@@ -648,19 +649,20 @@ struct Fit {
     u32 shift = 0, levels = 0;  // 0: it does not fit
     u32 gcBytes = 0;
 };
-Fit fitInPlace(u32 addr, u32 w, u32 h, u32 levels) {
+u32 nvLevelBytes(u32 fmt, u32 w, u32 h) { return fmt == 1 ? w * h : std::max(1u, w / 4) * std::max(1u, h / 4) * 8; }
+Fit fitInPlace(u32 addr, u32 fmt, u32 w, u32 h, u32 levels) {
     Fit f;
     f.shift = (0u - addr) & 127;
     u32 nv = 0;
-    for (u32 l = 0, lw = w, lh = h; l < levels; l++) f.gcBytes += levelBytes(14, lw, lh), lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2);
+    for (u32 l = 0, lw = w, lh = h; l < levels; l++) f.gcBytes += levelBytes(fmt, lw, lh), lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2);
     for (u32 l = 0, lw = w, lh = h; l < levels; l++) {
-        nv += std::max(1u, lw / 4) * std::max(1u, lh / 4) * 8;
+        nv += nvLevelBytes(fmt, lw, lh);
         if (f.shift + nv <= f.gcBytes) f.levels = l + 1;
         lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2);
     }
     // A large one without mipmap levels to give up: its last blocks (12 at most, a corner of 48 x 4
     // texels) show what lies behind it. Raid on Bespin has two of half a megabyte.
-    if (levels == 1 && !f.levels && w * h >= 512 * 512) f.levels = 1;
+    if (fmt != 1 && levels == 1 && !f.levels && w * h >= 512 * 512) f.levels = 1;
     return f;
 }
 
@@ -715,6 +717,47 @@ void convertInPlace(u8* mem, u32 fmt, u32 w, u32 h, const Fit& f) {
     }
 }
 
+// I8 to swizzled Y8: a tile of 8 x 4 texels is 32 bytes in both, so the tiles change places in rings
+void swizzleInPlace(u8* mem, u32 w, u32 h, const Fit& f) {
+    static u16 inner[32];
+    static u32 done[1024 * 1024 / 32 / 32];
+    if (!inner[31])
+        for (u32 i = 0; i < 32; i++) inner[i] = u16(swizzle(i & 7, i >> 3, 8, 8));
+    alignas(8) static u8 tail[8192];
+    u32 at = 0, l = 0, lw = w, lh = h;
+    for (; l < f.levels && lw * lh > 1024 && lw >= 8 && lh >= 8; l++) {
+        u8* const base = mem + at;
+        const u32 tiles = lw * lh / 32, across = lw / 8;
+        memset(done, 0, (tiles + 31) / 32 * 4);
+        for (u32 first = 0; first < tiles; first++) {
+            if (done[first >> 5] >> (first & 31) & 1) continue;
+            u8 held[32], next[32];
+            memcpy(held, base + 32 * first, 32);
+            u32 from = first;
+            do {
+                const u32 to = swizzle((from % across) * 8, (from / across) * 4, lw, lh) / 32;
+                memcpy(next, base + 32 * to, 32);
+                u8* d = base + 32 * to;
+                for (int i = 0; i < 32; i++) d[inner[i]] = held[i];
+                memcpy(held, next, 32);
+                done[to >> 5] |= 1u << (to & 31);
+                from = to;
+            } while (from != first);
+        }
+        at += lw * lh, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2);
+    }
+    // the small ones through a copy: from 4 texels on they are smaller than their tiles
+    const u32 firstAt = at, left = std::min<u32>(f.gcBytes - at, sizeof tail);
+    memcpy(tail, mem + at, left);
+    if (f.shift) memmove(mem + f.shift, mem, firstAt);
+    const u8* s = tail;
+    u8* d = mem + f.shift + firstAt;
+    for (; l < f.levels; l++) {
+        swizzleLevel<u8>(cI8, 1, s, lw, lh, d);
+        s += levelBytes(1, lw, lh), d += lw * lh, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2);
+    }
+}
+
 // The texture at addr, used where it is; nullptr: it cannot be
 const Tex* inPlace(u32 addr, u32 fmt, u32 image0, u32 w, u32 h, u32 levels) {
     const u64 key = (1ull << 62) | (u64(addr) << 26) | (image0 & 0xFFFFFF);
@@ -734,7 +777,7 @@ const Tex* inPlace(u32 addr, u32 fmt, u32 image0, u32 w, u32 h, u32 levels) {
             return &e->tex;
         }
     }
-    Fit f = fitInPlace(addr, w, h, levels);
+    Fit f = fitInPlace(addr, fmt, w, h, levels);
     if (!f.levels || (levels > 1 && f.levels < 2)) return nullptr;
     u8* mem = physPtr(addr, f.gcBytes);
     if (!mem) return nullptr;
@@ -768,10 +811,12 @@ const Tex* inPlace(u32 addr, u32 fmt, u32 image0, u32 w, u32 h, u32 levels) {
         if (logs++ < 40) logf("tex", "%08X fmt %u %ux%u is a converted texture moved (shift %u, now %u)", addr, fmt, w, h, was->shift, f.shift);
         if (was->shift != f.shift) {
             u32 n = 0;
-            for (u32 l = 0; l < f.levels; l++) n += std::max(1u, (w >> l) / 4) * std::max(1u, (h >> l) / 4) * 8;
+            for (u32 l = 0; l < f.levels; l++) n += nvLevelBytes(fmt, std::max(1u, w >> l), std::max(1u, h >> l));
             std::vector<u8> t(mem + was->shift, mem + was->shift + n);
-            stream(mem + f.shift, t.data(), n);
+            stream(mem + f.shift, t.data(), n & ~7u);
         }
+    } else if (fmt == 1) {
+        swizzleInPlace(mem, w, h, f);
     } else {
         convertInPlace(mem, fmt, w, h, f);
     }
@@ -797,7 +842,7 @@ const Tex* inPlace(u32 addr, u32 fmt, u32 image0, u32 w, u32 h, u32 levels) {
     s_converted[s_convertedNext++ % 1024] = {n.sum, dims, u8(f.shift), u8(levels)};
     n.tex.offset = g_mem1Phys + addr + f.shift;
     n.tex.levels = u8(f.levels);
-    n.tex.format = formatReg(0x0C, w, h, f.levels, false);
+    n.tex.format = formatReg(fmt == 1 ? 0x01 : 0x0C, w, h, f.levels, false);
     n.tex.rect = (w << 16) | h;
     if (fmt == 14) n.tex.hole = holeColor(mem + f.shift, w * h / 16, false);
     noteHoles(addr, n.tex.hole);
@@ -815,12 +860,20 @@ bool texHoled(u32 image3) {
     return false;
 }
 
+Tex s_white;
+const Tex* texWhite() { return &s_white; }
+
 bool texInit(u32 poolBytes) {
     s_pool = static_cast<u8*>(MmAllocateContiguousMemoryEx(poolBytes, 0, 0x03FFAFFF, 0, PAGE_READWRITE | PAGE_WRITECOMBINE));
     if (!s_pool) return false;
     s_granules = poolBytes / kGranule;
     s_bits.assign((s_granules + 31) / 32, 0);
     for (s16& b : s_buckets) b = -1;
+    s_bits[0] = 1, s_usedGranules = 1;  // (the first granule stays taken)
+    memset(s_pool, 0xFF, kGranule);
+    s_white.offset = u32(uintptr_t(s_pool)) & 0x03FFFFFF;
+    s_white.format = formatReg(0x01, 8, 8, 1, false);
+    s_white.rect = 8 << 16 | 8;
     for (int r = 1; r < 16; r++)
         for (int d = 0; d <= r; d++) {
             static const u8 kIndex[4] = {0, 2, 3, 1};  // from the maximum down
@@ -871,7 +924,7 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
         }
     }
 
-    if ((fmt == 14 || fmt == 0) && p2 && w >= 8 && h >= 8 && g_mem1Phys)
+    if ((fmt == 14 || fmt == 0 || (fmt == 1 && levels > 1 && w * h >= 128 * 128)) && p2 && w >= 8 && h >= 8 && g_mem1Phys)
         if (const Tex* x = inPlace(addr, fmt, image0, w, h, levels)) return x;
 
     const Tlut* t = nullptr;

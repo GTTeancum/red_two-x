@@ -646,8 +646,10 @@ void selectPrograms() {
     if (s_dirty & (kDTev | kDFog | kDPixel | kDFormat | kDPass)) {
         const bool cut = drawsCut(), plain = splits && (!cut || cuts) && drawsPlain(), masked = masks && !plain && drawsByAlpha();
         const bool stacked = stacks && (s_bp[0x41] & 0x801) == 1;
-        const int passes = plain ? splits : masked ? splits + 1 : stacked ? 2 : 1;
-        if (kLogSetups && unfit && !plain && !masked && !stacked) {  // drawn with something left out
+        // (added to what is there: the highlights can be added after the rest)
+        const bool added = splits == 2 && parts[1] == kGlow && !cut && (s_bp[0x41] & 0xFE1) == 0x121 && !(s_sizer.vcdLo & 0x1FE);
+        const int passes = plain || added ? splits : masked ? splits + 1 : stacked ? 2 : 1;
+        if (kLogSetups && unfit && !plain && !added && !masked && !stacked) {  // drawn with something left out
             static u32 seen[64];
             static int n = 0;
             const u32 h = s_bp[0x41] ^ s_bp[0xF3] * 7 ^ s_bp[0x40] << 24 ^ s_sizer.vcdLo * 77 ^ k.stages << 27;
@@ -657,7 +659,7 @@ void selectPrograms() {
                 seen[n++] = h, logf("gfx", "not taken apart: blend %06X alpha %06X z %06X vcd %X stages %u color %06X.. fog %u, ways %d %u %u %u, masks %d cuts %d", s_bp[0x41], s_bp[0xF3], s_bp[0x40],
                                     s_sizer.vcdLo, k.stages, k.color[0], k.fog, splits, parts[0], parts[1], parts[2], masks, cuts);
         }
-        const u16 part = plain ? u16(parts[s_pass] | (cut && !s_pass ? kCut : 0)) : masked ? (s_pass ? parts[s_pass - 1] : u16(kMask)) : stacked ? u16(s_pass ? kOver : kUnder) : 0;
+        const u16 part = plain || added ? u16(parts[s_pass] | (cut && !s_pass ? kCut : 0)) : masked ? (s_pass ? parts[s_pass - 1] : u16(kMask)) : stacked ? u16(s_pass ? kOver : kUnder) : 0;
         if (part != s_part || passes != s_passes) s_dirty |= kDPixel | kDFormat;
         s_part = part, s_passes = passes;
         k.part = part;
@@ -787,12 +789,12 @@ void bindTextures(VpKey& k) {
         const bool mips = minF & 3 && bits(mode1, 8, 8) > 0;
         const u32 levels = mips ? (bits(mode1, 8, 8) + 15) / 16 + 1 : 1;
         const Tex* t = texGet(s_bp[base + 8], s_bp[base + 20], s_bp[base + 24], levels);
+        if (!t) t = texWhite();  // (a stage that reads a disabled texture stops XEMU)
         u32* p = r2gpu_reserve(24);
         const u32 at = 64 * u;
         if (!t) {
             s_boundCopy[u] = Tex{};
             p = put(p, NV097_SET_TEXTURE_CONTROL0 + at, 0);
-            p = put(p, NV097_SET_TEXTURE_FORMAT + at, 0x0001062A);  // (two dimensions all the same: the stage still reads it, and XEMU stops at none)
             r2gpu_commit(p);
             continue;
         }
@@ -1082,7 +1084,7 @@ void flushState() {
             if (df == 0x305) df = 0;
         }
         if (subtract) sf = df = 1;
-        if (s_pass && !over && s_part != kOver) {  // through the alpha that kMask left
+        if (s_pass && !over && s_part != kOver && !(s_part == kGlow && s_pass == 1)) {  // through the alpha that kMask left
             for (u32* f : {&sf, &df})
                 if (*f == 0x302 || *f == 0x303) *f += 2;
         }

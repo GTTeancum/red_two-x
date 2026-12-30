@@ -23,6 +23,7 @@ bool texInit(u32 poolBytes);
 // The texture for a GX texture map's registers: image0 (size, format), image3 (address), the
 // palette register, the number of levels. nullptr if there is none in memory.
 const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels);
+const Tex* texWhite();  // for a map whose texture is not in memory
 void texTlutLoad(u32 tmem, u32 addr, u32 entries);  // BP 0x65
 // Whether the CMPR texture at an image3 register's address has a Tex::hole, and how often that changed
 bool texHoled(u32 image3);
