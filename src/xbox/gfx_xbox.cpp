@@ -25,6 +25,7 @@
 #include "nv2a_kit.h"
 #include "nv2a_rc.h"
 #include "nv2a_tex.h"
+#include "x86_emit.h"
 #include "nv2a_vp.h"
 #include "platform_xbox.h"
 #include "runtime.h"
@@ -346,6 +347,7 @@ struct Loader {
     u16 arrays = 0;        // the CP arrays it indexes, a bit each
     u32 id = 0;            // never the same for two loaders
     u32 key[8] = {};       // what it was made for (selectLoader)
+    const u8* (__cdecl* code)(const u8* s, u32 n, u32* out) = nullptr;  // the steps as machine code
 };
 Loader s_loaders[64];
 int s_loaderCount = 0;
@@ -356,6 +358,10 @@ u32 s_arrayStride[12];
 u32 s_vatIndex = 0;        // the vertex format the loader is for
 
 float fracScale(u32 frac) { return 1.f / float(1u << frac); }
+
+constexpr u32 kCodeBytes = 768;
+u8 s_loaderCode[64][kCodeBytes];  // (nothing on this machine keeps data from being run)
+void compileLoader(Loader& L, u8* at);
 
 void buildLoader(Loader& L, u32 lo, u32 hi, u32 A, u32 B, u32 C, u8 wanted, const u8* texIdx) {
     L = Loader{};
@@ -473,6 +479,7 @@ void selectLoader(u32 vat) {
     static u32 made = 0;
     Loader& L = s_loaders[s_loaderCount < 64 ? s_loaderCount++ : made % 64];
     buildLoader(L, lo, key[1], key[2], key[3], key[4], wanted, texIdx);
+    compileLoader(L, s_loaderCode[&L - s_loaders]);
     memcpy(L.key, key, sizeof key);
     L.id = ++made;
     s_load = &L;
@@ -516,7 +523,7 @@ u32 colorOf(const u8* s, u32 f) {  // -> A8R8G8B8
 // it (the film behind the title screen relies on that)
 u32 s_lastNormal = 0, s_setNormal = ~0u;
 
-const u8* convert(const u8* s, u32 n, u32*& out) {
+const u8* convertByStep(const u8* s, u32 n, u32*& out) {
     const Loader& L = *s_load;
     u32* d = out;
     for (u32 v = 0; v < n; v++) {
@@ -592,6 +599,142 @@ const u8* convert(const u8* s, u32 n, u32*& out) {
     }
     out = d;
     return s;
+}
+
+// The same as machine code, made once for a loader: four to six times faster. esi the stream, edi
+// what is written, ebx vertices left, ebp the position matrix; every offset is known.
+float s_jitFloat;
+const float kJitOne = 1.f, kJitMinusOne = -1.f, kJitNormal = 1022.f;
+
+void compileLoader(Loader& L, u8* at) {
+    using R = X86;
+    X86 a(at, kCodeBytes);
+    a.push(R::ebx), a.push(R::esi), a.push(R::edi), a.push(R::ebp);
+    a.fromStack(R::esi, 20), a.fromStack(R::ebx, 24), a.fromStack(R::edi, 28);
+    const u8* const top = a.p;
+    s32 in = s32(L.mtxBytes), out = 0;
+    if (L.pn) a.loadU8(R::ebp, R::esi, 0), a.and_(R::ebp, 63);
+    for (int i = 0; i < L.count; i++) {
+        const Op& o = L.ops[i];
+        R::Reg base = R::esi;
+        s32 off = in;
+        if (!o.index) {
+            in += o.bytes;
+        } else {
+            if (o.step != sSkip) {
+                if (o.index == 1) a.loadU8(R::ecx, R::esi, in);
+                else a.loadU16(R::ecx, R::esi, in), a.swap16(R::ecx);
+                a.imul(R::ecx, &s_arrayStride[o.array]);
+                a.add(R::ecx, &s_array[o.array]);
+            }
+            in += o.index;
+            base = R::ecx, off = 0;
+        }
+        const auto put = [&](R::Reg r) { a.store(R::edi, out, r), out += 4; };
+        const auto matrix = [&](R::Reg r) {  // the position matrix in the upper half
+            if (L.pn) a.mov(R::edx, R::ebp), a.shl(R::edx, 16), a.or_(r, R::edx);
+        };
+        const auto pairOf16 = [&] { a.load(R::eax, base, off), a.bswap(R::eax), a.rol(R::eax, 16), put(R::eax); };
+        switch (o.step) {
+        case sSkip: break;
+        case sPosS16:
+            pairOf16();
+            if (o.count == 3) a.loadU16(R::eax, base, off + 4), a.swap16(R::eax), matrix(R::eax), put(R::eax);
+            else if (L.pn) a.mov(R::eax, R::ebp), a.shl(R::eax, 16), put(R::eax);
+            else a.store(R::edi, out, 0u), out += 4;
+            break;
+        case sPosF32: case sTexF32:
+            for (u32 k = 0; k < (o.step == sPosF32 ? 3u : 2u); k++)
+                if (k < o.count) a.load(R::eax, base, off + s32(4 * k)), a.bswap(R::eax), put(R::eax);
+                else a.store(R::edi, out, 0u), out += 4;
+            if (o.step == sPosF32 && L.pn) put(R::ebp);
+            break;
+        case sNrmS8: case sNrmS16: case sNrmF32:
+            for (int k = 0; k < 3; k++) {
+                if (o.step == sNrmS8) {
+                    a.loadS8(R::eax, base, off + k), a.shl(R::eax, 3);
+                } else if (o.step == sNrmS16) {
+                    a.loadU16(R::eax, base, off + 2 * k), a.swap16(R::eax), a.signed16(R::eax), a.sar(R::eax, 5);
+                } else {
+                    a.load(R::eax, base, off + 4 * k), a.bswap(R::eax), a.store(&s_jitFloat, R::eax);
+                    a.movss(&s_jitFloat), a.minss(&kJitOne), a.maxss(&kJitMinusOne), a.mulss(&kJitNormal), a.toInt(R::eax);
+                }
+                if (k < 2) a.and_(R::eax, 0x7FF);
+                else a.sar(R::eax, 1);
+                if (k) a.shl(R::eax, k == 1 ? 11 : 22), a.or_(R::edx, R::eax);
+                else a.mov(R::edx, R::eax);
+            }
+            a.store(&s_lastNormal, R::edx);
+            put(R::edx);
+            break;
+        case sColor:
+            if (o.color == 1) {  // (three bytes: the fourth may lie outside)
+                a.loadU16(R::eax, base, off), a.swap16(R::eax), a.shl(R::eax, 8);
+                a.loadU8(R::edx, base, off + 2), a.or_(R::eax, R::edx), a.or_(R::eax, 0xFF000000u);
+            } else if (o.color == 2) {
+                a.load(R::eax, base, off), a.bswap(R::eax), a.ror(R::eax, 8), a.or_(R::eax, 0xFF000000u);
+            } else if (o.color == 5) {
+                a.load(R::eax, base, off), a.bswap(R::eax), a.ror(R::eax, 8);
+            } else {
+                return;
+            }
+            put(R::eax);
+            break;
+        case sTexS16:
+            if (o.count == 2) pairOf16();
+            else a.loadU16(R::eax, base, off), a.swap16(R::eax), put(R::eax);
+            break;
+        case sTexU16:
+            for (int k = 0; k < 2; k++) {
+                if (k < o.count) a.loadU16(R::eax, base, off + 2 * k), a.swap16(R::eax), a.toFloat(R::eax), a.mulss(&o.scale), a.storess(R::edi, out);
+                else a.store(R::edi, out, 0u);
+                out += 4;
+            }
+            break;
+        case sTexS8: case sTexU8:
+            if (o.step == sTexS8) a.loadS8(R::eax, base, off), a.and_(R::eax, 0xFFFF);
+            else a.loadU8(R::eax, base, off);
+            if (o.count == 2) {
+                if (o.step == sTexS8) a.loadS8(R::edx, base, off + 1);
+                else a.loadU8(R::edx, base, off + 1);
+                a.shl(R::edx, 16), a.or_(R::eax, R::edx);
+            }
+            put(R::eax);
+            break;
+        default: return;  // (rare: by step)
+        }
+    }
+    if (L.texIdxUsed)
+        for (int u = 0; u < 4; u += 2) {
+            const auto row = [&](R::Reg r, int u) {
+                if (L.texIdx[u] == 0xFF) a.b(u8(0xB8 + r)), a.d(60);
+                else a.loadU8(r, R::esi, L.texIdx[u]), a.and_(r, 63);
+            };
+            row(R::eax, u), row(R::edx, u + 1);
+            a.shl(R::edx, 16), a.or_(R::eax, R::edx), a.store(R::edi, out, R::eax), out += 4;
+        }
+    a.add(R::esi, u32(in)), a.add(R::edi, u32(out));
+    a.loop(R::ebx, top);
+    a.mov(R::eax, R::esi);
+    a.pop(R::ebp), a.pop(R::edi), a.pop(R::esi), a.pop(R::ebx), a.ret();
+    if (a.full || out != s32(4 * L.dwords)) return;
+    L.code = reinterpret_cast<decltype(L.code)>(at);
+}
+
+const u8* convert(const u8* s, u32 n, u32*& out) {
+    if (!s_load->code || !n) return convertByStep(s, n, out);
+    if (kLogSetups) {  // test builds: every so often, whether both ways agree
+        static u32 turn = 0, wrong = 0;
+        static u32 other[64];
+        if (!(++turn & 1023) && s_load->dwords <= 32) {
+            u32 *x = other, *y = other + 32;
+            const u8 *e = convertByStep(s, 1, x), *f = s_load->code(s, 1, y);
+            if ((e != f || memcmp(other, other + 32, 4 * s_load->dwords)) && wrong++ < 10) logf("gfx", "the vertex code of loader %u differs from its steps", s_load->id);
+        }
+    }
+    const u8* e = s_load->code(s, n, out);
+    out += n * s_load->dwords;
+    return e;
 }
 
 // --- state ----------------------------------------------------------------------------------------
