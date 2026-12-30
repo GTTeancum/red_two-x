@@ -191,9 +191,34 @@ R2_AI u32 srawV(u32 s, u32 n) { return u32(s32(s) >> (n > 31 ? 31 : n)); }
 R2_AI double s2dq(u32 w) { return double(bflt(w)); }
 // fctiwz
 R2_AI double ctiwz(double v) {
+#ifdef R2_XBOX
+    // the x87 rounds to the nearest (changing its mode is slow): one too far is taken back
+    if (v > -2147483648.0 && v < 2147483647.0) [[likely]] {
+        s32 r;
+        __asm__("fistl %0" : "=m"(r) : "t"(v));
+        const double d = v - double(r);
+        if (v >= 0) r -= d < 0;
+        else r += d > 0;
+        return ctiwBits(u32(r));
+    }
+#endif
     if (v > -2147483649.0 && v < 2147483648.0) [[likely]] return ctiwBits(u32(s32(v)));
     return ctiwBits(v > 0 ? 0x7FFFFFFFu : 0x80000000u);
 }
+
+#ifdef R2_XBOX
+// (of a single; cvttss2si gives 0x80000000 for everything that does not fit)
+R2_AI s32 cvttss(float v) {
+    s32 r;
+    __asm__("cvttss2si %1, %0" : "=r"(r) : "xm"(v));
+    return r;
+}
+R2_AI double ctiwzs(float v) {
+    const s32 t = cvttss(v);
+    if (t == s32(0x80000000) && v > 0.f) [[unlikely]] return ctiwBits(0x7FFFFFFFu);
+    return ctiwBits(u32(t));
+}
+#endif
 
 // Paired-single loads and stores of quantized values: type and scale come from a GQR at run time
 extern const struct QuantScales {
@@ -206,7 +231,8 @@ R2_AI s32 quantClamp(float f, float lo, float hi) {
     return s32(f);
 }
 // (the integers both lanes of a load hold, the first in the upper half as in memory)
-R2_AI void quantLd(u32 gqr, u32 raw16, u32 raw32, bool w, double& a, double& b) {
+template <class F>
+R2_AI void quantLd(u32 gqr, u32 raw16, u32 raw32, bool w, F& a, F& b) {
     const float s = g_quant.load[(gqr >> 24) & 0x3F];
     float x, y;
     switch ((gqr >> 16) & 7) {
@@ -215,8 +241,8 @@ R2_AI void quantLd(u32 gqr, u32 raw16, u32 raw32, bool w, double& a, double& b) 
     case 6: x = float(s32(s8(raw16 >> 8))), y = float(s32(s8(raw16))); break;
     default: x = float(s32(s16(raw32 >> 16))), y = float(s32(s16(raw32))); break;
     }
-    a = double(x * s);
-    b = w ? 1.0 : double(y * s);
+    a = x * s;
+    b = w ? 1.0f : y * s;
 }
 R2_AI u32 quantSt(u32 gqr, float v) {
     const float f = v * g_quant.store[(gqr >> 8) & 0x3F];
@@ -228,17 +254,19 @@ R2_AI u32 quantSt(u32 gqr, float v) {
     }
 }
 #define R2_PSQ(K)                                                                                  \
-    R2_AI void psqL##K(const u8* m, u64 ea, bool w, double& a, double& b) {                        \
+    template <class F>                                                                             \
+    R2_AI void psqL##K(const u8* m, u64 ea, bool w, F& a, F& b) {                                  \
         if (w) {                                                                                   \
-            a = s2dq(ld##K##32(m, ea));                                                            \
-            b = 1.0;                                                                               \
+            a = bflt(ld##K##32(m, ea));                                                            \
+            b = 1.0f;                                                                              \
             return;                                                                                \
         }                                                                                          \
         const u64 v = ld##K##64(m, ea);                                                            \
-        a = s2dq(u32(v >> 32));                                                                    \
-        b = s2dq(u32(v));                                                                          \
+        a = bflt(u32(v >> 32));                                                                    \
+        b = bflt(u32(v));                                                                          \
     }                                                                                              \
-    R2_AI void psqLq##K(const u8* m, u64 ea, bool w, u32 gqr, double& a, double& b) {              \
+    template <class F>                                                                             \
+    R2_AI void psqLq##K(const u8* m, u64 ea, bool w, u32 gqr, F& a, F& b) {                        \
         const u32 t = (gqr >> 16) & 7;                                                             \
         if (t < 4) return psqL##K(m, ea, w, a, b);                                                 \
         const bool bytes = !(t & 1);                                                               \

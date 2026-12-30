@@ -259,6 +259,7 @@ RegSet Program::scanUses(const std::string& s, RegSet& defs) {
             };
             if (c == 'r' && num(i + 1) < 32) r.g = 1u << num(i + 1);
             else if (c == 'f' && num(i + 1) < 32) r.f = 1u << num(i + 1);
+            else if (c == 'x' && num(i + 1) < 32) r.f = 1u << num(i + 1);  // (fN as a float)
             else if (c == 'p' && num(i + 1) < 32) r.p = 1u << num(i + 1);
             else if (len == 3 && s.compare(i, 3, "ctr") == 0) r.x = kXCtr;
             else if (len == 2 && s.compare(i, 2, "ca") == 0) r.x = kXCa;

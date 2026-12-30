@@ -41,6 +41,10 @@ std::string R(u32 n) { return fmt("r%u", n); }
 std::string F(u32 n) { return fmt("f%u", n); }
 std::string P(u32 n) { return fmt("p%u", n); }
 std::string W(u32 n) { return fmt("w%u", n); }
+// fN's value as a float, where it is known to be a single (the Pentium III has no double precision
+// but the x87's: a value that never leaves SSE costs a fraction). fN is always set along with it;
+// the compiler drops the ones nobody reads.
+std::string X(u32 n) { return fmt("x%u", n); }
 std::string hex(u32 v) { return fmt("0x%08Xu", v); }
 const char* const kCrNames[4] = {"lt", "gt", "eq", "so"};
 std::string CB(u32 bit) { return fmt("%s%u", kCrNames[bit & 3], bit >> 2); }
@@ -74,9 +78,9 @@ std::string cmpText(u32 f, const char* type, const std::string& a, const std::st
     return fmt("{ const %s a_ = %s, b_ = %s; lt%u = a_ < b_; gt%u = a_ > b_; eq%u = a_ == b_; so%u = c.so != 0; }", type, a.c_str(),
                b.c_str(), f, f, f, f);
 }
-std::string fcmpText(u32 f, const std::string& a, const std::string& b) {
-    return fmt("{ const double a_ = %s, b_ = %s; lt%u = a_ < b_; gt%u = a_ > b_; eq%u = a_ == b_; so%u = __builtin_isunordered(a_, b_); }",
-               a.c_str(), b.c_str(), f, f, f, f);
+std::string fcmpText(u32 f, const std::string& a, const std::string& b, bool single = false) {
+    return fmt("{ const %s a_ = %s, b_ = %s; lt%u = a_ < b_; gt%u = a_ > b_; eq%u = a_ == b_; so%u = __builtin_isunordered(a_, b_); }",
+               single ? "float" : "double", a.c_str(), b.c_str(), f, f, f, f);
 }
 std::string recText(const std::string& r) { return " " + cmpText(0, "s32", "s32(" + r + ")", "0"); }
 const char* const kCr1 = " lt1 = c.fpscr >> 31; gt1 = (c.fpscr >> 30) & 1; eq1 = (c.fpscr >> 29) & 1; so1 = (c.fpscr >> 28) & 1;";
@@ -156,7 +160,9 @@ struct Text {
         const std::string ea = upd ? "ea_" : idx ? eaX() : eaD();
         std::string s;
         if (bits == 32)
-            s = fmt("{ const u32 t_ = %s; %s = t_; %s = %s = s2dq(t_); }", ld(32, ea).c_str(), W(D).c_str(), F(D).c_str(), P(D).c_str());
+            s = g_directMem1Only ? fmt("{ const u32 t_ = %s; %s = t_; %s = %s = bflt(t_); %s = double(%s); }", ld(32, ea).c_str(), W(D).c_str(), X(D).c_str(),
+                                       P(D).c_str(), F(D).c_str(), X(D).c_str())
+                                 : fmt("{ const u32 t_ = %s; %s = t_; %s = %s = s2dq(t_); }", ld(32, ea).c_str(), W(D).c_str(), F(D).c_str(), P(D).c_str());
         else if (io())
             s = fmt("%s = bdbl((u64(ioRead(%s, 4)) << 32) | ioRead(%s, 4));", F(D).c_str(), hex(n.caddr).c_str(), hex(n.caddr + 4).c_str());
         else s = fmt("%s = bdbl(%s);", F(D).c_str(), ld(64, ea).c_str());
@@ -168,7 +174,7 @@ struct Text {
         std::string v;
         if (bits == 64) v = fmt("dbits(%s)", F(D).c_str());
         else if (n.rawD) v = W(D);
-        else if (n.sD) v = fmt("fbits(float(%s))", F(D).c_str());
+        else if (n.sD) v = "fbits(" + fl(D) + ")";
         else v = fmt("d2s(%s)", F(D).c_str());
         const std::string s = st(bits, ea, v);
         if (upd) update(idx, s);
@@ -180,8 +186,11 @@ struct Text {
         const std::string q = gqr ? fmt(", c.gqr[%u]", gqr) : "", z = gqr ? "q" : "";
         std::string s;
         if (store)
-            s = fmt("psqS%s%c(m, %s, %s%s, float(%s), %s);", z.c_str(), k, ea.c_str(), one ? "true" : "false", q.c_str(), F(D).c_str(),
+            s = fmt("psqS%s%c(m, %s, %s%s, %s, %s);", z.c_str(), k, ea.c_str(), one ? "true" : "false", q.c_str(), (n.sD ? fl(D) : "float(" + F(D) + ")").c_str(),
                     one ? "0.0f" : ("float(" + P(D) + ")").c_str());
+        else if (g_directMem1Only)
+            s = fmt("{ float x_, y_; psqL%s%c(m, %s, %s%s, x_, y_); %s = x_; %s = x_; %s = y_; }", z.c_str(), k, ea.c_str(), one ? "true" : "false",
+                    q.c_str(), X(D).c_str(), F(D).c_str(), P(D).c_str());
         else
             s = fmt("{ double x_, y_; psqL%s%c(m, %s, %s%s, x_, y_); %s = x_; %s = y_; }", z.c_str(), k, ea.c_str(), one ? "true" : "false",
                     q.c_str(), F(D).c_str(), P(D).c_str());
@@ -367,7 +376,12 @@ struct Text {
 
     // --- floating point ---
     // an operand as the single it is known to hold
-    std::string fl(u32 r) const { return "float(" + F(r) + ")"; }
+    std::string fl(u32 r) const { return g_directMem1Only ? X(r) : "float(" + F(r) + ")"; }
+    // the text that makes rD the single t_
+    std::string setSingle(bool both) const {
+        if (g_directMem1Only) return X(D) + " = " + (both ? P(D) + " = " : std::string()) + "t_; " + F(D) + " = double(t_);";
+        return F(D) + " = " + (both ? P(D) + " = " : std::string()) + "double(t_);";
+    }
     bool done(std::string s) {
         out = std::move(s);
         if (rc(w)) out += kCr1;
@@ -398,17 +412,21 @@ struct Text {
         case 31: e = fma("-", ""); break;
         default: return false;
         }
-        return done(fmt("{ const float t_ = %s; %s = %s = double(t_); }", e.c_str(), F(D).c_str(), P(D).c_str()));
+        return done("{ const float t_ = " + e + "; " + setSingle(true) + " }");
     }
     bool fp63() {
         const std::string d = F(D), a = F(A), b = F(B), cc = F(C);
         auto is = [&](const std::string& e) { return done(d + " = " + e + ";"); };
+        const bool x = g_directMem1Only;
+        auto one = [&](const std::string& e) { return done("{ const float t_ = " + e + "; " + setSingle(false) + " }"); };
         switch (xo5(w)) {
         case 18: return is(a + " / " + b);
         case 20: return is(a + " - " + b);
         case 21: return is(a + " + " + b);
         case 22: return is("__builtin_sqrt(" + b + ")");
-        case 23: return is(fmt("fsel(%s, %s, %s)", a.c_str(), cc.c_str(), b.c_str()));
+        case 23:
+            if (x && n.sB && n.sC) return one((n.sA ? X(A) + " >= 0.0f ? " : a + " >= 0.0 ? ") + X(C) + " : " + X(B));
+            return is(fmt("fsel(%s, %s, %s)", a.c_str(), cc.c_str(), b.c_str()));
         case 25: return is(a + " * " + cc);
         case 26: return is("1.0 / __builtin_sqrt(" + b + ")");
         case 28: return is(fmt("fma_(%s, %s, -%s)", a.c_str(), cc.c_str(), b.c_str()));
@@ -418,10 +436,10 @@ struct Text {
         }
         switch (xo10(w)) {
         // (the compare's copy in FPSCR is left out: nothing in the game reads FPCC)
-        case 0: case 32: out = fcmpText(crfD(w), a, b); return true;
-        case 12: return done(fmt("{ const float t_ = float(%s); %s = %s = double(t_); }", b.c_str(), d.c_str(), P(D).c_str()));
+        case 0: case 32: out = x && n.sA && n.sB ? fcmpText(crfD(w), X(A), X(B), true) : fcmpText(crfD(w), a, b); return true;
+        case 12: return done("{ const float t_ = " + (n.sB ? fl(B) : "float(" + b + ")") + "; " + setSingle(true) + " }");
         case 14: return is(fmt("ctiwBits(fctiw(c, %s, false))", b.c_str()));
-        case 15: return is(fmt("ctiwz(%s)", b.c_str()));
+        case 15: return is(x && n.sB ? "ctiwzs(" + X(B) + ")" : fmt("ctiwz(%s)", b.c_str()));
         case 38: return done(fmt("c.fpscr |= 0x%08Xu;", 0x80000000u >> D));
         case 70: return done(fmt("c.fpscr &= ~0x%08Xu;", 0x80000000u >> D));
         case 134: {
@@ -442,10 +460,12 @@ struct Text {
                       f, sh + 2, f, sh + 1, f, sh);
             return true;
         }
-        case 40: return is("fneg_(" + b + ")");
-        case 72: return done(fmt("%s = %s; %s = %s;", W(D).c_str(), W(B).c_str(), d.c_str(), b.c_str()));  // (with an lfs's bits)
-        case 136: return is("fnabs_(" + b + ")");
-        case 264: return is("fabs_(" + b + ")");
+        case 40: return x && n.sB ? one("-" + X(B)) : is("fneg_(" + b + ")");
+        case 72:
+            if (x && n.sB) return done(fmt("%s = %s; %s = %s; %s = %s;", W(D).c_str(), W(B).c_str(), X(D).c_str(), X(B).c_str(), d.c_str(), b.c_str()));
+            return done(fmt("%s = %s; %s = %s;", W(D).c_str(), W(B).c_str(), d.c_str(), b.c_str()));  // (with an lfs's bits)
+        case 136: return x && n.sB ? one("-__builtin_fabsf(" + X(B) + ")") : is("fnabs_(" + b + ")");
+        case 264: return x && n.sB ? one("__builtin_fabsf(" + X(B) + ")") : is("fabs_(" + b + ")");
         }
         return false;
     }
@@ -455,12 +475,16 @@ struct Text {
     struct Op {
         std::string e;  // the register
         bool s;         // holds a single
-        std::string f() const { return "float(" + e + ")"; }
+        std::string x;  // that single
+        std::string f() const { return x; }
     };
     bool ps() {
-        const Op a0{F(A), n.sA}, b0{F(B), n.sB}, c0{F(C), n.sC}, a1{P(A), true}, b1{P(B), true}, c1{P(C), true};
+        auto second = [](u32 r) { return Op{P(r), true, g_directMem1Only ? P(r) : "float(" + P(r) + ")"}; };
+        const Op a0{F(A), n.sA, fl(A)}, b0{F(B), n.sB, fl(B)}, c0{F(C), n.sC, fl(C)}, a1 = second(A), b1 = second(B), c1 = second(C);
         auto lanes = [&](const std::string& e0, const std::string& e1, bool wide = false) {
-            return done(fmt("{ const %s t_ = %s; const float v_ = %s; %s = double(t_); %s = double(v_); }", wide ? "double" : "float", e0.c_str(),
+            if (g_directMem1Only && !wide)
+                return done("{ const float t_ = " + e0 + ", v_ = " + e1 + "; " + setSingle(false) + " " + P(D) + " = v_; }");
+            return done(fmt("{ const %s t_ = %s; const float v_ = %s; %s = double(t_); %s = v_; }", wide ? "double" : "float", e0.c_str(),
                             e1.c_str(), F(D).c_str(), P(D).c_str()));
         };
         auto bin = [](const char* o, const Op& x, const Op& y) {
@@ -473,8 +497,8 @@ struct Text {
         // a value moved: as it is
         auto mv = [](const Op& x) { return x.s ? x.f() : x.e; };
         switch (xo10(w)) {
-        case 0: case 32: out = fcmpText(crfD(w), F(A), F(B)); return true;
-        case 64: case 96: out = fcmpText(crfD(w), P(A), P(B)); return true;
+        case 0: case 32: out = a0.s && b0.s ? fcmpText(crfD(w), a0.f(), b0.f(), true) : fcmpText(crfD(w), F(A), F(B)); return true;
+        case 64: case 96: out = fcmpText(crfD(w), a1.f(), b1.f(), true); return true;
         case 40: return lanes("-" + mv(b0), "-" + b1.f(), !b0.s);
         case 72: return lanes(mv(b0), b1.f(), !b0.s);
         case 136: return lanes("-__builtin_fabs(" + mv(b0) + ")", "-__builtin_fabsf(" + b1.f() + ")", !b0.s);
@@ -497,7 +521,7 @@ struct Text {
         case 21: return lanes(bin(" + ", a0, b0), bin(" + ", a1, b1));
         case 23: {
             const bool s = c0.s && b0.s;
-            return lanes(a0.e + " >= 0.0 ? " + (s ? c0.f() : c0.e) + " : " + (s ? b0.f() : b0.e), a1.f() + " >= 0.0f ? " + c1.f() + " : " + b1.f(), !s);
+            return lanes((a0.s ? a0.f() + " >= 0.0f ? " : a0.e + " >= 0.0 ? ") + (s ? c0.f() : c0.e) + " : " + (s ? b0.f() : b0.e), a1.f() + " >= 0.0f ? " + c1.f() + " : " + b1.f(), !s);
         }
         case 24: return lanes(b0.s ? "1.0f / " + b0.f() : "float(1.0 / " + b0.e + ")", "1.0f / " + b1.f());
         case 25: return lanes(bin(" * ", a0, c0), bin(" * ", a1, c1));
@@ -771,7 +795,8 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
     const RegSet& e = fi.entryLive;
     declare("u32", t.g, e.g, "r", "r");
     declare("double", t.f, e.f, "f", "f");
-    declare("double", t.p, e.p, "p", "ps1");
+    declare(g_directMem1Only ? "float" : "double", t.p, e.p, "p", "ps1");
+    if (g_directMem1Only) declare("float", t.f, 0, "x", "f");
     if (t.c) {
         std::string d;
         eachBit(t.c, [&](u32 i) { d += (d.empty() ? "" : ", ") + CB(i) + " = " + (e.c >> i & 1 ? crLoad(i) : std::string("false")); });

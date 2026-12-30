@@ -311,10 +311,10 @@ inline double fnabs_(double v) { return bdbl(dbits(v) | 0x8000000000000000ull); 
 inline double fneg_(double v) { return bdbl(dbits(v) ^ 0x8000000000000000ull); }
 #ifdef R2_XBOX
 // The original Xbox's Pentium III has no fused multiply-add, and a software one costs dozens of
-// operations: a single's product is exact in a double, so fmaf rounds only in the add (and very
-// rarely twice); a double's rounds the product too.
+// operations; the x87 could round a single's only once, but at the price of a trip through memory
+// for each operand. So the product is rounded too.
 inline double fma_(double a, double b, double c) { return a * b + c; }
-inline float fmaf_(float a, float b, float c) { return float(double(a) * double(b) + double(c)); }
+inline float fmaf_(float a, float b, float c) { return a * b + c; }
 #else
 inline double fma_(double a, double b, double c) { return __builtin_fma(a, b, c); }
 inline float fmaf_(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
