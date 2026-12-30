@@ -669,7 +669,11 @@ void hle_CameraSetup(Ctx& c) {
     const u32 craft = playerCraft();
     // already at the display's aspect (setGameAspect: the flight and HUD cameras): not opened
     const bool widened = std::abs(aspect - display) < 0.002;
+#ifdef R2_XBOX
+    const u32 lines = 0;  // (letterboxed scenes keep their bars and open to the sides: gfx_xbox.cpp)
+#else
     const u32 lines = viXfbLines();
+#endif
     const double k = widened ? 1.0 : display * 0.75;
     const double v = !widened && lines && lines < 408 ? 480.0 / lines : 1.0, r = k / v;
     static const double sceneMargin = [] {

@@ -112,6 +112,21 @@ float s_plane[3] = {0.f, 0.f, 16777214.f};  // zfreeze: depth = [0] x + [1] y + 
 bool s_passFresh = true;  // nothing drawn since the last copy
 int s_wantShiftY = 0;     // s_shiftY for passes that go to the screen
 int s_shiftY = 0;    // screen rows below the EFB's (endFrame)
+
+// 16:9: the picture stays 640 wide and the television stretches it. The game's cameras are made for
+// that shape (hle_game.cpp setGameAspect, hle_CameraSetup); everything else is drawn a quarter
+// narrower: other 3D shows more at the sides, flat things keep their shape (those that span the
+// screen still do), and in flight the pieces of the HUD go to the side they are on.
+constexpr float kWide = 4.f / 3.f;
+bool s_wide = false;
+bool s_toTexture = false;     // this pass is copied to a texture, not shown
+bool s_hudSides = false;
+float s_wideAspects[8];       // of the cameras made wider (noteWidenedAspect)
+u32 s_wideAspectCount = 0;
+struct Widening {
+    float x = 1.f, offset = 1.f, add = 0.f;  // x' = x * x + add; offset: of a camera's shift to a side
+    bool operator==(const Widening&) const = default;
+} s_widening;
 u8 s_negative = 0;  // RcKey::negative
 inline u32 bits(u32 v, int at, int n) { return (v >> at) & ((1u << n) - 1); }
 
@@ -217,7 +232,11 @@ RcProgram* s_rcs[kRcMax];
 int s_rcCount = 0;
 RcProgram* s_rc = nullptr;
 
+#ifdef R2_XBOX_SERIAL
 constexpr bool kLogSetups = true;
+#else
+constexpr bool kLogSetups = false;
+#endif
 RcProgram* findRc(const RcKey& k) {
     static u32 clock = 0;
     for (int i = 0; i < s_rcCount; i++)
@@ -559,6 +578,7 @@ void choosePlace() {
     s_passFresh = false;
     const int width = int(bits(s_bp[0x21], 12, 11)) - int(bits(s_bp[0x20], 12, 11)) + 1;
     const int shift = width < 600 ? 0 : s_wantShiftY;
+    if (s_wide && s_toTexture != (width < 600)) s_toTexture = width < 600, s_dirty |= kDProj | kDScissor;
     if (shift != s_shiftY) s_shiftY = shift, s_dirty |= kDProj | kDScissor;
 }
 
@@ -800,6 +820,10 @@ void flushState() {
         m[2][2] = pr[4], m[2][3] = pr[5];
         if (ortho) m[0][3] = pr[1], m[1][3] = pr[3], m[3][3] = 1.f;
         else m[0][2] = pr[1], m[1][2] = pr[3], m[3][2] = -1.f;
+        if (s_wide) {
+            m[0][0] *= s_widening.x, m[0][3] *= s_widening.x, m[0][2] *= s_widening.x * s_widening.offset;
+            for (int c = 0; c < 4; c++) m[0][c] += s_widening.add * m[3][c];
+        }
         // to pixels: x' = x scale + w origin
         const float s[3] = {vp[0] * s_scaleX, vp[1] * s_scaleY, vp[2]};
         const float o[3] = {(vp[3] - s_bias) * s_scaleX, (vp[4] - s_bias + s_shiftY) * s_scaleY, vp[5]};
@@ -1025,6 +1049,12 @@ void flushState() {
         const int x0 = int(bits(s0, 12, 11)) - s_bias, y0 = int(bits(s0, 0, 11)) - s_bias;
         const int x1 = int(bits(s1, 12, 11)) - s_bias + 1, y1 = int(bits(s1, 0, 11)) - s_bias + 1;
         int l = std::clamp(int(x0 * s_scaleX), 0, s_width), r = std::clamp(int(x1 * s_scaleX), 0, s_width);
+        if (s_wide && !s_toTexture && x1 - x0 < 600 && r > l) {
+            const float mid = float(l + r) / float(s_width) - 1.f;
+            const float add = !s_hudSides ? 0.f : mid > 0.45f ? 1.f - 1.f / kWide : mid < -0.45f ? 1.f / kWide - 1.f : 0.f;
+            const auto to = [&](int x) { return ((float(x) * 2.f / float(s_width) - 1.f) / kWide + add + 1.f) * 0.5f * float(s_width); };
+            l = std::clamp(int(to(l)), 0, s_width), r = std::clamp(int(to(r) + 0.99f), 0, s_width);
+        }
         int t = std::clamp(int((y0 + s_shiftY) * s_scaleY), 0, s_height), b = std::clamp(int((y1 + s_shiftY) * s_scaleY), 0, s_height);
         if (s_doneBottom > s_doneTop) {  // rows a finished pass holds stay as they are
             if (t >= s_doneTop && t < s_doneBottom) t = s_doneBottom;
@@ -1056,38 +1086,89 @@ void flushState() {
 // triangle at the far end drawn with everything culled, the only draws looked at here.
 bool s_lastCulled = false;                  // the draw before was such a triangle
 
-void referencePlane(const u8* p, u32 len, u32 vat, u32 n) {
-    if (n < 3) return;
-    const u32 size = (len - 3) / n, lo = s_sizer.vcdLo, A = s_sizer.vatA[vat], mode = (lo >> 9) & 3;
+// a vertex of a draw command as the camera sees it
+void eyePosition(const u8* s, u32 vat, float e[3]) {
+    const u32 lo = s_sizer.vcdLo, A = s_sizer.vatA[vat], mode = (lo >> 9) & 3;
     const u32 f = (A >> 1) & 7, comps = A & 1 ? 3 : 2;
     const float k = 1.f / float(1u << ((A >> 4) & 31));
+    const u32 row = lo & 1 ? s[0] & 63 : s_xr[0x18].u & 63;
+    s += __builtin_popcount(lo & 0x1FF);
+    if (mode > 1) s = physPtr(s_cp[0xA0] & 0x03FFFFFF, 1) + (mode == 2 ? s[0] : (s[0] << 8) | s[1]) * (s_cp[0xB0] & 0xFF);
+    float in[3] = {};
+    for (u32 i = 0; i < comps; i++) {
+        Word w;
+        switch (f) {
+        case 0: in[i] = float(s[i]) * k; break;
+        case 1: in[i] = float(s8(s[i])) * k; break;
+        case 2: in[i] = float(u16(bes16(s + 2 * i))) * k; break;
+        case 3: in[i] = float(bes16(s + 2 * i)) * k; break;
+        default: w.u = __builtin_bswap32(load32(s + 4 * i)), in[i] = w.f;
+        }
+    }
+    for (u32 r = 0; r < 3; r++) {
+        const Word* m = &s_xf[4 * ((row + r) & 63)];
+        e[r] = m[0].f * in[0] + m[1].f * in[1] + m[2].f * in[2] + m[3].f;
+    }
+}
+
+// How a draw goes on the wide screen (the PC port's Aurora does the same: its patches 0009, 0010
+// and 0015). Asked when the state changed: the letters of a text move as one.
+void widen(const u8* p, u32 size, u32 vat, u32 n) {
+    Widening w;
+    const float *pr = &s_xr[0x20].f, *vp = &s_xr[0x1A].f;
+    constexpr float kIn = 1.f / kWide;
+    if (s_toTexture) {
+    } else if (std::fabs(vp[0]) < 300.f) {  // a small view: its place moves with its shape
+        const float mid = (vp[3] - float(s_bias)) / 320.f - 1.f;
+        const float side = !s_hudSides ? 0.f : mid > 0.45f ? 1.f - kIn : mid < -0.45f ? kIn - 1.f : 0.f;
+        w.x = kIn;
+        w.add = ((mid * kIn + side) - mid) * 320.f / std::max(1.f, std::fabs(vp[0]));
+    } else if (!(s_xr[0x26].u & 1)) {
+        const float aspect = pr[0] != 0.f ? std::fabs(pr[2] / pr[0]) : 0.f;
+        bool made = std::fabs(aspect / (16.f / 9.f) - 1.f) < 0.01f;
+        for (u32 i = 0; i < s_wideAspectCount; i++) made |= std::fabs(aspect / s_wideAspects[i] - 1.f) < 0.002f;
+        if (!made && n == 4) {  // a card in front of the camera that covers the 4:3 view (fades, films)
+            float lo = 1e30f, hi = -1e30f, near = 1e30f, far = -1e30f;
+            for (u32 i = 0; i < 4; i++) {
+                float e[3];
+                eyePosition(p + i * size, vat, e);
+                const float x = e[2] < 0.f ? (pr[0] * e[0] + pr[1] * e[2]) / -e[2] : 0.f;
+                lo = std::min(lo, x), hi = std::max(hi, x), near = std::min(near, -e[2]), far = std::max(far, -e[2]);
+            }
+            made = near > 0.f && far - near < 0.01f * far && lo < -0.9f && hi > 0.9f && hi - lo < 2.7f;
+        }
+        w.x = made ? 1.f : kIn;
+        w.offset = made ? kIn : 1.f;
+        if (s_hudSides) w.add = -pr[1] > 0.45f ? 1.f - kIn : -pr[1] < -0.45f ? kIn - 1.f : 0.f;
+    } else {
+        float lo = 1e30f, hi = -1e30f;
+        for (u32 i = 0; i < n; i++, p += size) {
+            float e[3];
+            eyePosition(p, vat, e);
+            const float x = pr[0] * e[0] + pr[1];
+            lo = std::min(lo, x), hi = std::max(hi, x);
+        }
+        if (lo > -0.95f || hi < 0.95f) {
+            w.x = kIn;
+            const float mid = (lo + hi) * 0.5f;
+            if (s_hudSides) w.add = lo >= 0.f && mid > 0.45f ? 1.f - kIn : hi <= 0.f && mid < -0.45f ? kIn - 1.f : 0.f;
+        }
+    }
+    if (!(w == s_widening)) s_widening = w, s_dirty |= kDProj;
+}
+
+void referencePlane(const u8* p, u32 len, u32 vat, u32 n) {
+    if (n < 3) return;
+    const u32 size = (len - 3) / n;
     const float *pr = &s_xr[0x20].f, *vp = &s_xr[0x1A].f;
     const bool ortho = s_xr[0x26].u & 1;
     float x[3], y[3], z[3];
     for (u32 v = 0; v < 3; v++) {
-        const u8* s = p + 3 + (n - 3 + v) * size;
-        const u32 row = lo & 1 ? s[0] & 63 : s_xr[0x18].u & 63;
-        s += __builtin_popcount(lo & 0x1FF);
-        if (mode > 1) s = physPtr(s_cp[0xA0] & 0x03FFFFFF, 1) + (mode == 2 ? s[0] : (s[0] << 8) | s[1]) * (s_cp[0xB0] & 0xFF);
-        float in[3] = {};
-        for (u32 i = 0; i < comps; i++) {
-            Word w;
-            switch (f) {
-            case 0: in[i] = float(s[i]) * k; break;
-            case 1: in[i] = float(s8(s[i])) * k; break;
-            case 2: in[i] = float(u16(bes16(s + 2 * i))) * k; break;
-            case 3: in[i] = float(bes16(s + 2 * i)) * k; break;
-            default: w.u = __builtin_bswap32(load32(s + 4 * i)), in[i] = w.f;
-            }
-        }
         float e[3];
-        for (u32 r = 0; r < 3; r++) {
-            const Word* m = &s_xf[4 * ((row + r) & 63)];
-            e[r] = m[0].f * in[0] + m[1].f * in[1] + m[2].f * in[2] + m[3].f;
-        }
+        eyePosition(p + 3 + (n - 3 + v) * size, vat, e);
         const float w = ortho ? 1.f : -e[2], q = ortho ? 1.f : e[2];
         if (w == 0.f) return;
-        x[v] = ((pr[0] * e[0] + pr[1] * q) / w * vp[0] + vp[3] - s_bias) * s_scaleX;
+        x[v] = (((pr[0] * e[0] + pr[1] * q * s_widening.offset) / w * s_widening.x + s_widening.add) * vp[0] + vp[3] - s_bias) * s_scaleX;
         y[v] = ((pr[2] * e[1] + pr[3] * q) / w * vp[1] + vp[4] - s_bias + s_shiftY) * s_scaleY;
         z[v] = (pr[4] * e[2] + pr[5]) / w * vp[2] + vp[5];
     }
@@ -1165,6 +1246,7 @@ void draw(const u8* p, u32 len) {
     if (s_passFresh) choosePlace();
     if (vat != s_vatIndex) s_vatIndex = vat, s_dirty |= kDFormat;
     if (s_dirty) {
+        if (s_wide) widen(p + 3, (len - 3) / n, vat, n);
         endBatch();
         flushState();
     }
@@ -1399,7 +1481,14 @@ bool drawList(u32 addr, const u8* p, u32 size) {
     if (s_passFresh) choosePlace();
     if (vat != s_vatIndex) s_vatIndex = vat, s_dirty |= kDFormat;
     endBatch();
-    if (s_dirty) flushState();
+    if (s_dirty) {
+        if (s_wide) {  // (by the list's first draw)
+            const u32 n = gxBe16(s + 1);
+            const size_t len = n ? s_sizer.length(s, size_t(p + size - s)) : 0;
+            if (len > 3) widen(s + 3, u32(len - 3) / n, vat, n);
+        }
+        flushState();
+    }
     if (s_clipBottom <= s_clipTop) return true;
     u32 bases = 0;
     for (u32 m = s_load->arrays; m; m &= m - 1) {
@@ -1543,6 +1632,7 @@ void timeFrame() {
 
 void endFrame() {
     timeFrame();
+    if (s_wide) setGameAspect(16.0 / 9.0);
     s_passFresh = true;
     endBatch();
     // what the game drew outside the picture it copies is not seen
@@ -1553,7 +1643,9 @@ void endFrame() {
     texFrameEnd(fence);
     s_listFences[u32(s_frames) & 3] = fence;
     xbox::at("waiting for the GPU, frame", u32(s_frames));
+    xbox::perfIdle(false);
     r2gpu_wait(s_frameFence);  // the CPU works at most a frame ahead
+    xbox::perfIdle(true);
     s_frameFence = fence;
     setTarget();
     clearRect(0, 0, s_width, s_height, kClearColor | kClearDepth, clearColor(), s_bp[0x51] & 0xFFFFFF);
@@ -1586,7 +1678,6 @@ void copyToTexture(u32 v, int x0, int y0, u32 w, u32 h) {
     u32 row = 0;
     const Tex* t = texCopyTarget((s_bp[0x4B] & 0xFFFFFF) << 5, dw, dh, f == 4 || depth ? 16 : 32, depth, kFormat[f], dw, dh, row);
     if (!t) return;
-    if (depth) logf("gfx", "depth copy to %X", t->offset);
     noteCopy((s_bp[0x4B] & 0xFFFFFF) << 5, depth);
     const u32 th = t->rect & 0xFFFF;  // (the target's height)
     if (row >= th) return;
@@ -1962,6 +2053,7 @@ bool init(int, char**, std::string&, const std::string&) {
     memset(s_lastFormat, 0xFF, sizeof s_lastFormat);
     s_bp[0x20] = (340 << 12) | 340, s_bp[0x21] = ((340 + 639) << 12) | (340 + 479);
     s_bp[0x41] = 0x18;
+    s_wide = xbox::video().widescreen;
     initState();
     setTarget();
     clearRect(0, 0, s_width, s_height, kClearColor | kClearDepth, 0, 0xFFFFFF);
@@ -1992,6 +2084,7 @@ void vblank() {
                  k, s_time.work / k, s_time.worst, s_time.wait / k, s_time.rest / k, s_time.gpu / k, s_time.gpuWorst,
                  r2gpu_samples ? 100 * r2gpu_busySamples / r2gpu_samples : 0, n[0] + n[1], n[2], n[3], n[4], n[5], n[6]);
         }
+        xbox::perfReport(s_time.frames, s_time.work);
         r2gpu_samples = r2gpu_busySamples = 0;
         s_time.gpu = s_time.gpuWorst = 0;
         for (u32& n : s_time.length) n = 0;
@@ -2005,8 +2098,15 @@ std::string stats() { return ""; }
 bool menuOpen() { return false; }
 float displayAspect() { return settings::get().aspect == settings::Aspect::R16_9 ? 16.f / 9.f : 4.f / 3.f; }
 bool launcherShowing() { return false; }
-void setHudAnchoring(bool) {}
-void noteWidenedAspect(float) {}
+void setHudAnchoring(bool on) {
+    if (on != s_hudSides) s_hudSides = on, s_dirty |= kDProj | kDScissor;
+}
+void noteWidenedAspect(float aspect) {
+    for (u32 i = 0; i < std::min(s_wideAspectCount, 8u); i++)
+        if (std::fabs(s_wideAspects[i] - aspect) < 0.0005f) return;
+    s_wideAspects[s_wideAspectCount % 8] = aspect;
+    if (s_wideAspectCount < 8) s_wideAspectCount++;
+}
 void setMenuTiling(bool) {}
 GameMouse takeGameMouse() { return {}; }
 }  // namespace gfx

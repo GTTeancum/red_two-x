@@ -26,6 +26,11 @@
 #include "runtime.h"
 
 namespace rt {
+#ifdef R2_XBOX
+namespace xbox {
+void perfIdle(bool over);
+}
+#endif
 
 void (*g_eventHandlers[EV_COUNT])() = {};
 u64 g_timerFlags = 0;  // times the timer thread raised g_irqPending (R2_GX_LOG)
@@ -258,7 +263,13 @@ void idleWait(Ctx& c, u32 pc) {
         g_idleWaits++;
         // The timer thread signals when an event is due; the timeout only bounds a missed wake.
         const u64 t0 = tbNow();
+#ifdef R2_XBOX
+        xbox::perfIdle(false);
+#endif
         waitGuest(4);
+#ifdef R2_XBOX
+        xbox::perfIdle(true);
+#endif
         g_idleTb += tbNow() - t0;  // (the session log's "game thread busy")
     }
     poll(c, pc);

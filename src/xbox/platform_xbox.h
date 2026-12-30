@@ -29,6 +29,9 @@ void screenLog(bool on);                      // (until the renderer takes the p
 bool screenLogs();
 void step(const char* what, u32 value = 0);   // what the program is about to do, told if it gets stuck (what: a constant)
 void at(const char* what, u32 value = 0);     // the same for things done many times a frame: only the last is kept
+// The processor's own counters (a real one's: XEMU has none), the waits left out
+void perfIdle(bool over);                     // the game thread starts or ends a wait
+void perfReport(u32 frames, u32 workUs);      // to the log, for the frames since the last report
 std::string dataDir();                        // where the program sits (D:\), for the disc image
 std::string saveDir();                        // the memory card's folder on the hard disk (E:\UDATA\...)
 

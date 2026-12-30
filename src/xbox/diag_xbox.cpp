@@ -118,6 +118,69 @@ DWORD __stdcall diagThread(void*) {
 
 }  // namespace
 
+// One counter for the instructions, the other goes round the events that tell where the cycles went.
+namespace {
+struct Event {
+    const char* name;
+    u32 select;
+    bool cycles;
+};
+const Event kEvents[] = {
+    {"cycles waiting for code", 0x86, true},        // IFU_MEM_STALL
+    {"L2 cache lines read in", 0x24, false},        // L2_LINES_IN
+    {"cycles with data misses open", 0x48, true},   // DCU_MISS_OUTSTANDING
+    {"code cache misses", 0x81, false},             // IFU_IFETCH_MISS
+    {"cycles with no room to go on", 0xA2, true},   // RESOURCE_STALLS
+    {"data cache lines read in", 0x45, false},      // DCU_LINES_IN
+    {"code page misses", 0x85, false},              // ITLB_MISS
+    {"wrong branch guesses", 0xC5, false},          // BR_MISS_PRED_RETIRED
+};
+struct Counts {
+    u64 a, b;
+};
+u32 s_event = 0;
+bool s_counting = false;
+Counts s_from{}, s_waitFrom{}, s_waited{};
+void setEvent() {
+    const auto wr = [](u32 msr, u32 v) { __asm__ volatile("wrmsr" : : "c"(msr), "a"(v), "d"(0)); };
+    wr(0x187, 0x00030000 | kEvents[s_event].select);  // (counting in user and kernel mode)
+    wr(0x186, 0x00430000 | 0xC0);                     // INST_RETIRED; its enable bit is both counters'
+}
+Counts counts() {
+    const auto rd = [](u32 msr) {
+        u32 lo, hi;
+        __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+        return u64(hi & 0xFF) << 32 | lo;
+    };
+    return {rd(0xC1), rd(0xC2)};
+}
+u64 since(u64 now, u64 then) { return (now - then) & 0xFFFFFFFFFFull; }
+}  // namespace
+
+void perfIdle(bool over) {
+    if (!s_counting) return;
+    const Counts n = counts();
+    if (over) s_waited.a += since(n.a, s_waitFrom.a), s_waited.b += since(n.b, s_waitFrom.b);
+    else s_waitFrom = n;
+}
+
+void perfReport(u32 frames, u32 workUs) {
+    if (s_counting && frames && workUs) {
+        const Counts n = counts();
+        const u64 a = since(n.a, s_from.a) - s_waited.a, b = since(n.b, s_from.b) - s_waited.b;
+        const Event& e = kEvents[s_event];
+        const double cycles = double(workUs) * 733.333;
+        if (since(n.a, s_from.a) >= 1000)
+            logf("time", "a frame: %u instructions, %.2f cycles each; %s: %.1f %s", u32(a / frames), cycles / double(a ? a : 1), e.name,
+                 e.cycles ? 100.0 * double(b) / cycles : 1000.0 * double(b) / double(a ? a : 1), e.cycles ? "% of the time" : "per 1000 instructions");
+        s_event = (s_event + 1) % (sizeof kEvents / sizeof *kEvents);
+    }
+    setEvent();
+    s_counting = true;
+    s_waited = {};
+    s_from = counts();
+}
+
 void step(const char* what, u32 value) {
     const u32 t = GetTickCount();
     s_steps[s_stepCount++ % 16] = {what, value, t};
