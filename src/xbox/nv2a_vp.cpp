@@ -157,7 +157,7 @@ void vpGenerate(VpProgram& p) {
     a.op(DPH, Z, 3, r(0), c(kCProj + 2));
     a.out(DPH, W, oPos, r(0), c(kCProj + 3), W, 3);
     a.ilu(iRCC, X, 4, r(3, "wwww"));
-    a.out(MUL, XYZ, oPos, r(3), r(4, "xxxx"));
+    a.put(MAD, 0, r(3), r(4, "xxxx"), c(kCScreen), 0, 0, XYZ, oPos);
     if (k.fog) {
         a.op(MUL, X, 4, r(3, "wwww"), c(kCFog));
         a.out(ADD, X, oFog, r(4), c(kCFog, "yyyy"));

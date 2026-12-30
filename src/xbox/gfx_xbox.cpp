@@ -882,19 +882,24 @@ void flushState() {
         // to pixels: x' = x scale + w origin
         const float s[3] = {vp[0] * s_scaleX, vp[1] * s_scaleY, vp[2]};
         const float o[3] = {(vp[3] - s_bias) * s_scaleX, (vp[4] - s_bias + s_shiftY) * s_scaleY, vp[5]};
-        u32* p = r2gpu_reserve(5 + 16);
+        u32* p = r2gpu_reserve(5 + 16 + 7);
         // The near and far planes clip; but a viewport deeper than the depth buffer (the front
         // end's film) saturates on the GameCube, so there depth is clamped instead
         const u32 z = vp[5] > 16777216.f || vp[5] - vp[2] < -1.f ? 0x10 : 1;
         if (z != s_zControl) p = put(p, NV097_SET_ZMIN_MAX_CONTROL, s_zControl = z);
         p = constants(p, kCProj, 4);
         for (int r = 0; r < 3; r++)
-            for (int c = 0; c < 4; c++) m[r][c] = m[r][c] * s[r] + m[3][c] * o[r];
-        if (s_bp[0] & 0x80000)
-            for (int c = 0; c < 4; c++) m[2][c] = s_plane[0] * m[0][c] + s_plane[1] * m[1][c] + s_plane[2] * m[3][c];
+            for (int c = 0; c < 4; c++) m[r][c] *= s[r];
+        float oz = o[2];
+        if (s_bp[0] & 0x80000) {
+            for (int c = 0; c < 4; c++) m[2][c] = s_plane[0] * m[0][c] + s_plane[1] * m[1][c];
+            oz = s_plane[0] * o[0] + s_plane[1] * o[1] + s_plane[2];
+        }
         for (int r = 0; r < 3; r++)
             for (int c = 0; c < 4; c++) p = putf(p, m[r][c]);
         for (int c = 0; c < 4; c++) p = putf(p, m[3][c]);
+        p = constants(p, kCScreen, 1);
+        p = putf(putf(putf(putf(p, o[0]), o[1]), oz), 0.f);
         r2gpu_commit(p);
         s_dirty |= kDFog;
     }

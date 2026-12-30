@@ -10,7 +10,7 @@ enum : u32 {
     kCMtx = 0,       // XF position / texture matrix rows 0..63
     kCNrm = 64,      // XF normal matrix rows 0..31
     kCLight = 96,    // 8 lights x 5: position, direction, color, A (angle), K (distance)
-    kCProj = 136,    // projection and viewport: 4 rows to screen space
+    kCProj = 136,    // projection and the viewport's scale: 4 rows
     kCMisc = 140,    // x: position scale, y: position matrix row, z: 1, w: normal scale
     kCOne = 141,     // 0, 1, 0.5, -1
     kCTexIn = 142,   // the 4 texture coordinate sets' scales
@@ -20,6 +20,8 @@ enum : u32 {
     kCMat = 160,     // material colors 0, 1
     kCAmb = 162,     // ambient colors 0, 1
     kCShadow = 164,  // 4 units: x: the matrix row of the depth to compare with, y: its scale
+    kCScreen = 176,  // the viewport's origin, added after the division: far away a rounding step of a depth
+                     // times w is several depth steps, and the game's far clouds are tested against each other
     kCShadowPost = 168,  // 4 units x 2: rows 0 and 2 of that coordinate's post-transform matrix
 };
 
