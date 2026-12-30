@@ -44,7 +44,9 @@ port: add `-device lpc47m157 -serial file:serial.log` to XEMU's command line.
   that code is 8.7 MB.
 - MEM1 (24 MB), a 1 MiB heap extension and the port's own memory are one block; the recompiled
   code reaches it through a biased base pointer, as on the PC (`memory_xbox.cpp`).
-- ARAM keeps its 16 MB. The disc cache is 1.5 MiB (32 MiB on the PC), fiber stacks 256 KiB.
+- ARAM (16 MB on the GameCube) is allocated on demand in 64 KiB pieces as the game writes it:
+  about 12 MB at the title screen. The disc cache is 512 KiB (32 MiB on the PC), and each fiber
+  stack is 64 KiB (about 6 KiB is used).
 - PC extras are left out: online co-op, RetroAchievements, Discord, the updater, mods and
   texture packs, save states, the launcher and menu.
 
