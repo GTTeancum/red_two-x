@@ -167,9 +167,50 @@ void endBatch() {
 }
 
 // --- vertex programs ----------------------------------------------------------------------------
+// What was generated, by key. A frame of Hoth changes it thousands of times.
+template <class T, int Max> struct Programs {
+    T* list[Max];
+    int count = 0;
+
+    // the program for the key (hash: of it); null: to be generated, made says where
+    template <class K> T* find(const K& k, u32 hash, T*& made) {
+        s16* p = &bucket[(hash ^ hash >> 9 ^ hash >> 18) & 255];
+        for (int i = *p - 1; i >= 0; i = next[i] - 1)
+            if (hashes[i] == hash && !memcmp(&list[i]->key, &k, sizeof k)) return list[i];
+        int i;
+        if (count < Max) {
+            list[i = count++] = new T;
+        } else {  // full: they go round
+            i = int(clock++ % Max);
+            for (s16& b : bucket)
+                for (s16* q = &b; *q; q = &next[*q - 1])
+                    if (*q == i + 1) {
+                        *q = next[i];
+                        break;
+                    }
+            *list[i] = T{};
+        }
+        hashes[i] = hash;
+        next[i] = *p;
+        *p = s16(i + 1);
+        made = list[i];
+        made->key = k;
+        return nullptr;
+    }
+
+private:
+    u32 hashes[Max];
+    s16 next[Max], bucket[256] = {};  // + 1; 0: none
+    u32 clock = 0;
+};
+inline u32 hashOf(const void* p, u32 bytes, u32 h = 0) {
+    const u32* w = static_cast<const u32*>(p);
+    for (u32 i = 0; i < bytes / 4; i++) h = ((h << 5) | (h >> 27)) * 0x85EBCA77u + w[i];
+    return h;
+}
+
 constexpr int kVpMax = 96, kVpSlots = 136;
-VpProgram* s_vps[kVpMax];
-int s_vpCount = 0;
+Programs<VpProgram, kVpMax> s_vps;
 VpProgram* s_vp = nullptr;
 int s_vpNext = 0;  // where the next program goes in the GPU's memory
 
@@ -183,8 +224,8 @@ void uploadVp(VpProgram* v) {
     if (v->at < 0) {
         const int n = v->length;
         if (s_vpNext + n > kVpSlots) s_vpNext = 0;
-        for (int i = 0; i < s_vpCount; i++) {  // what lies there goes
-            VpProgram* o = s_vps[i];
+        for (int i = 0; i < s_vps.count; i++) {  // what lies there goes
+            VpProgram* o = s_vps.list[i];
             if (o->at >= 0 && o->at < s_vpNext + n && s_vpNext < o->at + o->length) o->at = -1;
         }
         v->at = s16(s_vpNext);
@@ -205,16 +246,8 @@ void uploadVp(VpProgram* v) {
 }
 
 VpProgram* findVp(const VpKey& k) {
-    static u32 clock = 0;
-    for (int i = 0; i < s_vpCount; i++)
-        if (!memcmp(&s_vps[i]->key, &k, sizeof k)) {
-            if (i > 3) std::swap(s_vps[i], s_vps[i / 2]), i /= 2;  // (the busy ones to the front)
-            return s_vps[i];
-        }
     VpProgram* v;
-    if (s_vpCount < kVpMax) v = s_vps[s_vpCount++] = new VpProgram;
-    else v = s_vps[kVpMax / 2 + clock++ % (kVpMax / 2)];
-    v->key = k;
+    if (VpProgram* old = s_vps.find(k, hashOf(&k, sizeof k & ~3u), v)) return old;
     v->at = -1;
     vpGenerate(*v);
     return v;
@@ -229,8 +262,7 @@ u32* constants(u32* p, u32 first, u32 n) {
 
 // --- register combiners ---------------------------------------------------------------------------
 constexpr int kRcMax = 256;
-RcProgram* s_rcs[kRcMax];
-int s_rcCount = 0;
+Programs<RcProgram, kRcMax> s_rcs;
 RcProgram* s_rc = nullptr;
 // A setup that needs more than one pass (nv2a_rc.h) has its geometry drawn once a pass
 int s_pass = 0, s_passes = 1;
@@ -243,23 +275,18 @@ constexpr bool kLogSetups = true;
 constexpr bool kLogSetups = false;
 #endif
 RcProgram* findRc(const RcKey& k) {
-    static u32 clock = 0;
-    for (int i = 0; i < s_rcCount; i++)
-        if (!memcmp(&s_rcs[i]->key, &k, sizeof k)) {
-            if (i > 3) std::swap(s_rcs[i], s_rcs[i / 2]), i /= 2;
-            return s_rcs[i];
-        }
+    u32 h = hashOf(&k, 4, k.part * 0x9E3779B1u + k.negative + (k.holes << 8));
+    h = hashOf(k.color, 4 * k.stages, h), h = hashOf(k.alpha, 4 * k.stages, h);
+    h = hashOf(k.konst, 2 * k.stages, hashOf(k.order, 2 * k.stages, h));
     RcProgram* r;
-    if (s_rcCount < kRcMax) r = s_rcs[s_rcCount++] = new RcProgram;
-    else r = s_rcs[kRcMax / 2 + clock++ % (kRcMax / 2)];
-    r->key = k;
+    if (RcProgram* old = s_rcs.find(k, h, r)) return old;
     rcGenerate(*r);
     if (!k.part && (kLogSetups || (r->approximate && !r->passes))) {
         static int logs = 0;
         if (logs++ < 200) {
             char t[640];
             int n = snprintf(t, sizeof t, "%s %u: %u stages, %u units, %u combiners, %u channels %04X %04X;", r->passes ? "split TEV setup" : r->approximate ? "approximate TEV setup" : "TEV setup",
-                             s_rcCount, k.stages, r->units, r->count, s_xr[0x09].u, s_xr[0x0E].u, s_xr[0x10].u);
+                             s_rcs.count, k.stages, r->units, r->count, s_xr[0x09].u, s_xr[0x0E].u, s_xr[0x10].u);
             for (int i = 0; i < k.stages && n < 600; i++) n += snprintf(t + n, sizeof t - n, " %06X %06X %03X %03X;", k.color[i], k.alpha[i], k.order[i], k.konst[i]);
             logf("gfx", "%s", t);
         }
@@ -1276,7 +1303,7 @@ void traceDraw(const u8* p, u32 prim, u32 count) {
     // the first vertices on the screen
     static u32 tmp[4 * 32];
     char t[400];
-    int len = snprintf(t, sizeof t, "p%u n%u rc%d ge%X z%X bl%X ac%X fog%X vp%.0f,%.0f", prim, count, int(std::find(s_rcs, s_rcs + s_rcCount, s_rc) - s_rcs), s_bp[0], s_bp[0x40], s_bp[0x41],
+    int len = snprintf(t, sizeof t, "p%u n%u rc%d ge%X z%X bl%X ac%X fog%X vp%.0f,%.0f", prim, count, int(std::find(s_rcs.list, s_rcs.list + s_rcs.count, s_rc) - s_rcs.list), s_bp[0], s_bp[0x40], s_bp[0x41],
                        s_bp[0xF3], bits(s_bp[0xF1], 21, 3), s_xr[0x1D].f, s_xr[0x1E].f);
     const u32 savedNormal = s_lastNormal;
     const float *pr = &s_xr[0x20].f, *vp = &s_xr[0x1A].f;
@@ -1889,8 +1916,8 @@ void copyToTexture(u32 v, int x0, int y0, u32 w, u32 h) {
     *p++ = 0x00001C80;
     // vertex program: at the end of the program memory
     const u32 slot = kVpSlots - codeLength;
-    for (int i = 0; i < s_vpCount; i++)
-        if (s_vps[i]->at >= 0 && s_vps[i]->at + s_vps[i]->length > int(slot)) s_vps[i]->at = -1;
+    for (int i = 0; i < s_vps.count; i++)
+        if (s_vps.list[i]->at >= 0 && s_vps.list[i]->at + s_vps.list[i]->length > int(slot)) s_vps.list[i]->at = -1;
     p = put(p, NV097_SET_TRANSFORM_PROGRAM_LOAD, slot);
     *p++ = R2_M(NV097_SET_TRANSFORM_PROGRAM, 4 * codeLength);
     memcpy(p, code, 16 * codeLength), p += 4 * codeLength;
@@ -2193,7 +2220,7 @@ void vblank() {
         s_listStats = {};
         logf("gfx", "%u frames in 300 vblanks; a frame: %u draws, %u batches, %u vertices; textures %u of %u KiB, %u entries, %u uploads (%u KiB), %u evicted, %u in place (%u KiB); %u programs, %u combiner setups",
              u32(s_frames - frames), u32(s_draws / f), u32(s_batches / f), u32(s_verts / f), t.used >> 10, t.pool >> 10, t.entries, t.uploads,
-             t.uploadBytes >> 10, t.evictions, t.inPlace, t.inPlaceBytes >> 10, s_vpCount, s_rcCount);
+             t.uploadBytes >> 10, t.evictions, t.inPlace, t.inPlaceBytes >> 10, s_vps.count, s_rcs.count);
         if (const u32 k = s_time.frames) {
             const u32* n = s_time.length;
             logf("time", "%u frames in 5 s; a frame: CPU %u us (worst %u), waiting for the GPU %u us, idle %u us; GPU %u us (worst %u), busy %u%%; long: 1:%u 2:%u 3:%u 4:%u 5:%u more:%u",

@@ -758,10 +758,10 @@ void swizzleInPlace(u8* mem, u32 w, u32 h, const Fit& f) {
     }
 }
 
-// The texture at addr, used where it is; nullptr: it cannot be
-const Tex* inPlace(u32 addr, u32 fmt, u32 image0, u32 w, u32 h, u32 levels) {
-    const u64 key = (1ull << 62) | (u64(addr) << 26) | (image0 & 0xFFFFFF);
-    Entry* e = find(key);
+// The texture at addr, if it was converted where it is
+u64 placeKey(u32 addr, u32 image0) { return (1ull << 62) | (u64(addr) << 26) | (image0 & 0xFFFFFF); }
+const Tex* foundInPlace(u32 addr, u32 fmt, u32 image0, u32 w, u32 h, u32 levels) {
+    Entry* e = find(placeKey(addr, image0));
     if (e) {
         if (changed(*e, addr, e->bytes)) {  // something else was loaded there
             s_inPlace--, s_inPlaceBytes -= e->bytes;
@@ -777,6 +777,12 @@ const Tex* inPlace(u32 addr, u32 fmt, u32 image0, u32 w, u32 h, u32 levels) {
             return &e->tex;
         }
     }
+    return nullptr;
+}
+
+// Converts it there; nullptr: it cannot be
+const Tex* inPlace(u32 addr, u32 fmt, u32 image0, u32 w, u32 h, u32 levels) {
+    const u64 key = placeKey(addr, image0);
     Fit f = fitInPlace(addr, fmt, w, h, levels);
     if (!f.levels || (levels > 1 && f.levels < 2)) return nullptr;
     u8* mem = physPtr(addr, f.gcBytes);
@@ -924,8 +930,9 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
         }
     }
 
-    if ((fmt == 14 || fmt == 0 || (fmt == 1 && levels > 1 && w * h >= 128 * 128)) && p2 && w >= 8 && h >= 8 && g_mem1Phys)
-        if (const Tex* x = inPlace(addr, fmt, image0, w, h, levels)) return x;
+    const bool stays = (fmt == 14 || fmt == 0 || (fmt == 1 && levels > 1 && w * h >= 128 * 128)) && p2 && w >= 8 && h >= 8 && g_mem1Phys;
+    if (stays)
+        if (const Tex* x = foundInPlace(addr, fmt, image0, w, h, levels)) return x;
 
     const Tlut* t = nullptr;
     u32 tlutFmt = 0;
@@ -963,6 +970,9 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
             return &e->tex;
         }
     }
+
+    if (stays)  // (only now: looking whether it can takes a while, and those that cannot are in the pool)
+        if (const Tex* x = inPlace(addr, fmt, image0, w, h, levels)) return x;
 
     const u8* src = physPtr(addr, bytes);
     if (!src) return nullptr;
