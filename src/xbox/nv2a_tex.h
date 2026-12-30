@@ -12,6 +12,7 @@ struct Tex {
     u32 rect = 0;           // NV097_SET_TEXTURE_IMAGE_RECT
     u32 palette = 0;        // NV097_SET_TEXTURE_PALETTE
     u8 levels = 1;
+    u8 bytesPerPixel = 0;   // copy targets
     bool linear = false;    // texel coordinates instead of 0..1
     bool scaled = false;    // su / sv are not 1
     float su = 1.f, sv = 1.f;  // a GX coordinate of 1 in this texture's units
@@ -25,8 +26,8 @@ void texTlutLoad(u32 tmem, u32 addr, u32 entries);  // BP 0x65
 void texFrameEnd(u32 fence);       // everything used since the last call is behind this mark
 void texInvalidate();              // BP 0x66: the game says textures in memory changed
 
-// An EFB copy to addr: the linear target to render it into (w x h, bpp 32 or 16)
-const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, u32 gxFormat, u32 gxW, u32 gxH);
+// An EFB copy to addr: the linear target to render it into (w x h, bpp 32 or 16), from row on
+const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, u32 gxFormat, u32 gxW, u32 gxH, u32& row);
 
 struct TexStats {
     u32 used, pool, entries, uploads, uploadBytes, evictions, inPlace, inPlaceBytes;

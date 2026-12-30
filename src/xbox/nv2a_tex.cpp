@@ -121,10 +121,13 @@ int freeEntry() {
 // makes room by dropping the least recently used entries; false: everything is in use
 bool evictOne(bool wait) {
     int best = -1;
+    u32 bestAge = 0;
     for (int i = 0; i < kEntries; i++) {
         const Entry& e = s_entries[i];
         if (e.kind == kFree || e.kind == kInPlace || e.lastUse == s_frame) continue;
-        if (best < 0 || s_frame - e.lastUse > s_frame - s_entries[best].lastUse) best = i;
+        // (what the game rendered cannot be made again: those go last)
+        const u32 age = s_frame - e.lastUse, a = e.kind == kCopy ? age / 64 : age;
+        if (best < 0 || a > bestAge) best = i, bestAge = a;
     }
     if (best < 0) return false;
     if (!idle(s_entries[best])) {
@@ -853,6 +856,10 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
             lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2);
         }
     }
+    if (w >= 256 && fmt != 14) {
+        static int logs = 0;
+        if (logs++ < 40) logf("tex", "%08X fmt %u %ux%u levels %u", addr, fmt, w, h, levels);
+    }
     s_uploads++;
     s_uploadBytes += need;
     e->addr = addr;
@@ -871,7 +878,18 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
     return &x;
 }
 
-const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, u32 gxFormat, u32 gxW, u32 gxH) {
+const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, u32 gxFormat, u32 gxW, u32 gxH, u32& row) {
+    row = 0;
+    // the lower part of a picture copied in pieces (a screen drawn in two passes)?
+    const GxFormat& f = kGx[gxFormat & 15];
+    const u32 tileRow = ((gxW + f.tileW - 1) / f.tileW) * f.tileBytes;
+    for (Entry& e : s_entries) {
+        if (e.kind != kCopy || e.gxFormat != gxFormat || e.gxW != gxW || addr <= e.addr || addr >= e.addr + e.bytes) continue;
+        if ((addr - e.addr) % tileRow || e.tex.rect >> 16 != w) continue;
+        row = (addr - e.addr) / tileRow * f.tileH;
+        e.lastUse = s_frame;
+        return &e.tex;
+    }
     const u64 key = (1ull << 63) | addr;
     const u32 pitch = (w * bpp / 8 + 63) & ~63u;
     Entry* e = find(key);
@@ -885,6 +903,7 @@ const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, u32 gxFormat, u32 gxW,
         if (!e) return nullptr;
         e->tex.linear = e->tex.scaled = true;
         e->tex.format = formatReg(bpp == 32 ? 0x12 : 0x11, w, h, 1, true);
+        e->tex.bytesPerPixel = u8(bpp / 8);
         e->tex.pitchReg = pitch << 16;
         e->tex.rect = (w << 16) | h;
         e->tex.su = float(w);

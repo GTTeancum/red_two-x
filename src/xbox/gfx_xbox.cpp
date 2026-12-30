@@ -1076,14 +1076,17 @@ void copyToTexture(u32 v, int x0, int y0, u32 w, u32 h) {
     const u32 f = bits(v, 4, 3) | (bits(v, 3, 1) << 3);
     const bool intensity = bits(v, 15, 2) == 3, depth = (s_bp[0x43] & 7) == 3;
     static u32 logs = 0;
-    if (logs < 40 && ++logs)
+    if ((logs < 8 || w > 200) && ++logs < 60)
         logf("gfx", "EFB copy %d,%d %ux%u%s format %u%s%s -> %08X", x0, y0, w, h, half ? " halved" : "", f, intensity ? " intensity" : "",
              depth ? " depth" : "", s_bp[0x4B] << 5);
     if (depth) return;
     // which GX texture format the game will read it as (for its size in memory)
     static const u8 kFormat[16] = {0, 1, 2, 3, 4, 5, 6, 1, 1, 1, 1, 3, 3, 0, 0, 0};
-    const Tex* t = texCopyTarget((s_bp[0x4B] & 0xFFFFFF) << 5, dw, dh, 32, kFormat[f], dw, dh);
+    u32 row = 0;
+    const Tex* t = texCopyTarget((s_bp[0x4B] & 0xFFFFFF) << 5, dw, dh, f == 4 ? 16 : 32, kFormat[f], dw, dh, row);
     if (!t) return;
+    const u32 th = t->rect & 0xFFFF;  // (the target's height)
+    if (row >= th) return;
     endBatch();
     const bool hasAlpha = (s_bp[0x43] & 7) == 1;
     // red, green, blue weights when one component goes everywhere
@@ -1103,8 +1106,10 @@ void copyToTexture(u32 v, int x0, int y0, u32 w, u32 h) {
     p = put(p, NV097_WAIT_FOR_IDLE, 0);
     *p++ = R2_M(NV097_SET_SURFACE_CLIP_HORIZONTAL, 6);
     *p++ = dw << 16;
-    *p++ = dh << 16;
-    *p++ = (NV097_SET_SURFACE_FORMAT_TYPE_PITCH << 8) | (NV097_SET_SURFACE_FORMAT_ZETA_Z24S8 << 4) | NV097_SET_SURFACE_FORMAT_COLOR_LE_A8R8G8B8;
+    *p++ = th << 16;
+    *p++ = (NV097_SET_SURFACE_FORMAT_TYPE_PITCH << 8) |
+           (t->bytesPerPixel == 2 ? (NV097_SET_SURFACE_FORMAT_ZETA_Z16 << 4) | NV097_SET_SURFACE_FORMAT_COLOR_LE_R5G6B5
+                                  : (NV097_SET_SURFACE_FORMAT_ZETA_Z24S8 << 4) | NV097_SET_SURFACE_FORMAT_COLOR_LE_A8R8G8B8);
     *p++ = (t->pitchReg >> 16) | (r2gpu_zetaPitch << 16);
     *p++ = t->offset;
     *p++ = r2gpu_zetaBuffer();
@@ -1119,7 +1124,7 @@ void copyToTexture(u32 v, int x0, int y0, u32 w, u32 h) {
     *p++ = R2_M(NV097_SET_WINDOW_CLIP_HORIZONTAL, 8);
     for (int i = 0; i < 8; i++) *p++ = (dw - 1) << 16;
     *p++ = R2_M(NV097_SET_WINDOW_CLIP_VERTICAL, 8);
-    for (int i = 0; i < 8; i++) *p++ = (dh - 1) << 16;
+    for (int i = 0; i < 8; i++) *p++ = (th - 1) << 16;
     // the back buffer as texture 0
     *p++ = R2_M(NV097_SET_TEXTURE_OFFSET, 2);
     *p++ = r2gpu_backBuffer();
@@ -1174,7 +1179,8 @@ void copyToTexture(u32 v, int x0, int y0, u32 w, u32 h) {
     p = put(p, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_QUADS);
     *p++ = R2_MN(NV097_INLINE_ARRAY, 16);
     const float u0 = x0 * s_scaleX, v0 = y0 * s_scaleY, u1 = (x0 + int(w)) * s_scaleX, v1 = (y0 + int(h)) * s_scaleY;
-    const float q[4][4] = {{0, 0, u0, v0}, {float(dw), 0, u1, v0}, {float(dw), float(dh), u1, v1}, {0, float(dh), u0, v1}};
+    const float qt = float(row), qb = float(row + dh);
+    const float q[4][4] = {{0, qt, u0, v0}, {float(dw), qt, u1, v0}, {float(dw), qb, u1, v1}, {0, qb, u0, v1}};
     memcpy(p, q, sizeof q), p += 16;
     p = put(p, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_END);
     p = put(p, NV097_WAIT_FOR_IDLE, 0);
@@ -1203,14 +1209,18 @@ void copy(u32 v) {
             s_shownTop = std::min(s_shownTop, py0);
             s_shownBottom = std::max(s_shownBottom, py1);
             if (completes) return endFrame();
+            // Copies of one height overlap when they are higher than their share of the screen, and
+            // the next one's rows win: the front end draws lines 224 and 225 in both its passes
+            const u32 rest = lines - (line + h);
+            const int keep = rest <= h ? std::max(py0, py1 - int((h - rest) * s_scaleY)) : py1;
             // the rows the next passes draw start clear
             endBatch();
             const u32 z = s_bp[0x51] & 0xFFFFFF, mask = clearMask();
             if (clear && s_drawnTop < py0) clearRect(0, s_drawnTop, s_width, py0, mask, clearColor(), z);
-            if (clear && s_drawnBottom > py1) clearRect(0, py1, s_width, s_drawnBottom, mask, clearColor(), z);
+            if (clear && s_drawnBottom > keep) clearRect(0, keep, s_width, s_drawnBottom, mask, clearColor(), z);
             s_drawnTop = 0x7FFF, s_drawnBottom = -1;
-            if (s_doneBottom > s_doneTop) s_doneTop = std::min(s_doneTop, py0), s_doneBottom = std::max(s_doneBottom, py1);
-            else s_doneTop = py0, s_doneBottom = py1;
+            if (s_doneBottom > s_doneTop) s_doneTop = std::min(s_doneTop, py0), s_doneBottom = std::max(s_doneBottom, keep);
+            else s_doneTop = py0, s_doneBottom = keep;
             s_dirty |= kDScissor;
             return;
         }
