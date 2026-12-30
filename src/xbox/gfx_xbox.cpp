@@ -109,6 +109,8 @@ inline bool set(u32& reg, u32 v) {
     return true;
 }
 float s_plane[3] = {0.f, 0.f, 16777214.f};  // zfreeze: depth = [0] x + [1] y + [2], back buffer pixels (referencePlane)
+bool s_passFresh = true;  // nothing drawn since the last copy
+int s_wantShiftY = 0;     // s_shiftY for passes that go to the screen
 int s_shiftY = 0;    // screen rows below the EFB's (endFrame)
 u8 s_negative = 0;  // RcKey::negative
 inline u32 bits(u32 v, int at, int n) { return (v >> at) & ((1u << n) - 1); }
@@ -355,6 +357,10 @@ void buildLoader(u32 vat) {
     for (u32 u = 0; u < s_rc->units; u++) {
         const u32 g = s_xr[0x40 + s_rc->unit[u].coord].u, type = (g >> 4) & 7, row = (g >> 7) & 31;
         if (type <= 1 && row >= 5 && row < 13) wanted |= u8(1u << (row - 5));
+        if (s_rc->unit[u].shadow) {
+            const u32 zr = bits(s_xr[0x40 + s_rc->unit[u].shadow - 1].u, 7, 5);
+            if (zr >= 5 && zr < 13) wanted |= u8(1u << (zr - 5));
+        }
         if (s_rc->unit[u].coord < 8 && (lo >> (1 + s_rc->unit[u].coord) & 1)) {
             L.texIdx[u] = u8(texMtxAt[s_rc->unit[u].coord]);
             L.texIdxUsed = true;
@@ -510,6 +516,39 @@ u32 matrixRow(u32 coord) {  // the texture matrix row of a coordinate (0x3C: ide
 
 void bindTextures(VpKey& k);
 
+// Where depth was copied to lately (shadow maps): textures there are compared with, not read
+u32 s_depthCopies[64];
+u32 s_depthFilter[8];  // a bit a hash of the addresses
+int s_depthCopyNext = 0;
+u32 depthHash(u32 a) { return (a >> 5 ^ a >> 11 ^ a >> 17) & 255; }
+bool isDepthCopy(u32 image3) {
+    const u32 a = (image3 & 0xFFFFFF) << 5, h = depthHash(a);
+    if (!(s_depthFilter[h >> 5] >> (h & 31) & 1) || !a) return false;
+    for (const u32 d : s_depthCopies)
+        if (d == a) return true;
+    return false;
+}
+void noteCopy(u32 addr, bool depth) {
+    if (isDepthCopy(addr >> 5) == depth) return;
+    s_dirty |= kDTev;
+    if (depth) s_depthCopies[s_depthCopyNext++ & 63] = addr;
+    memset(s_depthFilter, 0, sizeof s_depthFilter);
+    for (u32& d : s_depthCopies) {
+        if (d == addr && !depth) d = 0;
+        const u32 h = depthHash(d);
+        if (d) s_depthFilter[h >> 5] |= 1u << (h & 31);
+    }
+}
+
+// Passes into textures (shadow maps, the radar) stay where the game puts them: they show by
+// their scissor, narrower than the screen
+void choosePlace() {
+    s_passFresh = false;
+    const int width = int(bits(s_bp[0x21], 12, 11)) - int(bits(s_bp[0x20], 12, 11)) + 1;
+    const int shift = width < 600 ? 0 : s_wantShiftY;
+    if (shift != s_shiftY) s_shiftY = shift, s_dirty |= kDProj | kDScissor;
+}
+
 void selectPrograms() {
     // the combiners first: they say which textures and coordinates are used
     if (s_dirty & (kDTev | kDFog)) {
@@ -525,6 +564,7 @@ void selectPrograms() {
             if (k.order[i] & 0x40) {
                 const u32 m = k.order[i] & 7;
                 if (bits(s_bp[(m < 4 ? 0x88 : 0xA4) + m], 20, 4) < 2) k.intensity |= u8(1u << m);
+                if (isDepthCopy(s_bp[(m < 4 ? 0x94 : 0xB0) + m])) k.depthMaps |= u8(1u << m);
             }
             k.konst[i] = u16(bits(s_bp[0xF6 + i / 2], i & 1 ? 14 : 4, 10));
         }
@@ -619,6 +659,18 @@ void selectPrograms() {
                     t.post = pr != 61;
                 }
                 if (m == 60 && !perVertex && !t.post && !t.proj && row >= 5) t.type = 4;
+            }
+            if (const u32 z = s_rc->unit[u].shadow) {
+                const u32 zg = s_xr[0x40 + z - 1].u, zr = bits(zg, 7, 5);
+                k.shadow |= u8(1u << u);
+                k.depth[u].src = u8(zr);
+                for (int i = 0; i < s_texInCount; i++)
+                    if (zr >= 5 && s_texIn[i] == zr - 5) k.depth[u].in = u8(i);
+                k.depth[u].proj = bits(zg, 1, 1);
+                k.depth[u].post = s_xr[0x12].u & 1 && (s_xr[0x50 + z - 1].u & 63) != 61;
+                static bool logged = false;
+                if (!logged && (bits(zg, 4, 3) || (s_sizer.vcdLo >> z & 1)))
+                    logged = true, logf("gfx", "shadow depth from an unusual coordinate: texgen %X, post %X", zg, s_xr[0x50 + z - 1].u);
             }
         }
         bindTextures(k);  // (whether a result is scaled depends on the texture)
@@ -780,11 +832,28 @@ void flushState() {
             }
         }
         r2gpu_commit(p);
-        for (u32 u = 0; u < s_rc->units; u++)
-            if (s_vp->key.unit[u].post) s_dirty |= kDPost;
+        for (u32 u = 0; u < s_rc->units; u++) {
+            if (s_vp->key.unit[u].post || s_vp->key.depth[u].post) s_dirty |= kDPost;
+            if (const u32 z = s_rc->unit[u].shadow) {
+                p = r2gpu_reserve(7);
+                p = constants(p, kCShadow + u, 1);
+                p = putf(p, float(matrixRow(z - 1)));
+                p = putf(p, 65536.f);
+                p = putf(p, 0.f);
+                p = putf(p, 0.f);
+                r2gpu_commit(p);
+            }
+        }
     }
     if (s_dirty & kDPost) {
         for (u32 u = 0; u < s_rc->units; u++) {
+            if (s_vp->key.depth[u].post) {
+                const u32 row = s_xr[0x50 + s_rc->unit[u].shadow - 1].u & 63;
+                u32* p = r2gpu_reserve(3 + 8);
+                p = constants(p, kCShadowPost + 2 * u, 2);
+                for (u32 r = 0; r < 3; r += 2, p += 4) memcpy(p, &s_xf[0x500 + 4 * ((row + r) & 63)], 16);
+                r2gpu_commit(p);
+            }
             if (!s_vp->key.unit[u].post) continue;
             const u32 row = s_xr[0x50 + s_rc->unit[u].coord].u & 63;
             u32* p = r2gpu_reserve(3 + 12);
@@ -1055,6 +1124,17 @@ void traceDraw(const u8* p, u32 prim, u32 count) {
         }
         const float w = ortho ? 1.f : -e[2], cx = pr[0] * e[0] + pr[1] * (ortho ? 1.f : e[2]), cy = pr[2] * e[1] + pr[3] * (ortho ? 1.f : e[2]), cz = pr[4] * e[2] + pr[5];
         len += snprintf(t + len, sizeof t - len, " (%.0f %.0f %.4f w%.1f)", cx / w * vp[0] + vp[3] - s_bias, cy / w * vp[1] + vp[4] - s_bias, (cz / w * vp[2] + vp[5]) / 16777216.f, w);
+        for (u32 u = 0; u < s_rc->units && !v; u++)
+            if (const u32 z = s_rc->unit[u].shadow) {
+                const auto row = [&](u32 coord, u32 r) {
+                    const Word* m = &s_xf[4 * (matrixRow(coord) + r)];
+                    
+                    
+                    return m[0].f * in[0] + m[1].f * in[1] + m[2].f * in[2] + m[3].f;
+                };
+                const u32 c = s_rc->unit[u].coord;
+                len += snprintf(t + len, sizeof t - len, " [shadow %.3f %.3f %.3f depth %.4f gen %X %X]", row(c, 0), row(c, 1), row(c, 2), row(z - 1, 0), s_xr[0x40 + c].u, s_xr[0x40 + z - 1].u);
+            }
     }
     s_lastNormal = savedNormal;
     logf("draw", "%s", t);
@@ -1074,6 +1154,7 @@ void draw(const u8* p, u32 len) {
         static bool logged = false;
         if (!logged) logged = true, logf("gfx", "zfreeze after a triangle that was drawn: its plane is not taken");
     }
+    if (s_passFresh) choosePlace();
     if (vat != s_vatIndex) s_vatIndex = vat, s_dirty |= kDFormat;
     if (s_dirty) {
         endBatch();
@@ -1155,6 +1236,7 @@ int s_nextShiftY = 0;
 int s_shownTop = 0, s_shownBottom = 480;  // screen rows the frame's copies show
 
 void endFrame() {
+    s_passFresh = true;
     endBatch();
     // what the game drew outside the picture it copies is not seen
     clearRect(0, 0, s_width, s_shownTop, 0x70, 0, 0);
@@ -1171,7 +1253,7 @@ void endFrame() {
     s_topCopied = false;
     s_shownTop = s_height, s_shownBottom = 0;
     s_dirty |= kDTex | kDScissor;
-    if (s_shiftY != s_nextShiftY) s_shiftY = s_nextShiftY, s_dirty |= kDProj;
+    s_wantShiftY = s_nextShiftY;
     s_frames++;
     if (s_tracing = xbox::g_traceFrame) xbox::g_traceFrame = false, logf("draw", "frame");
     if (s_frames == 1) xbox::screenLog(false);
@@ -1187,12 +1269,14 @@ void copyToTexture(u32 v, int x0, int y0, u32 w, u32 h) {
     if ((logs < 8 || w > 200) && ++logs < 60)
         logf("gfx", "EFB copy %d,%d %ux%u%s format %u%s%s -> %08X", x0, y0, w, h, half ? " halved" : "", f, intensity ? " intensity" : "",
              depth ? " depth" : "", s_bp[0x4B] << 5);
-    if (depth) return;
+    if (depth && f != 1) return;  // (only 8-bit ones are used)
     // which GX texture format the game will read it as (for its size in memory)
     static const u8 kFormat[16] = {0, 1, 2, 3, 4, 5, 6, 1, 1, 1, 1, 3, 3, 0, 0, 0};
     u32 row = 0;
-    const Tex* t = texCopyTarget((s_bp[0x4B] & 0xFFFFFF) << 5, dw, dh, f == 4 ? 16 : 32, kFormat[f], dw, dh, row);
+    const Tex* t = texCopyTarget((s_bp[0x4B] & 0xFFFFFF) << 5, dw, dh, f == 4 || depth ? 16 : 32, depth, kFormat[f], dw, dh, row);
     if (!t) return;
+    if (depth) logf("gfx", "depth copy to %X", t->offset);
+    noteCopy((s_bp[0x4B] & 0xFFFFFF) << 5, depth);
     const u32 th = t->rect & 0xFFFF;  // (the target's height)
     if (row >= th) return;
     endBatch();
@@ -1216,7 +1300,7 @@ void copyToTexture(u32 v, int x0, int y0, u32 w, u32 h) {
     *p++ = dw << 16;
     *p++ = th << 16;
     *p++ = (NV097_SET_SURFACE_FORMAT_TYPE_PITCH << 8) |
-           (t->bytesPerPixel == 2 ? (NV097_SET_SURFACE_FORMAT_ZETA_Z16 << 4) | NV097_SET_SURFACE_FORMAT_COLOR_LE_R5G6B5
+           (t->bytesPerPixel == 2 ? (NV097_SET_SURFACE_FORMAT_ZETA_Z16 << 4) | (depth ? NV097_SET_SURFACE_FORMAT_COLOR_LE_G8B8 : NV097_SET_SURFACE_FORMAT_COLOR_LE_R5G6B5)
                                   : (NV097_SET_SURFACE_FORMAT_ZETA_Z24S8 << 4) | NV097_SET_SURFACE_FORMAT_COLOR_LE_A8R8G8B8);
     *p++ = (t->pitchReg >> 16) | (r2gpu_zetaPitch << 16);
     *p++ = t->offset;
@@ -1233,21 +1317,40 @@ void copyToTexture(u32 v, int x0, int y0, u32 w, u32 h) {
     for (int i = 0; i < 8; i++) *p++ = (dw - 1) << 16;
     *p++ = R2_M(NV097_SET_WINDOW_CLIP_VERTICAL, 8);
     for (int i = 0; i < 8; i++) *p++ = (th - 1) << 16;
-    // the back buffer as texture 0
+    // the back buffer as texture 0, or the depth buffer: its Z24 S8 read as A8 R8 G8 B8
     *p++ = R2_M(NV097_SET_TEXTURE_OFFSET, 2);
-    *p++ = r2gpu_backBuffer();
-    *p++ = 1u | (1u << 3) | (2u << 4) | ((r2gpu_cfg.bytesPerPixel == 4 ? 0x12u : 0x11u) << 8) | (1u << 16);
+    *p++ = depth ? r2gpu_zetaBuffer() : r2gpu_backBuffer();
+    *p++ = 1u | (1u << 3) | (2u << 4) | ((r2gpu_cfg.bytesPerPixel == 4 || depth ? 0x12u : 0x11u) << 8) | (1u << 16);
     *p++ = R2_M(NV097_SET_TEXTURE_ADDRESS, 4);
     *p++ = 0x00030303;
     *p++ = NV097_SET_TEXTURE_CONTROL0_ENABLE;
-    *p++ = r2gpu_colorPitch << 16;
-    *p++ = 0x2000 | (2u << 16) | (2u << 24);
+    *p++ = (depth ? r2gpu_zetaPitch : r2gpu_colorPitch) << 16;
+    *p++ = 0x2000 | (depth ? (1u << 16) | (1u << 24) : (2u << 16) | (2u << 24));
     *p++ = R2_M(NV097_SET_TEXTURE_IMAGE_RECT, 2);
     *p++ = (u32(s_width) << 16) | s_height;
     *p++ = 0;
     // combiners
     p = put(p, NV097_SET_SHADER_STAGE_PROGRAM, 1);
-    if (weights) {
+    if (depth) {
+        // green: the high 8 bits (alpha), blue: the next (red), as a 16-bit depth texture has them
+        // (red too: XEMU keeps this surface's low byte from there)
+        *p++ = R2_M(NV097_SET_COMBINER_ALPHA_ICW, 1);
+        *p++ = 0x10101010;
+        p = put(p, NV097_SET_COMBINER_ALPHA_OCW, 0);
+        *p++ = R2_M(NV097_SET_COMBINER_COLOR_ICW, 2);
+        *p++ = 0x08010000;  // red everywhere
+        *p++ = 0x18020C01;
+        *p++ = R2_M(NV097_SET_COMBINER_COLOR_OCW, 2);
+        *p++ = (1u << 13) | (0xCu << 4);  // A . B to R0
+        *p++ = 0xC00;
+        *p++ = R2_M(NV097_SET_COMBINER_FACTOR0, 2);
+        *p++ = 0xFF0000;
+        *p++ = 0xFF00FF;
+        *p++ = R2_M(NV097_SET_COMBINER_FACTOR1, 2);
+        *p++ = 0;
+        *p++ = 0x00FF00;
+        p = put(p, NV097_SET_COMBINER_CONTROL, 2 | (1u << 12) | (1u << 16));
+    } else if (weights) {
         // dot product with the weights, then to all of it (alpha from its blue)
         *p++ = R2_M(NV097_SET_COMBINER_ALPHA_ICW, 2);
         *p++ = 0x10101010;
@@ -1305,6 +1408,7 @@ void copy(u32 v) {
     const u32 tl = s_bp[0x49], wh = s_bp[0x4A];
     const u32 w = (wh & 0x3FF) + 1, h = bits(wh, 10, 10) + 1;
     const int x0 = int(tl & 0x3FF) + s_boxX, y0 = int(bits(tl, 10, 10)) + s_boxY + s_shiftY;  // on the screen
+    s_passFresh = true;
     const bool clear = v & 0x800;
     const int py0 = std::clamp(int(y0 * s_scaleY), 0, s_height), py1 = std::clamp(int((y0 + int(h)) * s_scaleY), 0, s_height);
     if (v & 0x4000) {
@@ -1390,6 +1494,7 @@ void bp(u32 raw) {
     case 0x8: case 0x9: case 0xA: case 0xB:
         s_dirty |= kDTex;
         if (((reg & 0xDC) == 0x88) && (bits(was, 20, 4) < 2) != (bits(v, 20, 4) < 2)) s_dirty |= kDTev;
+        if (((reg & 0xDC) == 0x94) && isDepthCopy(was) != isDepthCopy(v)) s_dirty |= kDTev;
         break;
     case 0xC: case 0xD: s_dirty |= kDTev; break;
     case 0xE:
@@ -1487,6 +1592,7 @@ void initState() {
     p = constants(p, kCOne, 1);
     for (const float f : {0.f, 1.f, 0.5f, -1.f}) p = putf(p, f);
     for (int u = 0; u < 4; u++) p = put(p, NV097_SET_TEXTURE_CONTROL0 + 64 * u, 0);
+    p = put(p, 0x1E6C, 4);  // SET_SHADOW_DEPTH_FUNC: the shadow map's depth > the fragment's (R)
     r2gpu_commit(p);
 }
 

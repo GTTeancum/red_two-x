@@ -5,6 +5,14 @@
 // three terms is zero (nearly always in practice) one combiner stage does a TEV stage; else a
 // first one makes the blend of a and b and a second adds d.
 //
+// A stage that only moves something into a register takes none: later stages read the source.
+// Two more shapes the game uses all the time:
+// - Emboss: X + b c (not clamped, up to 2) then minus b' c' is made as (b c - b' c') + X, since a
+//   combiner register ends at 1.
+// - Shadow maps: a ramp texture gives the fragment's depth in 8 bits, the next stage compares it
+//   with the copied depth and adds the light. The NV2A's textures do that comparison themselves
+//   (RcProgram::unit[].shadow), without the ramp.
+//
 // PREV lives in R0, a TEV register a stage writes in R1 or a register that is free (the unused
 // color or texture registers), constants in the two factors each combiner stage has.
 #include "nv2a_rc.h"
@@ -38,14 +46,20 @@ struct Half {  // one product pair: A B + C D
 
 struct Gen {
     RcProgram& p;
-    int n = 0;
-    u8 loc[2][4] = {};       // [alpha][TEV register]: NV register holding it, 0: still its constant
-    bool sgn[2][4] = {};     // the value there may be negative
+    Arg val[2][4];           // [alpha][TEV register]: where its value is
     u8 home[4] = {rR0, 0, 0, 0};
     u8 freeRegs[7];
     int freeCount = 0;
 
-    explicit Gen(RcProgram& prog) : p(prog) {}
+    explicit Gen(RcProgram& prog) : p(prog) {
+        for (int al = 0; al < 2; al++)
+            for (int r = 0; r < 4; r++) {
+                Arg& a = val[al][r];
+                a.kind = Arg::Fac;
+                if (al) a.facA = u8(kFacReg + r), a.alpha = true;
+                else a.facRgb = u8(kFacReg + r);
+            }
+    }
 
     u8 homeOf(int g) {
         if (!home[g]) {
@@ -74,6 +88,11 @@ struct Gen {
 
     u8 byteOf(int s, const Arg& a, u8 map) {
         const u8 al = a.alpha ? kAlpha : 0;
+        if (map == mHALFNEG) {  // 0.5 - x
+            if (a.kind == Arg::Zero) return kHalf | al;
+            if (a.kind == Arg::One) return kMinusHalf | al;
+            if (a.kind == Arg::Half) return mID | al;
+        }
         switch (a.kind) {
         case Arg::Zero: return map == mINV ? kOne | al : mID | al;
         case Arg::One: return u8((map == mINV ? mID : map == mNEG ? kMinusOne : kOne) | al);
@@ -88,17 +107,82 @@ struct Gen {
         }
         return 0;
     }
+
+    void emit(const Half& h, bool alpha, u32 op, u8 dst, bool mux = false) {  // mux: A B or, where R0's alpha is 0.5 or more, C D
+        u32 in = 0;
+        for (int i = 0; i < 4; i++) {
+            Arg x = h.x[i];
+            if (alpha && x.kind != Arg::Reg && x.kind != Arg::Fac) x.alpha = true;
+            in = (in << 8) | byteOf(p.count, x, h.map[i]);
+        }
+        const u32 out = (op << 15) | (mux ? 1u << 14 : 0) | (u32(dst) << 8);
+        if (alpha) p.alphaIn[p.count] = in, p.alphaOut[p.count] = out;
+        else p.colorIn[p.count] = in, p.colorOut[p.count] = out;
+    }
+    void emitNothing(bool alpha) {
+        if (alpha) p.alphaIn[p.count] = 0x10101010, p.alphaOut[p.count] = 0;
+        else p.colorIn[p.count] = 0, p.colorOut[p.count] = 0;
+    }
+    bool room(int stages) {
+        if (p.count + stages <= 8) return true;
+        p.approximate = true;
+        return false;
+    }
 };
 
-}  // namespace
+// A TEV stage's words, fields apart
+struct Words {
+    u8 a, b, c, d, bias, scale, dest;
+    bool sub, clamp;
+    explicit Words(u32 w, bool alpha) {
+        if (alpha) a = (w >> 13) & 7, b = (w >> 10) & 7, c = (w >> 7) & 7, d = (w >> 4) & 7;
+        else a = (w >> 12) & 15, b = (w >> 8) & 15, c = (w >> 4) & 15, d = w & 15;
+        bias = (w >> 16) & 3, sub = (w >> 18) & 1, clamp = (w >> 19) & 1, scale = (w >> 20) & 3, dest = (w >> 22) & 3;
+    }
+};
+constexpr u32 kAlphaNothing = 0xFFF0;  // alpha inputs all zero, to PREV
 
-void rcGenerate(RcProgram& p) {
+void generate(RcProgram& p, bool moveConstants) {
     const RcKey& k = p.key;
     p.count = 0;
     p.units = 0;
     p.ras1 = p.approximate = false;
     memset(p.fac, 0, sizeof p.fac);
+    memset(p.unit, 0, sizeof p.unit);
     Gen g{p};
+
+    u32 colorWord[16], alphaWord[16];
+    u8 shadow[16] = {};
+    memcpy(colorWord, k.color, sizeof colorWord);
+    memcpy(alphaWord, k.alpha, sizeof alphaWord);
+
+    // is TEV register r (its color or alpha) read from stage s on, before it is written?
+    const auto live = [&](int s, int r, bool alpha) {
+        for (; s < k.stages; s++) {
+            const Words c(colorWord[s], false), a(alphaWord[s], true);
+            for (const u8 x : {c.a, c.b, c.c, c.d})
+                if (x == 2 * r + (alpha ? 1 : 0)) return true;
+            if (alpha)
+                for (const u8 x : {a.a, a.b, a.c, a.d})
+                    if (x == r) return true;
+            if ((alpha ? a.dest : c.dest) == r) return false;
+        }
+        return r == 0;
+    };
+
+    // shadow maps: the comparison becomes a product with the texture's 0 or 1
+    for (int s = 1; s < k.stages; s++) {
+        const Words c(colorWord[s], false);
+        const u16 o = k.order[s];
+        if (c.bias != 3 || c.sub || c.a != 8 || c.b != 1 || !(o & 0x40) || !(k.depthMaps >> (o & 7) & 1)) continue;
+        int r = s - 1;
+        while (r > 0 && Words(alphaWord[r], true).dest != 0) r--;
+        const Words ra(alphaWord[r], true);
+        if (ra.d != 4 || ra.a != 7 || ra.b != 7 || ra.c != 7 || !(k.order[r] & 0x40)) continue;
+        shadow[s] = u8(1 + ((k.order[r] >> 3) & 7));
+        colorWord[s] = (u32(c.dest) << 22) | (u32(c.clamp) << 19) | 0xF000 | (u32(c.c) << 8) | 0x80 | c.d;
+        alphaWord[r] = (alphaWord[r] & 0xF) | kAlphaNothing;
+    }
 
     // textures: each map and coordinate pair is a unit
     u8 unitOf[16];
@@ -107,15 +191,20 @@ void rcGenerate(RcProgram& p) {
         const u16 o = k.order[s];
         if (((o >> 7) & 7) == 1) p.ras1 = true;
         if (!(o & 0x40)) continue;
+        const Words c(colorWord[s], false), a(alphaWord[s], true);
+        bool used = false;
+        for (const u8 x : {c.a, c.b, c.c, c.d}) used |= x == 8 || x == 9;
+        for (const u8 x : {a.a, a.b, a.c, a.d}) used |= x == 4;
+        if (!used) continue;
         const u8 map = o & 7, coord = (o >> 3) & 7;
         int u = 0;
-        while (u < p.units && (p.unit[u].map != map || p.unit[u].coord != coord)) u++;
+        while (u < p.units && (p.unit[u].map != map || p.unit[u].coord != coord || p.unit[u].shadow != shadow[s])) u++;
         if (u == p.units) {
             if (p.units == 4) {
                 p.approximate = true;
                 continue;
             }
-            p.unit[p.units++] = {map, coord};
+            p.unit[p.units++] = {map, coord, shadow[s]};
         }
         unitOf[s] = u8(u);
     }
@@ -123,124 +212,171 @@ void rcGenerate(RcProgram& p) {
     if (!p.ras1) g.freeRegs[g.freeCount++] = rV1;
     g.freeRegs[g.freeCount++] = rR1;
 
+    // the inputs of stage s
+    const auto tex = [&](int s, bool alpha) {
+        const u8* swapTex = k.swap[(k.alpha[s] >> 2) & 3];
+        Arg a;
+        if (unitOf[s] == 0xFF) {
+            a.kind = Arg::One;  // (no texture: GX gives white)
+            return a;
+        }
+        a.kind = Arg::Reg;
+        a.reg = u8(rT0 + unitOf[s]);
+        a.alpha = alpha ? swapTex[3] == 3 : (swapTex[0] == 3 && swapTex[1] == 3 && swapTex[2] == 3);
+        if (shadow[s] || k.intensity >> (k.order[s] & 7) & 1) a.alpha = false;  // (all four are the same)
+        return a;
+    };
+    const auto rasc = [&](int s, bool alpha) {
+        const u8* swapRas = k.swap[k.alpha[s] & 3];
+        const u8 ras = (k.order[s] >> 7) & 7;
+        Arg a;
+        if (ras > 1) return a;  // zero (and the bump alphas, which are not modelled)
+        a.kind = Arg::Reg;
+        a.reg = u8(rV0 + ras);
+        a.alpha = alpha ? swapRas[3] == 3 : (swapRas[0] == 3 && swapRas[1] == 3 && swapRas[2] == 3);
+        return a;
+    };
+    const auto konst = [&](u8 sel, bool alpha) {
+        Arg a;
+        if (sel == 0) a.kind = Arg::One;
+        else if (sel == 4) a.kind = Arg::Half;
+        else {
+            a.kind = Arg::Fac;
+            if (alpha) a.facA = u8(kFacKonst + sel), a.alpha = true;
+            else a.facRgb = u8(kFacKonst + sel);
+        }
+        return a;
+    };
+    const auto colorArg = [&](int s, u32 v) {
+        Arg a;
+        if (v < 8) return g.val[v & 1][v >> 1];
+        switch (v) {
+        case 8: return tex(s, false);
+        case 9: return tex(s, true);
+        case 10: return rasc(s, false);
+        case 11: return rasc(s, true);
+        case 12: a.kind = Arg::One; return a;
+        case 13: a.kind = Arg::Half; return a;
+        case 14: return konst(k.konst[s] & 31, false);
+        default: return a;
+        }
+    };
+    const auto alphaArg = [&](int s, u32 v) {
+        if (v < 4) return g.val[1][v];
+        switch (v) {
+        case 4: return tex(s, true);
+        case 5: return rasc(s, true);
+        case 6: return konst((k.konst[s] >> 5) & 31, true);
+        default: return Arg{};
+        }
+    };
+    // d alone has a sign (a, b and c are the registers' low 8 bits)
+    const auto signedD = [&](Arg& d) {
+        if (d.kind != Arg::Fac) return false;
+        const bool fromAlpha = d.facA != 0;
+        u8& f = fromAlpha ? d.facA : d.facRgb;
+        if (f < kFacReg || f >= kFacReg + 4 || !(k.negative >> (f - kFacReg + (fromAlpha ? 4 : 0)) & 1)) return false;
+        f = u8(f - kFacReg + kFacSigned);
+        return true;
+    };
+    const auto inRegister = [](u8 reg, bool alpha, bool sign) {
+        Arg a;
+        a.kind = Arg::Reg;
+        a.reg = reg;
+        a.alpha = alpha;
+        a.sign = sign;
+        return a;
+    };
+    static const u32 kScale[4] = {0, 2, 4, 6};
+
     int lastReg = 0;
     for (int s = 0; s < k.stages; s++) {
-        const u32 cw = k.color[s], aw = k.alpha[s];
-        const u8* swapTex = k.swap[(aw >> 2) & 3];
-        const u8* swapRas = k.swap[aw & 3];
-        const u8 ras = (k.order[s] >> 7) & 7;
-        const u8 kc = k.konst[s] & 31, ka = (k.konst[s] >> 5) & 31;
+        // emboss: this stage and the next
+        if (s + 1 < k.stages) {
+            const Words c0(colorWord[s], false), c1(colorWord[s + 1], false);
+            const bool noAlpha = (alphaWord[s] & 0xFFF0) == kAlphaNothing && (alphaWord[s + 1] & 0xFFF0) == kAlphaNothing;
+            if (noAlpha && !c0.clamp && !c0.sub && !c0.bias && !c0.scale && c0.a == 15 && c0.b != 15 && c0.c != 15 && c0.d != 15 && c1.sub && !c1.bias &&
+                c1.a == 15 && c1.b != 15 && c1.c != 15 && c1.d == 2 * c0.dest && c1.b != c1.d && c1.c != c1.d &&
+                (c1.dest == c0.dest || !live(s + 2, c0.dest, false)) && g.freeCount) {
+                Arg d = colorArg(s, c0.d);
+                if (!signedD(d) && !d.sign && g.room(2)) {
+                    Half h;
+                    h.x[0] = colorArg(s, c0.b), h.x[1] = colorArg(s, c0.c);
+                    h.x[2] = colorArg(s + 1, c1.b), h.x[3] = colorArg(s + 1, c1.c);
+                    h.map[2] = mNEG;
+                    const u8 temp = g.freeRegs[g.freeCount - 1];
+                    g.emit(h, false, 0, temp);
+                    g.emitNothing(true);
+                    p.count++;
+                    Half e;
+                    e.x[0] = inRegister(temp, false, true), e.x[1].kind = Arg::One, e.map[0] = mSIGNED;
+                    e.x[2] = d, e.x[3].kind = Arg::One;
+                    g.emit(e, false, kScale[c1.scale], g.homeOf(c1.dest));
+                    g.emitNothing(true);
+                    p.count++;
+                    g.val[0][c1.dest] = inRegister(g.homeOf(c1.dest), false, !c1.clamp);
+                    g.val[1][Words(alphaWord[s], true).dest] = Arg{};
+                    g.val[1][Words(alphaWord[s + 1], true).dest] = Arg{};
+                    lastReg = c1.dest;
+                    s++;
+                    continue;
+                }
+            }
+        }
 
-        const auto fromReg = [&](int r, bool alpha, bool forAlpha) {
-            Arg a;
-            if (const u8 at = g.loc[alpha][r]) {
-                a.kind = Arg::Reg;
-                a.reg = at;
-                a.alpha = alpha;
-                a.sign = g.sgn[alpha][r];
+        // a comparison needs R0's alpha
+        const bool compares = Words(colorWord[s], false).bias == 3 || Words(alphaWord[s], true).bias == 3;
+        if (compares && g.val[1][0].kind == Arg::Reg && g.val[1][0].reg == rR0 && live(s, 0, true)) {
+            if (g.freeCount > 1 && g.room(1)) {
+                const u8 to = g.freeRegs[g.freeCount - 2];
+                Half h;
+                h.x[0] = g.val[1][0], h.map[0] = g.val[1][0].sign ? mSIGNED : mID, h.x[1].kind = Arg::One;
+                g.emitNothing(false);
+                g.emit(h, true, 0, to);
+                p.count++;
+                g.val[1][0].reg = to;
             } else {
-                a.kind = Arg::Fac;
-                if (alpha) a.facA = u8(kFacReg + r), a.alpha = true;
-                else a.facRgb = u8(kFacReg + r);
+                p.approximate = true;
             }
-            (void)forAlpha;
-            return a;
-        };
-        const auto tex = [&](bool alpha) {
-            Arg a;
-            if (unitOf[s] == 0xFF) {
-                a.kind = Arg::One;  // (no texture: GX gives white)
-                return a;
-            }
-            a.kind = Arg::Reg;
-            a.reg = u8(rT0 + unitOf[s]);
-            a.alpha = alpha ? swapTex[3] == 3 : (swapTex[0] == 3 && swapTex[1] == 3 && swapTex[2] == 3);
-            if (k.intensity >> (k.order[s] & 7) & 1) a.alpha = false;  // (all four are the same)
-            return a;
-        };
-        const auto rasc = [&](bool alpha) {
-            Arg a;
-            if (ras > 1) return a;  // zero (and the bump alphas, which are not modelled)
-            a.kind = Arg::Reg;
-            a.reg = u8(rV0 + ras);
-            a.alpha = alpha ? swapRas[3] == 3 : (swapRas[0] == 3 && swapRas[1] == 3 && swapRas[2] == 3);
-            return a;
-        };
-        const auto konst = [&](u8 sel, bool alpha) {
-            Arg a;
-            if (sel == 0) a.kind = Arg::One;
-            else if (sel == 4) a.kind = Arg::Half;
-            else {
-                a.kind = Arg::Fac;
-                if (alpha) a.facA = u8(kFacKonst + sel), a.alpha = true;
-                else a.facRgb = u8(kFacKonst + sel);
-            }
-            return a;
-        };
-        const auto colorArg = [&](u32 v) {
-            Arg a;
-            switch (v) {
-            case 0: return fromReg(0, false, false);
-            case 1: return fromReg(0, true, false);
-            case 2: return fromReg(1, false, false);
-            case 3: return fromReg(1, true, false);
-            case 4: return fromReg(2, false, false);
-            case 5: return fromReg(2, true, false);
-            case 6: return fromReg(3, false, false);
-            case 7: return fromReg(3, true, false);
-            case 8: return tex(false);
-            case 9: a = tex(true); return a;
-            case 10: return rasc(false);
-            case 11: return rasc(true);
-            case 12: a.kind = Arg::One; return a;
-            case 13: a.kind = Arg::Half; return a;
-            case 14: return konst(kc, false);
-            default: return a;
-            }
-        };
-        const auto alphaArg = [&](u32 v) {
-            Arg a;
-            switch (v) {
-            case 0: return fromReg(0, true, true);
-            case 1: return fromReg(1, true, true);
-            case 2: return fromReg(2, true, true);
-            case 3: return fromReg(3, true, true);
-            case 4: return tex(true);
-            case 5: return rasc(true);
-            case 6: return konst(ka, true);
-            default: return a;
-            }
-        };
+        }
 
         struct Side {
             Half first, second;
-            bool two = false;
+            bool two = false, move = false;
+            Arg moved;
             u32 op = 0;    // the output's scale and bias
             u8 dest = 0;   // TEV register
             bool sign = false;
         } side[2];
         for (int al = 0; al < 2; al++) {
-            const u32 w = al ? aw : cw;
+            Words w(al ? alphaWord[s] : colorWord[s], al);
             Arg a, b, c, d;
-            bool signedConst = false;
-            if (al) a = alphaArg((w >> 13) & 7), b = alphaArg((w >> 10) & 7), c = alphaArg((w >> 7) & 7), d = alphaArg((w >> 4) & 7);
-            else a = colorArg((w >> 12) & 15), b = colorArg((w >> 8) & 15), c = colorArg((w >> 4) & 15), d = colorArg(w & 15);
-            // d alone has a sign (a, b and c are the registers' low 8 bits)
-            if (d.kind == Arg::Fac) {
-                const bool fromAlpha = d.facA != 0;
-                u8& f = fromAlpha ? d.facA : d.facRgb;
-                if (f >= kFacReg && f < kFacReg + 4 && (k.negative >> (f - kFacReg + (fromAlpha ? 4 : 0)) & 1)) {
-                    f = u8(f - kFacReg + kFacSigned);
-                    signedConst = true;
-                }
-            }
-            u32 bias = (w >> 16) & 3, scale = (w >> 20) & 3;
-            const bool sub = (w >> 18) & 1, clamp = (w >> 19) & 1;
+            if (al) a = alphaArg(s, w.a), b = alphaArg(s, w.b), c = alphaArg(s, w.c), d = alphaArg(s, w.d);
+            else a = colorArg(s, w.a), b = colorArg(s, w.b), c = colorArg(s, w.c), d = colorArg(s, w.d);
+            const bool signedConst = signedD(d);
             Side& o = side[al];
-            o.dest = (w >> 22) & 3;
-            if (bias == 3) {  // a comparison: d + (a > b ? c : 0); c taken as if it held
-                p.approximate = true;
-                bias = scale = 0;
+            o.dest = w.dest;
+            if (w.bias == 3) {  // a comparison: d + (a > b ? c : 0)
+                if (w.sub || w.scale == 1 || w.scale == 2) p.approximate = true;  // (equal; two or three bytes)
+                if (!g.freeCount || !g.room(2)) {
+                    p.approximate = true;
+                } else {
+                    const u8 temp = g.freeRegs[g.freeCount - 1];
+                    Half h;
+                    h.x[0] = a, h.x[1].kind = Arg::One;
+                    h.x[2] = b, h.x[3].kind = Arg::One, h.map[2] = mHALFNEG;
+                    g.emitNothing(false);
+                    g.emit(h, true, 0, rR0);
+                    p.count++;
+                    Half m;
+                    m.x[2] = c, m.x[3].kind = Arg::One;
+                    g.emitNothing(!al);
+                    g.emit(m, al, 0, temp, true);
+                    p.count++;
+                    c = inRegister(temp, al, false);
+                }
+                w.bias = w.scale = 0;
+                w.sub = false;
                 a = c;
                 b = c = Arg{};
             }
@@ -249,7 +385,7 @@ void rcGenerate(RcProgram& p) {
                 u8 mx, my;
             } t[4];
             int terms = 0;
-            const u8 plus = sub ? mNEG : mID;
+            const u8 plus = w.sub ? mNEG : mID;
             if (same(a, b)) {
                 if (a.kind != Arg::Zero) t[terms++] = {a, Arg{Arg::One}, plus, mID};
             } else {
@@ -258,15 +394,41 @@ void rcGenerate(RcProgram& p) {
             }
             const int blend = terms;
             if (d.kind != Arg::Zero) t[terms++] = {d, Arg{Arg::One}, u8(d.sign ? mSIGNED : mID), mID};
-            if (bias == 1) t[terms++] = {Arg{Arg::Half}, Arg{Arg::One}, mID, mID};
-            static const u32 kScale[4] = {0, 2, 4, 6};
-            o.op = kScale[scale];
-            if (bias == 2) o.op = scale == 1 ? 3 : scale == 0 ? 1 : o.op;
-            o.sign = !clamp && (sub || bias == 2 || d.sign || signedConst);
+            if (w.bias == 1) t[terms++] = {Arg{Arg::Half}, Arg{Arg::One}, mID, mID};
+            o.op = kScale[w.scale];
+            if (w.bias == 2) o.op = w.scale == 1 ? 3 : w.scale == 0 ? 1 : o.op;
+            o.sign = !w.clamp && (w.sub || w.bias == 2 || d.sign || signedConst);
+            // nothing but a move?
+            if (!w.bias && !w.scale && terms <= 1) {
+                const Term& x = t[0];
+                const bool whole = !terms || (x.mx == mID && ((x.y.kind == Arg::One && x.my == mID) || (x.y.kind == Arg::Zero && x.my == mINV)));
+                bool stays = true;  // what is read will not be written later
+                if (terms && x.x.kind == Arg::Reg) {
+                    stays = x.x.reg == rV0 || (x.x.reg == rV1 && p.ras1) || (x.x.reg >= rT0 && x.x.reg < rT0 + p.units);
+                    const Arg& now = g.val[al][o.dest];
+                    if (now.kind == Arg::Reg && same(now, x.x) && !x.x.sign) stays = true;  // onto itself
+                } else if (terms && x.x.kind == Arg::Fac) {
+                    stays = moveConstants && !signedConst;
+                }
+                if (whole && stays) {
+                    o.move = true;
+                    o.moved = terms ? x.x : Arg{};
+                    continue;
+                }
+            }
             const auto fill = [](Half& h, const Term& x, int at) {
                 h.x[at] = x.x, h.x[at + 1] = x.y;
                 h.map[at] = x.mx, h.map[at + 1] = x.my;
             };
+            // (x - 0.5) 4 has no output mapping: an input takes the -0.5, or a term does
+            if (w.bias == 2 && w.scale > 1) {
+                int i = 0;
+                while (i < terms && (t[i].mx != mID || t[i].y.kind != Arg::One || t[i].my != mID || (t[i].x.kind != Arg::Reg && t[i].x.kind != Arg::Fac) ||
+                                     (t[i].x.kind == Arg::Fac && signedConst)))
+                    i++;
+                if (i < terms) t[i].mx = mHALF;
+                else t[terms++] = {Arg{Arg::Half}, Arg{Arg::One}, mNEG, mID};
+            }
             if (terms <= 2) {
                 for (int i = 0; i < terms; i++) fill(o.second, t[i], 2 * i);
             } else {
@@ -275,68 +437,78 @@ void rcGenerate(RcProgram& p) {
                     t[i].mx = mID;
                     fill(o.first, t[i], 2 * i);
                 }
-                // (the blend comes back from a temporary, below; then d, or the bias)
-                if (blend < terms) fill(o.second, t[blend], 2);
-                if (terms - blend > 1) p.approximate = true;
-                o.second.map[0] = plus;
+                if (blend) {
+                    // (the blend comes back from a temporary, below; then d, or the bias)
+                    if (blend < terms) fill(o.second, t[blend], 2);
+                    if (terms - blend > 1) p.approximate = true;
+                    o.second.map[0] = plus;
+                } else {  // d and the biases
+                    fill(o.first, t[0], 0), fill(o.first, t[1], 2);
+                    fill(o.second, t[2], 2);
+                    o.second.map[0] = mSIGNED;
+                }
             }
         }
 
-        const bool two = side[0].two || side[1].two;
-        if (p.count + (two ? 2 : 1) > 8) {
-            p.approximate = true;
-            break;
-        }
-        const auto emit = [&](const Half& h, bool alpha, u32 op, u8 dst) {
-            u32 in = 0;
-            for (int i = 0; i < 4; i++) {
-                Arg x = h.x[i];
-                if (alpha && x.kind != Arg::Reg && x.kind != Arg::Fac) x.alpha = true;
-                in = (in << 8) | g.byteOf(p.count, x, h.map[i]);
-            }
-            const u32 out = (op << 15) | (u32(dst) << 8);
-            if (alpha) p.alphaIn[p.count] = in, p.alphaOut[p.count] = out;
-            else p.colorIn[p.count] = in, p.colorOut[p.count] = out;
-        };
-        if (two) {
-            // a register for the blend: a free one, or the destination when nothing reads it now
-            u8 temp = g.freeCount ? g.freeRegs[g.freeCount - 1] : g.homeOf(side[side[0].two ? 0 : 1].dest);
-            for (int al = 0; al < 2; al++) {
-                if (side[al].two) {
-                    emit(side[al].first, al, 0, temp);
-                    Arg back;
-                    back.kind = Arg::Reg;
-                    back.reg = temp;
-                    back.alpha = al;
-                    side[al].second.x[0] = back;
-                    side[al].second.x[1] = Arg{Arg::One};
-                    side[al].second.map[1] = mID;
-                } else if (al) {
-                    p.alphaIn[p.count] = 0x10101010, p.alphaOut[p.count] = 0;
-                } else {
-                    p.colorIn[p.count] = 0, p.colorOut[p.count] = 0;
+        const bool two = side[0].two || side[1].two, none = side[0].move && side[1].move;
+        if (!none) {
+            if (!g.room(two ? 2 : 1)) break;
+            if (two) {
+                // a register for the blend: a free one, or the destination when nothing reads it now
+                const int which = side[0].two ? 0 : 1;
+                u8 temp = g.freeCount ? g.freeRegs[g.freeCount - 1] : g.homeOf(side[which].dest);
+                if (!g.freeCount && side[which].second.x[2].kind == Arg::Reg && side[which].second.x[2].reg == temp) p.approximate = true;
+                for (int al = 0; al < 2; al++) {
+                    if (side[al].two) {
+                        g.emit(side[al].first, al, 0, temp);
+                        side[al].second.x[0] = inRegister(temp, al, false);
+                        side[al].second.x[1] = Arg{Arg::One};
+                        side[al].second.map[1] = mID;
+                    } else {
+                        g.emitNothing(al);
+                    }
                 }
+                p.count++;
+            }
+            for (int al = 0; al < 2; al++) {
+                if (side[al].move) g.emitNothing(al);
+                else g.emit(side[al].second, al, side[al].op, g.homeOf(side[al].dest));
             }
             p.count++;
         }
-        for (int al = 0; al < 2; al++) emit(side[al].second, al, side[al].op, g.homeOf(side[al].dest));
-        p.count++;
         for (int al = 0; al < 2; al++) {
-            g.loc[al][side[al].dest] = g.homeOf(side[al].dest);
-            g.sgn[al][side[al].dest] = side[al].sign;
+            const Side& o = side[al];
+            g.val[al][o.dest] = o.move ? o.moved : inRegister(g.homeOf(o.dest), al, o.sign);
         }
         lastReg = side[0].dest;
     }
-    if (!p.count) {
-        p.count = 1;
-        p.colorIn[0] = p.colorOut[0] = p.alphaOut[0] = 0;
-        p.alphaIn[0] = 0x10101010;
+    // The final combiner takes a register as it is; anything else is brought to R0 first
+    const Arg &outC = g.val[0][lastReg], &outA = g.val[1][lastReg];
+    const bool readyC = outC.kind == Arg::Reg, readyA = outA.kind == Arg::Reg;
+    u8 fromC = u8(outC.reg | (outC.alpha ? kAlpha : 0)), fromA = u8(outA.reg | (outA.alpha ? kAlpha : 0));
+    if (!readyC || !readyA || !p.count) {
+        // (R0's color and alpha are apart: the one that stays may be there already)
+        if (g.room(1)) {
+            Half h;
+            h.x[1].kind = Arg::One;
+            if (readyC) g.emitNothing(false);
+            else h.x[0] = outC, g.emit(h, false, 0, rR0), fromC = rR0;
+            if (readyA) g.emitNothing(true);
+            else h.x[0] = outA, g.emit(h, true, 0, rR0), fromA = rR0 | kAlpha;
+            p.count++;
+        }
     }
     // final combiner: A B + (1 - A) C + D, alpha from G
-    const u8 out = g.home[lastReg] ? g.home[lastReg] : rR0;
-    if (k.fog) p.final0 = (u32(rFOG | kAlpha) << 24) | (u32(out) << 16) | (u32(rFOG) << 8);
-    else p.final0 = out;
-    p.final1 = (u32(out | kAlpha) << 8) | 0x80;
+    if (k.fog) p.final0 = (u32(rFOG | kAlpha) << 24) | (u32(fromC) << 16) | (u32(rFOG) << 8);
+    else p.final0 = fromC;
+    p.final1 = (u32(fromA) << 8) | 0x80;
+}
+
+}  // namespace
+
+void rcGenerate(RcProgram& p) {
+    generate(p, true);
+    if (p.approximate) generate(p, false);  // (constants read where they are can be too many for a stage)
 }
 
 }  // namespace rt::nv

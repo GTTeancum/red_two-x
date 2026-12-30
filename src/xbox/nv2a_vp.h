@@ -19,6 +19,8 @@ enum : u32 {
     kCPost = 148,    // 4 units x 3 rows: post-transform matrices
     kCMat = 160,     // material colors 0, 1
     kCAmb = 162,     // ambient colors 0, 1
+    kCShadow = 164,  // 4 units: x: the matrix row of the depth to compare with, y: its scale
+    kCShadowPost = 168,  // 4 units x 2: rows 0 and 2 of that coordinate's post-transform matrix
 };
 
 // What a program depends on. Compared bytewise: clear it before filling.
@@ -42,7 +44,8 @@ struct VpKey {
         u8 scaled;    // the result is scaled
         u8 abc1;      // the source's third component is its own
         u8 pad;
-    } unit[4];
+    } unit[4], depth[4];  // depth: for a shadow map, where the third component comes from
+    u8 shadow;         // a bit a unit
 };
 
 struct VpProgram {

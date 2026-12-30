@@ -9,6 +9,7 @@ struct RcKey {
     u8 stages;       // 1..16
     u8 fog;
     u8 intensity;    // a bit a texture map: I4 or I8, its alpha is its blue
+    u8 depthMaps;    // a bit a texture map: a copy of depth (a shadow map)
     u8 negative;     // a bit a TEV register whose color has a component below 0, << 4: its alpha
     u32 color[16], alpha[16];  // BP 0xC0.., 0xC1..
     u16 order[16];   // the stage's half of BP 0x28..: map, coordinate, enable, raster color
@@ -32,6 +33,7 @@ struct RcProgram {
     bool approximate;
     struct {
         u8 map, coord;
+        u8 shadow;   // 1 + the coordinate whose s is the depth to compare with; 0: a plain texture
     } unit[4];
     u32 colorIn[8], colorOut[8], alphaIn[8], alphaOut[8];
     struct {

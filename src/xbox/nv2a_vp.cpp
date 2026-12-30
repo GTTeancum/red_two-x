@@ -204,7 +204,7 @@ void vpGenerate(VpProgram& p) {
         }
         const u32 inComp = t.in;
         static const char* const comp[4] = {"xxxx", "yyyy", "zzzz", "wwww"};
-        if (t.type == 4 && t.src >= 5) {  // the coordinate as it is (its scale is in the unit's)
+        if (t.type == 4 && t.src >= 5 && !(k.shadow >> u & 1)) {  // the coordinate as it is (its scale is in the unit's)
             a.out(MUL, XY, o, v(9 + t.in), c(kCUnit + u));
             a.out(MOV, ZW, o, c(kCOne, "xxxy"));
             continue;
@@ -222,7 +222,8 @@ void vpGenerate(VpProgram& p) {
         }
         if (k.texMtxIdx >> u & 1) a.arl(v(15, comp[u]));
         else a.arl(c(kCUnit + u, "zzzz"));
-        const bool direct = !t.post && !t.scaled;
+        const bool shadow = k.shadow >> u & 1;
+        const bool direct = !t.post && !t.scaled && !shadow;
         if (direct) {
             a.out(DPH, X, o, src, cA(kCMtx));
             a.out(DPH, Y, o, src, cA(kCMtx + 1));
@@ -248,7 +249,38 @@ void vpGenerate(VpProgram& p) {
             a.out(MUL, XY, o, r(10), c(kCUnit + u));
             a.out(MOV, W, o, r(10, "zzzz"));
         }
-        a.out(MOV, Z, o, c(kCOne, "xxxx"));
+        if (!shadow) {
+            a.out(MOV, Z, o, c(kCOne, "xxxx"));
+            continue;
+        }
+        // the depth to compare the shadow map with: another coordinate's s, times w
+        const VpKey::Unit& e = k.depth[u];
+        const u32 q = t.post ? 11 : 10;
+        a.op(MOV, W, 10, r(q, "zzzz"));
+        Src from = r(2);
+        if (e.src == 1) from = v(2);
+        else if (e.src >= 5) {
+            a.op(MUL, XY, 11, v(9 + e.in), c(kCTexIn, comp[e.in]));
+            a.op(MOV, ZW, 11, c(kCOne, "yyyy"));
+            from = r(11);
+        }
+        a.arl(c(kCShadow + u, "xxxx"));
+        u32 at = 5;
+        a.op(DPH, X, 5, from, cA(kCMtx));
+        if (e.post) a.op(DPH, Y, 5, from, cA(kCMtx + 1));
+        if (e.proj) a.op(DPH, Z, 5, from, cA(kCMtx + 2));
+        else a.op(MOV, Z, 5, c(kCOne, "yyyy"));
+        if (e.post) {
+            a.op(DPH, X, 6, r(5), c(kCShadowPost + 2 * u));
+            a.op(DPH, Z, 6, r(5), c(kCShadowPost + 2 * u + 1));
+            at = 6;
+        }
+        if (e.post || e.proj) {
+            a.ilu(iRCP, X, 4, r(at, "zzzz"));
+            a.op(MUL, X, at, r(at), r(4, "xxxx"));
+        }
+        a.op(MUL, X, at, r(at), c(kCShadow + u, "yyyy"));
+        a.out(MUL, Z, o, r(at, "xxxx"), r(10, "wwww"));
     }
     p.length = u16(a.finish());
 }

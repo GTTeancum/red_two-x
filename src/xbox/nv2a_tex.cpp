@@ -878,7 +878,7 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
     return &x;
 }
 
-const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, u32 gxFormat, u32 gxW, u32 gxH, u32& row) {
+const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, bool depth, u32 gxFormat, u32 gxW, u32 gxH, u32& row) {
     row = 0;
     // the lower part of a picture copied in pieces (a screen drawn in two passes)?
     const GxFormat& f = kGx[gxFormat & 15];
@@ -902,13 +902,13 @@ const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, u32 gxFormat, u32 gxW,
         e = allocate(key, pitch * h, kCopy);
         if (!e) return nullptr;
         e->tex.linear = e->tex.scaled = true;
-        e->tex.format = formatReg(bpp == 32 ? 0x12 : 0x11, w, h, 1, true);
         e->tex.bytesPerPixel = u8(bpp / 8);
         e->tex.pitchReg = pitch << 16;
         e->tex.rect = (w << 16) | h;
         e->tex.su = float(w);
         e->tex.sv = float(h);
     }
+    e->tex.format = formatReg(depth ? 0x30 : bpp == 32 ? 0x12 : 0x11, w, h, 1, true);
     e->addr = addr;
     e->gxFormat = gxFormat, e->gxW = gxW, e->gxH = gxH;
     e->bytes = levelBytes(gxFormat & 15, gxW, gxH);
