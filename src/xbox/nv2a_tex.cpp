@@ -51,6 +51,7 @@ struct Entry {
     u32 sum = 0;                 // of the texels when converted
     u32 checked = 0;             // frame the texels were last looked at
     u32 lastUse = 0;             // frame
+    u32 tick = 0;                // s_tick then
     u32 gens = 0;                // its pages' write counters then (g_memGen)
     u16 looks = 0;               // times it was found unchanged, up to 64
     Kind kind = kFree;
@@ -62,6 +63,7 @@ Entry s_entries[kEntries];
 s16 s_buckets[kBuckets];
 int s_entryCount = 0;
 u32 s_frame = 1;
+u32 s_tick = 0;  // counts what is asked for
 u32 s_fences[4] = {};  // of the last frames, by frame & 3
 u32 s_uploads = 0, s_uploadBytes = 0, s_evictions = 0;
 
@@ -127,8 +129,11 @@ bool evictOne(bool wait) {
     for (int i = 0; i < kEntries; i++) {
         const Entry& e = s_entries[i];
         if (e.kind == kFree || e.kind == kInPlace || e.lastUse == s_frame) continue;
+        // the draw being set up may have asked for up to four, and their palettes, already
+        const u32 age = s_tick - e.tick;
+        if (age < 10) continue;
         // (what the game rendered cannot be made again: those go last)
-        const u32 age = s_frame - e.lastUse, a = e.kind == kCopy ? age / 64 : age;
+        const u32 a = e.kind == kCopy ? age / 64 : age;
         if (best < 0 || a > bestAge) best = i, bestAge = a;
     }
     if (best < 0) return false;
@@ -173,7 +178,7 @@ Entry* allocate(u64 key, u32 bytes, Kind kind) {
     e.at = u32(at);
     e.count = count;
     e.kind = kind;
-    e.lastUse = s_frame;
+    e.lastUse = s_frame, e.tick = ++s_tick;
     e.tex.offset = (u32(uintptr_t(s_pool)) & 0x03FFFFFF) + at * kGranule;
     s16& b = s_buckets[bucketOf(key)];
     e.next = b;
@@ -448,7 +453,7 @@ u32 paletteFor(const Tlut& t, u32 fmt, u32 entries) {  // NV097_SET_TEXTURE_PALE
         convertPalette(s, std::min(t.entries, entries), fmt, pal);
         memcpy(memoryOf(*e), pal, entries * 4);
     }
-    e->lastUse = s_frame;
+    e->lastUse = s_frame, e->tick = ++s_tick;
     const u32 length = entries == 256 ? 0 : 3;  // 256 or 32 entries
     return e->tex.offset | (length << 2);
 }
@@ -539,6 +544,9 @@ Fit fitInPlace(u32 addr, u32 w, u32 h, u32 levels) {
         if (f.shift + nv <= f.gcBytes) f.levels = l + 1;
         lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2);
     }
+    // A large one without mipmap levels to give up: its last blocks (12 at most, a corner of 48 x 4
+    // texels) show what lies behind it. Raid on Bespin has two of half a megabyte.
+    if (levels == 1 && !f.levels && w * h >= 512 * 512) f.levels = 1;
     return f;
 }
 
@@ -576,7 +584,7 @@ void convertInPlace(u8* mem, u32 fmt, u32 w, u32 h, const Fit& f) {
             memcpy(line, mem + at + r * row, row);
             rowOf(line, tilesX);
             // (a level 4 texels high has one row of blocks; 4 wide does not come here)
-            stream(mem + f.shift + at + r * row, made, row);
+            stream(mem + f.shift + at + r * row, made, std::min(row, f.gcBytes - (f.shift + at + r * row)));
         }
     }
     const u8* s = tail;
@@ -608,7 +616,7 @@ const Tex* inPlace(u32 addr, u32 fmt, u32 image0, u32 w, u32 h, u32 levels) {
                 static int logs = 0;
                 if (logs++ < 20) logf("tex", "%08X fmt %u %ux%u: %u levels, was converted with %u", addr, fmt, w, h, levels, e->gxW);
             }
-            e->lastUse = s_frame;
+            e->lastUse = s_frame, e->tick = ++s_tick;
             return &e->tex;
         }
     }
@@ -733,7 +741,7 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
             c = nullptr;
         }
         if (c) {
-            c->lastUse = s_frame;
+            c->lastUse = s_frame, c->tick = ++s_tick;
             return &c->tex;
         }
     }
@@ -772,7 +780,7 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
             e = nullptr;
         }
         if (e) {
-            e->lastUse = s_frame;
+            e->lastUse = s_frame, e->tick = ++s_tick;
             if (pal && !expand) e->tex.palette = paletteFor(*t, tlutFmt, fmt == 8 ? 32 : 256);
             return &e->tex;
         }
@@ -900,7 +908,7 @@ const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, bool depth, u32 gxForm
         if (e.kind != kCopy || e.gxFormat != gxFormat || e.gxW != gxW || addr <= e.addr || addr >= e.addr + e.bytes) continue;
         if ((addr - e.addr) % tileRow || e.tex.rect >> 16 != w) continue;
         row = (addr - e.addr) / tileRow * f.tileH;
-        e.lastUse = s_frame;
+        e.lastUse = s_frame, e.tick = ++s_tick;
         return &e.tex;
     }
     const u64 key = (1ull << 63) | addr;
@@ -921,7 +929,7 @@ const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, bool depth, u32 gxForm
         e->tex.su = float(w);
         e->tex.sv = float(h);
     }
-    e->tex.format = formatReg(depth ? 0x30 : bpp == 32 ? 0x12 : 0x11, w, h, 1, true);
+    e->tex.format = formatReg(depth ? 0x30 : bpp == 32 ? 0x12 : bpp == 8 ? 0x1B : 0x11, w, h, 1, true);
     e->addr = addr;
     e->gxFormat = gxFormat, e->gxW = gxW, e->gxH = gxH;
     e->bytes = levelBytes(gxFormat & 15, gxW, gxH);
@@ -929,7 +937,7 @@ const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, bool depth, u32 gxForm
     e->sum = s ? sumOf(s, e->bytes) : 0;
     e->gens = gensOf(addr, e->bytes);
     e->checked = s_frame;
-    e->lastUse = s_frame;
+    e->lastUse = s_frame, e->tick = ++s_tick;
     return &e->tex;
 }
 

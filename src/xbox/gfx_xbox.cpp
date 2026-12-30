@@ -1766,7 +1766,9 @@ void copyToTexture(u32 v, int x0, int y0, u32 w, u32 h) {
     // which GX texture format the game will read it as (for its size in memory)
     static const u8 kFormat[16] = {0, 1, 2, 3, 4, 5, 6, 1, 1, 1, 1, 3, 3, 0, 0, 0};
     u32 row = 0;
-    const Tex* t = texCopyTarget((s_bp[0x4B] & 0xFFFFFF) << 5, dw, dh, f == 4 || depth ? 16 : 32, depth, kFormat[f], dw, dh, row);
+    // (one component alone: a byte a pixel)
+    const bool one = !depth && (intensity ? f < 2 : f < 2 || (f >= 7 && f <= 10));
+    const Tex* t = texCopyTarget((s_bp[0x4B] & 0xFFFFFF) << 5, dw, dh, f == 4 || depth ? 16 : one ? 8 : 32, depth, kFormat[f], dw, dh, row);
     if (!t) return;
     noteCopy((s_bp[0x4B] & 0xFFFFFF) << 5, depth);
     const u32 th = t->rect & 0xFFFF;  // (the target's height)
@@ -1792,7 +1794,8 @@ void copyToTexture(u32 v, int x0, int y0, u32 w, u32 h) {
     *p++ = dw << 16;
     *p++ = th << 16;
     *p++ = (NV097_SET_SURFACE_FORMAT_TYPE_PITCH << 8) |
-           (t->bytesPerPixel == 2 ? (NV097_SET_SURFACE_FORMAT_ZETA_Z16 << 4) | (depth ? NV097_SET_SURFACE_FORMAT_COLOR_LE_G8B8 : NV097_SET_SURFACE_FORMAT_COLOR_LE_R5G6B5)
+           (t->bytesPerPixel == 1 ? (NV097_SET_SURFACE_FORMAT_ZETA_Z16 << 4) | NV097_SET_SURFACE_FORMAT_COLOR_LE_B8 :
+            t->bytesPerPixel == 2 ? (NV097_SET_SURFACE_FORMAT_ZETA_Z16 << 4) | (depth ? NV097_SET_SURFACE_FORMAT_COLOR_LE_G8B8 : NV097_SET_SURFACE_FORMAT_COLOR_LE_R5G6B5)
                                   : (NV097_SET_SURFACE_FORMAT_ZETA_Z24S8 << 4) | NV097_SET_SURFACE_FORMAT_COLOR_LE_A8R8G8B8);
     *p++ = (t->pitchReg >> 16) | (r2gpu_zetaPitch << 16);
     *p++ = t->offset;
