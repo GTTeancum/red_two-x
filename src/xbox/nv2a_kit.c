@@ -44,13 +44,16 @@ static VIDEO_MODE kitVideoMode(void) {
     return vm;
 }
 
+extern void r2gpu_print(const char* fmt, ...);
 #define MmAllocateContiguousMemoryEx kitAlloc
 #define XVideoGetMode kitVideoMode
 #define NtPulseEvent vblankPulse
+#define debugPrint r2gpu_print  // (its errors: the screen is ours)
 #include <pbkit/pbkit.c>
 #undef MmAllocateContiguousMemoryEx
 #undef XVideoGetMode
 #undef NtPulseEvent
+#undef debugPrint
 
 static uint32_t *s_head, *s_end;  // the ring; s_end leaves room for the jump back
 static uint32_t* s_w;             // where the next command goes

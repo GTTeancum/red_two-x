@@ -116,6 +116,7 @@ void logWrite(const char* text, size_t len) {
     s_logLock = 0;
 }
 void screenLog(bool on) { s_screenLog = on; }
+bool screenLogs() { return s_screenLog; }
 
 std::string dataDir() { return "D:\\"; }
 std::string saveDir() { return "E:\\RedTwo\\"; }
@@ -168,9 +169,16 @@ void fatal(const char* fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
-    xbox::screenLog(true);
     logf("fatal", "%s", buf);
-    logf("fatal", "%s", guestBacktrace().c_str());
+    const std::string trace = guestBacktrace();
+    logf("fatal", "%s", trace.c_str());
+    // then on the screen: once the renderer has the picture, nxdk's own frame buffer is gone
+    if (!xbox::screenLogs()) {
+        const xbox::Video& v = xbox::video();
+        XVideoSetMode(v.width, v.height, 32, REFRESH_DEFAULT);
+        debugClearScreen();
+        debugPrint("%s\n%s\n", buf, trace.c_str());
+    }
     for (;;) Sleep(1000);
 }
 
@@ -450,4 +458,23 @@ int main(int argc, char** argv) {
     logf("boot", "%u recompiled functions; jumping to %s", g_region->funcCount, describeAddr(entry).c_str());
     threadsRun(entry);
     return 0;
+}
+
+namespace rt {
+u32 fiberStackLimit(u32 sp);  // memory_xbox.cpp
+}
+
+// nxdk's own failures say so in the log (and through fatal() on the screen) instead of printing
+// into its frame buffer, which the renderer has replaced
+extern "C" void _xbox_assert(const char* expression, const char* file, const char* function, unsigned long line) {
+    rt::fatal("assertion failed: %s in %s (%s:%lu)", expression, function, file, line);
+}
+extern "C" void _cdecl _xlibc_check_stack(DWORD size, DWORD sp) {
+    const PKTHREAD t = KeGetCurrentThread();
+    if (size < sp && sp - size >= DWORD(uintptr_t(t->StackLimit)) && sp <= DWORD(uintptr_t(t->StackBase))) return;
+    if (const DWORD low = rt::fiberStackLimit(sp); low && sp - size >= low) return;  // (threads.cpp's own stacks)
+    static bool once = false;
+    if (once) return;
+    once = true;
+    rt::fatal("stack overflow: %lu bytes asked for at %08lX, the stack ends at %08lX", size, sp, DWORD(uintptr_t(t->StackLimit)));
 }

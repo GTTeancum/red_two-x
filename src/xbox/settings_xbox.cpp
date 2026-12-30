@@ -3,6 +3,8 @@
 // port's defaults with its PC-only features off.
 #include "settings.h"
 
+#include <cstdio>
+
 #include "platform_xbox.h"
 
 namespace rt::settings {
@@ -26,6 +28,12 @@ Settings& get() {
         d.buttonPrompts = ButtonPrompts::Xbox;
         d.gyroMode = GyroMode::Off;
         d.mouseAim = MouseAim::Off;
+#ifdef R2_XBOX_SERIAL
+        if (FILE* f = fopen("D:\\skip.txt", "rb")) {  // test builds: straight to the menus
+            d.skipLogos = d.skipCutscenes = true;
+            fclose(f);
+        }
+#endif
         return d;
     }();
     return s;

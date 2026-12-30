@@ -89,6 +89,12 @@ u8* fiberStackCommit(int i) {
     }
     return s_stacks[i];
 }
+// the low end of the fiber stack sp is in; 0: it is in none
+u32 fiberStackLimit(u32 sp) {
+    for (u8* s : s_stacks)
+        if (s && sp - u32(uintptr_t(s)) <= kFiberStackSize) return u32(uintptr_t(s));
+    return 0;
+}
 // the deepest any fiber's stack went, in KiB (from the untouched fill)
 u32 fiberStackUsedKiB() {
     u32 most = 0;

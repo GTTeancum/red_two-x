@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -39,9 +41,19 @@ namespace rt::input {
 void poll();
 }
 
+extern "C" void r2gpu_print(const char* fmt, ...) {  // pbkit's messages
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    rt::logf("gpu", "%s", buf);
+}
+
 namespace rt {
 double frameRateHz() { return 60000.0 / 1001.0; }
-void presentPaced(bool) {}
+static bool s_skipDraws = false;  // a scene skipped at full speed: nothing is drawn
+void presentPaced(bool on) { s_skipDraws = !on; }
 bool viLocateCopy(u32 dest, u32 strideBytes, u32& line, u32& lines);  // hw.cpp
 
 namespace pacing {
@@ -1277,7 +1289,7 @@ void sink(const u8* p, u32 len) {
         if (!n) break;
         pos += n;
         if (op >= 0x80) {
-            if (op < 0xC0) draw(q, n);
+            if (op < 0xC0 && !s_skipDraws) draw(q, n);
             continue;
         }
         switch (op) {
