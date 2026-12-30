@@ -150,10 +150,18 @@ bool slice(const RcKey& k, u32 part, RcKey& out) {
     const Words last(k.color[m], false);
     const bool haze = plain(last) && last.a == 0 && last.b == 14 && last.c == 8 && last.d == 15;
     if (haze) m--;
-    if (part & kHaze && !haze) return false;
     out = k;
     out.part = 0;
+    if (part == kPaint) {
+        out.alpha[k.stages - 1] = 0x08FFF0;
+        return true;
+    }
     if (part != kMist) out.fog = 0;
+    if (part == kMask) {
+        out.color[k.stages - 1] = 0x08FFFF;
+        return true;
+    }
+    if (part & kHaze && !haze) return false;
     const auto take = [&](int to, int from) {
         out.color[to] = k.color[from], out.alpha[to] = k.alpha[from], out.order[to] = k.order[from], out.konst[to] = k.konst[from];
     };
@@ -273,7 +281,7 @@ void generate(RcProgram& p, bool moveConstants) {
                     if (x == r) return true;
             if ((alpha ? a.dest : c.dest) == r) return false;
         }
-        return r == 0;
+        return r == (alpha ? Words(k.alpha[k.stages - 1], true).dest : Words(k.color[k.stages - 1], false).dest);  // (what the last one writes shows)
     };
 
     // shadow maps: the comparison becomes a product with the texture's 0 or 1
@@ -288,6 +296,13 @@ void generate(RcProgram& p, bool moveConstants) {
         shadow[s] = u8(1 + ((k.order[r] >> 3) & 7));
         colorWord[s] = (u32(c.dest) << 22) | (u32(c.clamp) << 19) | 0xF000 | (u32(c.c) << 8) | 0x80 | c.d;
         alphaWord[r] = (alphaWord[r] & 0xF) | kAlphaNothing;
+    }
+
+    // what nobody reads later
+    for (int s = k.stages - 1; s >= 0; s--) {
+        const Words c(colorWord[s], false), a(alphaWord[s], true);
+        if (!live(s + 1, c.dest, false)) colorWord[s] = (u32(c.dest) << 22) | 0x08FFFF;
+        if (!live(s + 1, a.dest, true)) alphaWord[s] = (u32(a.dest) << 22) | 0x080000 | kAlphaNothing | (alphaWord[s] & 0xF);
     }
 
     // textures: each map and coordinate pair is a unit
@@ -647,26 +662,33 @@ void rcGenerate(RcProgram& p) {
     p.passes = 0;
     if (!p.approximate || p.key.part) return;
     memset(p.parts, 0, sizeof p.parts);
+    p.masks = false;
     static const u8 ways[][4] = {{kSurface | kLight, kHaze}, {kSurface, kLight}, {kSurface | kDetail, kLight | kDetail},
                                  {kSurface, kLight, kHaze}, {kSurface | kDetail, kLight | kDetail, kHaze},
                                  {kBase, kGlow}, {kBase, kGlow, kHaze}};
     Words last(p.key.color[p.key.stages - 1], false);
     const bool haze = last.a == 0 && last.b == 14;
     static RcProgram t;
+    const auto fitsAs = [&](u8 part) {
+        RcKey k;
+        memset(&t, 0, sizeof t);
+        t.key = p.key;
+        t.key.part = part;
+        if (!slice(p.key, part, k)) return false;
+        generate(t, true);
+        if (t.approximate) generate(t, false);
+        return !t.approximate;
+    };
+    if (fitsAs(kPaint)) {  // (what is not blended does without the alpha)
+        p.passes = 1;
+        p.parts[0] = kPaint;
+        p.masks = fitsAs(kMask);
+        return;
+    }
     for (const auto& way : ways) {
         int n = 0;
         bool fits = (way[1] == kHaze || way[2] == kHaze) == haze;
-        for (; fits && n < 3 && way[n]; n++) {
-            RcKey k;
-            memset(&t, 0, sizeof t);
-            t.key = p.key;
-            t.key.part = way[n];
-            fits = slice(p.key, way[n], k);
-            if (!fits) break;
-            generate(t, true);
-            if (t.approximate) generate(t, false);
-            fits = !t.approximate;
-        }
+        for (; fits && n < 3 && way[n]; n++) fits = fitsAs(way[n]);
         if (!fits) continue;
         memcpy(p.parts, way, 3);
         if (p.key.fog) p.parts[n++] = kMist;

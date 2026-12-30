@@ -599,10 +599,18 @@ bool drawsPlain() {
     return (b & 0x80B) == 8 && passes && !(s_sizer.vcdLo & 0x1FE);
 }
 
+// Whether it is blended by its alpha over what is there: that can go through the back buffer's own alpha
+bool drawsByAlpha() {
+    const u32 b = s_bp[0x41], ac = s_bp[0xF3], sf = bits(b, 8, 3), df = bits(b, 5, 3);
+    return (b & 0x809) == 9 && (s_bp[0x43] & 7) != 1 && r2gpu_cfg.bytesPerPixel == 4 && (ac & 0xC00000) == 0 && bits(ac, 16, 3) == 7 && bits(ac, 19, 3) == 7 &&
+           (sf == 4 || sf == 5 || sf < 2) && (df == 4 || df == 5 || df < 2) && !(s_sizer.vcdLo & 0x1FE);
+}
+
 void selectPrograms() {
     // the combiners first: they say which textures and coordinates are used
     static RcKey k;
     static u8 parts[4];
+    static bool masks;
     static int splits = 0;
     if (s_dirty & (kDTev | kDFog)) {
         memset(&k, 0, sizeof k);
@@ -625,16 +633,17 @@ void selectPrograms() {
             k.swap[t][0] = rg & 3, k.swap[t][1] = (rg >> 2) & 3, k.swap[t][2] = ba & 3, k.swap[t][3] = (ba >> 2) & 3;
         }
         const RcProgram* r = findRc(k);
-        splits = r->passes;
+        splits = r->passes, masks = r->masks;
         memcpy(parts, r->parts, sizeof parts);
         s_setupCoords = 0;
         for (u32 i = 0; i < k.stages; i++)
             if (k.order[i] & 0x40) s_setupCoords |= u16(1u << (k.order[i] >> 3 & 7));
     }
     if (s_dirty & (kDTev | kDFog | kDPixel | kDFormat | kDPass)) {
-        const int passes = splits && drawsPlain() ? splits : 1;
-        if (splits && passes == 1) { static u32 seen[64]; static int n; const u32 h = s_bp[0x41] ^ s_bp[0xF3] * 7 ^ s_bp[0x40] << 24 ^ s_sizer.vcdLo * 77 ^ k.stages << 27; int i = 0; while (i < n && seen[i] != h) i++; if (i == n && n < 64) seen[n++] = h, logf("gfx", "not plain: blend %06X alpha %06X z %06X vcd %X stages %u fog %u way %u %u %u", s_bp[0x41], s_bp[0xF3], s_bp[0x40], s_sizer.vcdLo, k.stages, k.fog, parts[0], parts[1], parts[2]); }//DBG
-        const u8 part = passes > 1 ? parts[s_pass] : 0;
+        const bool plain = splits && drawsPlain(), masked = masks && !plain && drawsByAlpha();
+        const int passes = plain ? splits : masked ? 2 : 1;
+        if (splits && !plain && !masked) { static u32 seen[64]; static int n; const u32 h = s_bp[0x41] ^ s_bp[0xF3] * 7 ^ s_bp[0x40] << 24 ^ s_sizer.vcdLo * 77 ^ k.stages << 27; int i = 0; while (i < n && seen[i] != h) i++; if (i == n && n < 64) seen[n++] = h, logf("gfx", "not plain: blend %06X alpha %06X z %06X vcd %X stages %u fog %u way %u %u %u", s_bp[0x41], s_bp[0xF3], s_bp[0x40], s_sizer.vcdLo, k.stages, k.fog, parts[0], parts[1], parts[2]); }//DBG
+        const u8 part = plain ? parts[s_pass] : masked ? (s_pass ? kPaint : kMask) : 0;
         if (part != s_part || passes != s_passes) s_dirty |= kDPixel | kDFormat;
         s_part = part, s_passes = passes;
         k.part = part;
@@ -1032,14 +1041,14 @@ void flushState() {
         u32* p = r2gpu_reserve(48);
         // depth
         const u32 z = s_bp[0x40];
-        const bool zOn = z & 1;
+        const bool zOn = z & 1, over = s_pass && s_part != kPaint;  // over: a later pass on the first one's surface
         p = put(p, NV097_SET_DEPTH_TEST_ENABLE, zOn);
-        p = put(p, NV097_SET_DEPTH_FUNC, s_pass ? 0x202 : 0x200 + bits(z, 1, 3));
-        p = put(p, NV097_SET_DEPTH_MASK, zOn && (z & 0x10) && !s_pass);
+        p = put(p, NV097_SET_DEPTH_FUNC, over ? 0x202 : 0x200 + bits(z, 1, 3));
+        p = put(p, NV097_SET_DEPTH_MASK, zOn && (z & 0x10) && !over && s_part != kMask);
         // blending
         const u32 b = s_bp[0x41];
         const bool hasAlpha = (s_bp[0x43] & 7) == 1;
-        const bool subtract = b & 0x800, blend = b & 1 || s_pass, logic = !blend && !subtract && (b & 2);
+        const bool subtract = b & 0x800, blend = (b & 1 || over) && s_part != kMask, logic = !blend && !subtract && (b & 2);
         static const u16 src[8] = {0, 1, 0x306, 0x307, 0x302, 0x303, 0x304, 0x305};
         static const u16 dst[8] = {0, 1, 0x300, 0x301, 0x302, 0x303, 0x304, 0x305};
         u32 sf = src[bits(b, 8, 3)], df = dst[bits(b, 5, 3)];
@@ -1050,7 +1059,11 @@ void flushState() {
             if (df == 0x305) df = 0;
         }
         if (subtract) sf = df = 1;
-        if (s_pass) {  // over what the first pass left: times this one, or mixed with it
+        if (s_pass && !over) {  // through the alpha that kMask left
+            for (u32* f : {&sf, &df})
+                if (*f == 0x302 || *f == 0x303) *f += 2;
+        }
+        if (over) {  // over what the first pass left: times this one, or mixed with it
             if (s_part == kHaze) sf = 0x302, df = 0x303;
             else if (s_part == kMist) sf = 0x303, df = 0x302;
             else if (s_part == kGlow) sf = df = 1;
@@ -1066,7 +1079,8 @@ void flushState() {
         *p++ = R2_M(NV097_SET_LOGIC_OP_ENABLE, 2);
         *p++ = logic;
         *p++ = 0x1500 + bits(b, 12, 4);
-        p = put(p, NV097_SET_COLOR_MASK, (b & 8 ? 0x00010101u : 0) | (b & 0x10 && hasAlpha && !s_pass ? 0x01000000u : 0));
+        if (s_part == kMask) p = put(p, NV097_SET_COLOR_MASK, 0x01000000);
+        else p = put(p, NV097_SET_COLOR_MASK, (b & 8 ? 0x00010101u : 0) | (b & 0x10 && hasAlpha && !over ? 0x01000000u : 0));
         // alpha test: one comparison here, two in GX
         const u32 ac = s_bp[0xF3];
         u32 f0 = bits(ac, 16, 3), f1 = bits(ac, 19, 3), r0 = ac & 255, r1 = bits(ac, 8, 8);
@@ -1876,6 +1890,7 @@ void copy(u32 v) {
     const int x0 = int(tl & 0x3FF) + s_boxX, y0 = int(bits(tl, 10, 10)) + s_boxY + s_shiftY;  // on the screen
     s_passFresh = true;
     const bool clear = v & 0x800;
+    if (s_tracing) logf("draw", "copy %X from %d,%d %ux%u to %08X, clip %d to %d, scissor %X %X, screen shifted %d", v, x0, y0, w, h, (s_bp[0x4B] & 0xFFFFFF) << 5, s_clipTop, s_clipBottom, s_bp[0x20], s_bp[0x21], s_shiftY);
     const int py0 = std::clamp(int(y0 * s_scaleY), 0, s_height), py1 = std::clamp(int((y0 + int(h)) * s_scaleY), 0, s_height);
     if (v & 0x4000) {
         const u32 dest = (s_bp[0x4B] & 0xFFFFFF) << 5, stride = (s_bp[0x4D] & 0x3FF) * 32;
@@ -1908,7 +1923,14 @@ void copy(u32 v) {
     } else {
         copyToTexture(v, x0, y0, w, h);
     }
-    if (clear) clearRect(int(x0 * s_scaleX), py0, int((x0 + int(w)) * s_scaleX), py1, clearMask(), clearColor(), s_bp[0x51] & 0xFFFFFF);
+    if (clear) {
+        int t = py0, b = py1;
+        if (s_doneBottom > s_doneTop) {  // rows a finished pass holds stay as they are
+            if (t >= s_doneTop && t < s_doneBottom) t = s_doneBottom;
+            if (b > s_doneTop && b <= s_doneBottom) b = s_doneTop;
+        }
+        if (b > t) clearRect(int(x0 * s_scaleX), t, int((x0 + int(w)) * s_scaleX), b, clearMask(), clearColor(), s_bp[0x51] & 0xFFFFFF);
+    }
 }
 
 // --- the stream -----------------------------------------------------------------------------------
