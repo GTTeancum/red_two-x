@@ -97,7 +97,8 @@ enum : u32 {
     kDPost = 1 << 12,
     kDMtx = 1 << 13,     // s_mtxDirty / s_nrmDirty
     kDLine = 1 << 14,
-    kDAll = (1 << 15) - 1,
+    kDPass = 1 << 15,    // s_pass
+    kDAll = (1 << 16) - 1,
 };
 u32 s_dirty = kDAll;
 u32 s_mtxDirty[2] = {~0u, ~0u};
@@ -227,10 +228,14 @@ u32* constants(u32* p, u32 first, u32 n) {
 }
 
 // --- register combiners ---------------------------------------------------------------------------
-constexpr int kRcMax = 128;
+constexpr int kRcMax = 256;
 RcProgram* s_rcs[kRcMax];
 int s_rcCount = 0;
 RcProgram* s_rc = nullptr;
+// A setup that needs more than one pass (nv2a_rc.h) has its geometry drawn once a pass
+int s_pass = 0, s_passes = 1;
+u8 s_part = 0;           // what this pass does (0: everything)
+u16 s_setupCoords = 0;   // the texture coordinates of all passes
 
 #ifdef R2_XBOX_SERIAL
 constexpr bool kLogSetups = true;
@@ -249,11 +254,11 @@ RcProgram* findRc(const RcKey& k) {
     else r = s_rcs[kRcMax / 2 + clock++ % (kRcMax / 2)];
     r->key = k;
     rcGenerate(*r);
-    if (kLogSetups || r->approximate) {
+    if (!k.part && (kLogSetups || (r->approximate && !r->passes))) {
         static int logs = 0;
         if (logs++ < 200) {
             char t[640];
-            int n = snprintf(t, sizeof t, "%s %u: %u stages, %u units, %u combiners, %u channels %04X %04X;", r->approximate ? "approximate TEV setup" : "TEV setup",
+            int n = snprintf(t, sizeof t, "%s %u: %u stages, %u units, %u combiners, %u channels %04X %04X;", r->passes ? "split TEV setup" : r->approximate ? "approximate TEV setup" : "TEV setup",
                              s_rcCount, k.stages, r->units, r->count, s_xr[0x09].u, s_xr[0x0E].u, s_xr[0x10].u);
             for (int i = 0; i < k.stages && n < 600; i++) n += snprintf(t + n, sizeof t - n, " %06X %06X %03X %03X;", k.color[i], k.alpha[i], k.order[i], k.konst[i]);
             logf("gfx", "%s", t);
@@ -409,6 +414,11 @@ void selectLoader(u32 vat) {
         // (where in the vertex its matrix index is)
         if (coord < 8 && (lo >> (1 + coord) & 1)) texIdx[u] = u8(__builtin_popcount(lo & ((2u << coord) - 1)));
     }
+    if (s_part)  // the same vertices for every pass
+        for (u32 m = s_setupCoords; m; m &= m - 1) {
+            const u32 g = s_xr[0x40 + __builtin_ctz(m)].u, row = (g >> 7) & 31;
+            if (((g >> 4) & 7) <= 1 && row >= 5 && row < 13) wanted |= u8(1u << (row - 5));
+        }
     u32 key[8] = {lo, s_sizer.vcdHi, s_sizer.vatA[vat], s_sizer.vatB[vat], s_sizer.vatC[vat], wanted, 0, 1};
     memcpy(&key[6], texIdx, 4);
     if (!memcmp(s_load->key, key, sizeof key)) return;
@@ -582,10 +592,19 @@ void choosePlace() {
     if (shift != s_shiftY) s_shiftY = shift, s_dirty |= kDProj | kDScissor;
 }
 
+// Whether what is drawn just replaces what is there: then it can be done in several passes
+bool drawsPlain() {
+    const u32 b = s_bp[0x41], ac = s_bp[0xF3], f0 = bits(ac, 16, 3), f1 = bits(ac, 19, 3), op = bits(ac, 22, 2);
+    const bool passes = op == 0 ? f0 == 7 && f1 == 7 : op == 1 && (f0 == 7 || f1 == 7);
+    return (b & 0x80B) == 8 && passes && !(s_sizer.vcdLo & 0x1FE);
+}
+
 void selectPrograms() {
     // the combiners first: they say which textures and coordinates are used
+    static RcKey k;
+    static u8 parts[4];
+    static int splits = 0;
     if (s_dirty & (kDTev | kDFog)) {
-        static RcKey k;
         memset(&k, 0, sizeof k);
         k.stages = u8(std::min(16u, bits(s_bp[0], 10, 4) + 1));
         k.fog = bits(s_bp[0xF1], 21, 3) != 0;
@@ -605,7 +624,22 @@ void selectPrograms() {
             const u32 rg = s_bp[0xF6 + 2 * t], ba = s_bp[0xF7 + 2 * t];
             k.swap[t][0] = rg & 3, k.swap[t][1] = (rg >> 2) & 3, k.swap[t][2] = ba & 3, k.swap[t][3] = (ba >> 2) & 3;
         }
+        const RcProgram* r = findRc(k);
+        splits = r->passes;
+        memcpy(parts, r->parts, sizeof parts);
+        s_setupCoords = 0;
+        for (u32 i = 0; i < k.stages; i++)
+            if (k.order[i] & 0x40) s_setupCoords |= u16(1u << (k.order[i] >> 3 & 7));
+    }
+    if (s_dirty & (kDTev | kDFog | kDPixel | kDFormat | kDPass)) {
+        const int passes = splits && drawsPlain() ? splits : 1;
+        if (splits && passes == 1) { static u32 seen[64]; static int n; const u32 h = s_bp[0x41] ^ s_bp[0xF3] * 7 ^ s_bp[0x40] << 24 ^ s_sizer.vcdLo * 77 ^ k.stages << 27; int i = 0; while (i < n && seen[i] != h) i++; if (i == n && n < 64) seen[n++] = h, logf("gfx", "not plain: blend %06X alpha %06X z %06X vcd %X stages %u fog %u way %u %u %u", s_bp[0x41], s_bp[0xF3], s_bp[0x40], s_sizer.vcdLo, k.stages, k.fog, parts[0], parts[1], parts[2]); }//DBG
+        const u8 part = passes > 1 ? parts[s_pass] : 0;
+        if (part != s_part || passes != s_passes) s_dirty |= kDPixel | kDFormat;
+        s_part = part, s_passes = passes;
+        k.part = part;
         RcProgram* r = findRc(k);
+        k.part = 0;
         if (r != s_rc) {
             s_rc = r;
             s_dirty |= kDVp | kDFormat | kDTex | kDTevConst;
@@ -628,7 +662,7 @@ void selectPrograms() {
             p = put(p, NV097_SET_SHADER_STAGE_PROGRAM, modes);
             r2gpu_commit(p);
         }
-        s_dirty &= ~kDTev;
+        s_dirty &= ~(kDTev | kDPass);
     }
     if (s_dirty & kDFormat) {
         const bool n = s_load->normal, sh = s_load->posShort, pn = s_load->pn, ti = s_load->texIdxUsed;
@@ -654,7 +688,7 @@ void selectPrograms() {
         k.colors = L.colors;
         k.numChans = u8(std::min(2u, s_xr[0x09].u & 7));
         k.numUnits = s_rc->units;
-        k.fog = s_rc->key.fog;
+        k.fog = s_rc->key.fog && (!s_part || s_part == kMist);
         bool lit = false;
         for (u32 i = 0; i < k.numChans; i++) {
             k.chan[i] = u16(s_xr[0x0E + i].u & 0x7FFF);
@@ -798,6 +832,7 @@ float fogFloat(u32 v) {  // 1.8.11
 
 u32 s_zControl = 1;
 
+void dbgHaze();//DBG
 void flushState() {
     selectPrograms();
     if (s_load->normal) s_setNormal = ~0u;
@@ -1000,12 +1035,12 @@ void flushState() {
         const u32 z = s_bp[0x40];
         const bool zOn = z & 1;
         p = put(p, NV097_SET_DEPTH_TEST_ENABLE, zOn);
-        p = put(p, NV097_SET_DEPTH_FUNC, 0x200 + bits(z, 1, 3));
-        p = put(p, NV097_SET_DEPTH_MASK, zOn && (z & 0x10));
+        p = put(p, NV097_SET_DEPTH_FUNC, s_pass ? 0x202 : 0x200 + bits(z, 1, 3));
+        p = put(p, NV097_SET_DEPTH_MASK, zOn && (z & 0x10) && !s_pass);
         // blending
         const u32 b = s_bp[0x41];
         const bool hasAlpha = (s_bp[0x43] & 7) == 1;
-        const bool subtract = b & 0x800, blend = b & 1, logic = !blend && !subtract && (b & 2);
+        const bool subtract = b & 0x800, blend = b & 1 || s_pass, logic = !blend && !subtract && (b & 2);
         static const u16 src[8] = {0, 1, 0x306, 0x307, 0x302, 0x303, 0x304, 0x305};
         static const u16 dst[8] = {0, 1, 0x300, 0x301, 0x302, 0x303, 0x304, 0x305};
         u32 sf = src[bits(b, 8, 3)], df = dst[bits(b, 5, 3)];
@@ -1016,6 +1051,11 @@ void flushState() {
             if (df == 0x305) df = 0;
         }
         if (subtract) sf = df = 1;
+        if (s_pass) {  // over what the first pass left: times this one, or mixed with it
+            if (s_part == kHaze) sf = 0x302, df = 0x303;
+            else if (s_part == kMist) sf = 0x303, df = 0x302;
+            else sf = 0x306, df = 0;
+        }
         p = put(p, NV097_SET_BLEND_ENABLE, blend || subtract);
         if (blend || subtract) {
             *p++ = R2_M(NV097_SET_BLEND_FUNC_SFACTOR, 2);
@@ -1026,7 +1066,7 @@ void flushState() {
         *p++ = R2_M(NV097_SET_LOGIC_OP_ENABLE, 2);
         *p++ = logic;
         *p++ = 0x1500 + bits(b, 12, 4);
-        p = put(p, NV097_SET_COLOR_MASK, (b & 8 ? 0x00010101u : 0) | (b & 0x10 && hasAlpha ? 0x01000000u : 0));
+        p = put(p, NV097_SET_COLOR_MASK, (b & 8 ? 0x00010101u : 0) | (b & 0x10 && hasAlpha && !s_pass ? 0x01000000u : 0));
         // alpha test: one comparison here, two in GX
         const u32 ac = s_bp[0xF3];
         u32 f0 = bits(ac, 16, 3), f1 = bits(ac, 19, 3), r0 = ac & 255, r1 = bits(ac, 8, 8);
@@ -1078,6 +1118,38 @@ void flushState() {
         r2gpu_commit(p);
     }
     s_dirty = 0;
+    dbgHaze();//DBG
+}
+
+//DBG<
+void dbgHaze() {
+    static u32 seen[128]; static int n = 0;
+    const u32 st = bits(s_bp[0], 10, 4), o = bits(s_bp[0x28 + st / 2], st & 1 ? 12 : 0, 10), cw = s_bp[0xC0 + 2 * st] & 0xFFFF;
+    if (cw != 0x0E8F || !(o & 0x40)) return;
+    const u32 m = o & 7, c = (o >> 3) & 7, g = s_xr[0x40 + c].u;
+    const u32 im = s_bp[(m < 4 ? 0x94 : 0xB0) + m], row = matrixRow(c), pr = s_xr[0x50 + c].u;
+    const u32 h = im * 31 + g * 7 + st + (s_bp[0xC0] << 3) + (s_bp[0xC2] << 5) + s_part * 99 + (s_xr[0x26].u << 9);
+    for (int i = 0; i < n; i++) if (seen[i] == h) return;
+    if (n == 128) return;
+    seen[n++] = h;
+    const float* f = &s_xf[4 * row].f; const float* q = &s_xf[0x500 + 4 * (pr & 63)].f;
+    logf("haze", "part %u units %u stages %u map %u coord %u texgen %X row %u image %06X size %06X mode %06X post %X vcd %X/%X c0 %06X c1 %06X", s_part, s_rc->units, st + 1, m, c, g, row, im, s_bp[(m < 4 ? 0x88 : 0xA4) + m], s_bp[(m < 4 ? 0x80 : 0x9C) + m], pr, s_sizer.vcdLo, s_sizer.vcdHi, s_bp[0xC0], s_bp[0xC2]);
+    logf("haze", "  m %g %g %g %g | %g %g %g %g | %g %g %g %g", f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11]);
+    logf("haze", "  p %g %g %g %g | %g %g %g %g | %g %g %g %g", q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11]);
+    const u8* tx = physPtr((im << 5) & 0x01FFFFFF, 128 * 64);
+    if (tx) for (int y = 0; y < 64; y += 8) {
+        char b[200]; int k = 0;
+        for (int x = 0; x < 128; x += 8) k += snprintf(b + k, sizeof b - k, " %02X", tx[(y / 4 * 16 + x / 8) * 32 + (x & 7)]);
+        logf("haze", "  tex %02d:%s", y, b);
+    }
+    logf("haze", "  type %u src %u proj %u post %u scaled %u copy su %g sv %g konst %06X %06X", s_vp->key.unit[0].type, s_vp->key.unit[s_rc->units - 1].src, s_vp->key.unit[s_rc->units - 1].proj, s_vp->key.unit[s_rc->units - 1].post, s_vp->key.unit[s_rc->units - 1].scaled, s_boundCopy[s_rc->units - 1].su, s_boundCopy[s_rc->units - 1].sv, s_konst[2][0], s_konst[2][1]);
+}
+//DBG>
+void toPass(int i) {
+    if (s_pass == i) return;
+    endBatch();
+    s_pass = i;
+    s_dirty |= kDPass | kDPixel;
 }
 
 // --- depth from a reference triangle --------------------------------------------------------------
@@ -1245,6 +1317,7 @@ void draw(const u8* p, u32 len) {
     }
     if (s_passFresh) choosePlace();
     if (vat != s_vatIndex) s_vatIndex = vat, s_dirty |= kDFormat;
+    toPass(0);
     if (s_dirty) {
         if (s_wide) widen(p + 3, (len - 3) / n, vat, n);
         endBatch();
@@ -1264,26 +1337,31 @@ void draw(const u8* p, u32 len) {
     if (s_tracing) traceDraw(p, prim, count);
     const bool joins = prim <= 2 || prim == 5 || prim == 7;  // independent primitives: one batch
     if (s_open && (s_open != nv || !joins)) endBatch();
-    const u8* s = p + 3;
-    const u32 dw = s_load->dwords;
     s_draws++;
     s_verts += count;
-    if (!s_open) {
-        u32* o = r2gpu_reserve(2);
-        o = put(o, NV097_SET_BEGIN_END, nv);
-        r2gpu_commit(o);
-        s_open = nv;
-        s_batches++;
+    for (int pass = 0;;) {
+        const u8* s = p + 3;
+        const u32 dw = s_load->dwords;
+        if (!s_open) {
+            u32* o = r2gpu_reserve(2);
+            o = put(o, NV097_SET_BEGIN_END, nv);
+            r2gpu_commit(o);
+            s_open = nv;
+            s_batches++;
+        }
+        for (u32 left = count; left;) {
+            const u32 k = std::min(left, 2040 / dw);
+            u32* o = r2gpu_reserve(1 + k * dw);
+            *o++ = R2_MN(NV097_INLINE_ARRAY, k * dw);
+            s = convert(s, k, o);
+            r2gpu_commit(o);
+            left -= k;
+        }
+        if (!joins) endBatch();
+        if (++pass >= s_passes) break;
+        toPass(pass);
+        flushState();
     }
-    while (count) {
-        const u32 k = std::min(count, 2040 / dw);
-        u32* o = r2gpu_reserve(1 + k * dw);
-        *o++ = R2_MN(NV097_INLINE_ARRAY, k * dw);
-        s = convert(s, k, o);
-        r2gpu_commit(o);
-        count -= k;
-    }
-    if (!joins) endBatch();
 }
 
 // --- display lists ----------------------------------------------------------------------------------
@@ -1481,6 +1559,7 @@ bool drawList(u32 addr, const u8* p, u32 size) {
     if (s_passFresh) choosePlace();
     if (vat != s_vatIndex) s_vatIndex = vat, s_dirty |= kDFormat;
     endBatch();
+    toPass(0);
     if (s_dirty) {
         if (s_wide) {  // (by the list's first draw)
             const u32 n = gxBe16(s + 1);
@@ -1551,11 +1630,21 @@ bool drawList(u32 addr, const u8* p, u32 size) {
     s_drawnTop = std::min(s_drawnTop, s_clipTop);
     s_drawnBottom = std::max(s_drawnBottom, s_clipBottom);
     s_draws += e.draws, s_verts += e.verts;
-    s_batches++;
     s_listStats.calls++;
-    u32* o = r2gpu_reserve(1);
-    *o++ = (s_listPoolPhys + 4 * e.at) | 2;  // call
-    r2gpu_commit(o);
+    for (int pass = 0;;) {
+        s_batches++;
+        u32* o = r2gpu_reserve(1);
+        *o++ = (s_listPoolPhys + 4 * e.at) | 2;  // call
+        r2gpu_commit(o);
+        if (++pass >= s_passes) break;
+        toPass(pass);
+        flushState();
+        if (s_load->id != e.loader) {
+            static bool logged = false;
+            if (!logged) logged = true, logf("gfx", "a later pass has other vertices");
+            break;
+        }
+    }
     return true;
 }
 

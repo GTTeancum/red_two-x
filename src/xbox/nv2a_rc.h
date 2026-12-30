@@ -15,7 +15,14 @@ struct RcKey {
     u16 order[16];   // the stage's half of BP 0x28..: map, coordinate, enable, raster color
     u16 konst[16];   // color selector | alpha selector << 5
     u8 swap[4][4];   // the swap tables' channels
+    u8 part;         // 0: all of it; else what this pass of several draws (Part)
 };
+
+// What does not fit (the ground, with up to seven textures) is drawn more than once, where the setup
+// ends the way the game's landscapes do: PREV = surface * light, and perhaps a fog from a texture
+// over it. Later passes multiply what is there, or blend over it. Any setup with such a fog can have
+// that in a pass of its own, and GX's own fog comes after everything.
+enum Part : u8 { kSurface = 1, kLight = 2, kHaze = 4, kDetail = 8, kMist = 16 };  // kDetail: the surface's last factor goes with the light; kMist: GX's fog
 
 // Where a combiner stage's constant comes from
 enum : u8 {
@@ -40,6 +47,8 @@ struct RcProgram {
         u8 rgb, a;
     } fac[8][2];
     u32 final0, final1;
+    u8 passes;       // of a setup that does not fit: how many draw it (0: it can't be taken apart)
+    u8 parts[4];     // what each does
 };
 
 void rcGenerate(RcProgram& p);

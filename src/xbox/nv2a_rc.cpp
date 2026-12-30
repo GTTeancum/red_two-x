@@ -18,13 +18,14 @@
 #include "nv2a_rc.h"
 
 #include <cstring>
+#include <utility>
 
 #include "../runtime/runtime.h"
 
 namespace rt::nv {
 namespace {
 
-enum : u8 { rZERO = 0, rC0 = 1, rC1 = 2, rFOG = 3, rV0 = 4, rV1 = 5, rT0 = 8, rR0 = 12, rR1 = 13 };
+enum : u8 { rZERO = 0, rC0 = 1, rC1 = 2, rFOG = 3, rV0 = 4, rV1 = 5, rT0 = 8, rT1 = 9, rT2 = 10, rT3 = 11, rR0 = 12, rR1 = 13 };
 enum : u8 { mID = 0x00, mINV = 0x20, mEXP = 0x40, mHALF = 0x80, mHALFNEG = 0xA0, mSIGNED = 0xC0, mNEG = 0xE0, kAlpha = 0x10 };
 constexpr u8 kOne = mINV, kHalf = mHALFNEG, kMinusOne = mEXP, kMinusHalf = mHALF;
 
@@ -142,8 +143,99 @@ struct Words {
 };
 constexpr u32 kAlphaNothing = 0xFFF0;  // alpha inputs all zero, to PREV
 
+// The stages of k that a part of it needs; false: k is not made that way
+bool slice(const RcKey& k, u32 part, RcKey& out) {
+    int m = k.stages - 1;
+    const auto plain = [](const Words& w) { return !w.bias && !w.sub && !w.scale && !w.dest; };
+    const Words last(k.color[m], false);
+    const bool haze = plain(last) && last.a == 0 && last.b == 14 && last.c == 8 && last.d == 15;
+    if (haze) m--;
+    if (part & kHaze && !haze) return false;
+    out = k;
+    out.part = 0;
+    if (part != kMist) out.fog = 0;
+    const auto take = [&](int to, int from) {
+        out.color[to] = k.color[from], out.alpha[to] = k.alpha[from], out.order[to] = k.order[from], out.konst[to] = k.konst[from];
+    };
+    const auto rest = [&](int n) {
+        out.stages = u8(n);
+        for (int s = n; s < 16; s++) out.color[s] = out.alpha[s] = 0, out.order[s] = out.konst[s] = 0;
+        return true;
+    };
+    if (part == kMist) {  // (generate() does the rest)
+        out.color[0] = 0x08FFFF, out.alpha[0] = 0x08FFF0, out.order[0] = 0x380;
+        return rest(1);
+    }
+    if (part == kHaze) {  // the haze's color, its alpha the texture
+        take(0, k.stages - 1);
+        out.color[0] = 0x08FFFE;
+        out.alpha[0] = (k.alpha[k.stages - 1] & 0xF) | 0x08FFC0;
+        out.intensity |= u8(1u << (k.order[k.stages - 1] & 7));
+        return rest(1);
+    }
+    if (part == (kSurface | kLight)) return m >= 0 && rest(m + 1);
+    if (m < 1) return false;
+    const Words w(k.color[m], false);
+    if (!plain(w) || w.a != 15 || w.d != 15 || !(w.b == 0 || w.c == 0)) return false;
+    u8 surface = w.b ? w.b : w.c;
+    if (surface != 2 && surface != 4 && surface != 6) return false;
+    {
+        // backwards from the register: what it is made of
+        bool need[2][4] = {}, keep[16] = {};
+        int from = m - 1, factor = -1;
+        u8 by = 0;
+        if (part & kDetail) {  // surface = something * by
+            for (factor = m - 1; factor >= 0 && Words(k.color[factor], false).dest != surface / 2;) factor--;
+            if (factor < 1) return false;
+            const Words d(k.color[factor], false);
+            if (d.bias || d.sub || d.scale || d.a != 15 || d.d != 15) return false;
+            by = d.b == surface ? d.c : d.c == surface ? d.b : 15;
+            if (by != 8 && by != 2 && by != 4 && by != 6) return false;
+        }
+        if (part & kSurface) {
+            need[0][surface / 2] = true;
+            if (factor >= 0) from = factor - 1;
+        } else {
+            need[0][0] = true;
+            if (by && by != 8) {
+                // (still what it was at the end?)
+                for (int s = factor; s < m; s++)
+                    if (Words(k.color[s], false).dest == by / 2) return false;
+                need[0][by / 2] = true;
+            }
+        }
+        for (int s = from; s >= 0; s--) {
+            const Words c(k.color[s], false), a(k.alpha[s], true);
+            const bool color = need[0][c.dest], alpha = need[1][a.dest];
+            if (!color && !alpha) continue;
+            keep[s] = true;
+            if (color) need[0][c.dest] = false;
+            if (alpha) need[1][a.dest] = false;
+            if (color)
+                for (const u8 x : {c.a, c.b, c.c, c.d})
+                    if (x < 8) need[x & 1][x >> 1] = true;
+            if (alpha)
+                for (const u8 x : {a.a, a.b, a.c, a.d})
+                    if (x < 4) need[1][x] = true;
+        }
+        int n = 0;
+        for (int s = 0; s < m; s++)
+            if (keep[s]) take(n++, s);
+        if (!n) return false;
+        if (by && !(part & kSurface)) {
+            take(n, by == 8 ? factor : m);
+            if (by != 8) out.order[n] = 0x380;
+            out.color[n] = 0x08F00F | (u32(by) << 4);
+            out.alpha[n++] = 0x08FFC0;  // (alpha stays)
+        }
+        return rest(n);
+    }
+}
+
 void generate(RcProgram& p, bool moveConstants) {
-    const RcKey& k = p.key;
+    RcKey sliced;
+    if (p.key.part) slice(p.key, p.key.part, sliced);
+    const RcKey& k = p.key.part ? sliced : p.key;
     p.count = 0;
     p.units = 0;
     p.ras1 = p.approximate = false;
@@ -208,9 +300,32 @@ void generate(RcProgram& p, bool moveConstants) {
         }
         unitOf[s] = u8(u);
     }
-    for (int t = p.units; t < 4; t++) g.freeRegs[g.freeCount++] = u8(rT0 + t);
-    if (!p.ras1) g.freeRegs[g.freeCount++] = rV1;
-    g.freeRegs[g.freeCount++] = rR1;
+    // The registers free from stage s on: those no later stage reads any more, a texture's and the
+    // second color's included
+    const auto findFree = [&](int s) {
+        u32 taken = 1u << rR0 | 1u << rV0;
+        for (int i = s; i < k.stages; i++) {
+            const Words c(colorWord[i], false), a(alphaWord[i], true);
+            for (const u8 x : {c.a, c.b, c.c, c.d}) {
+                if ((x == 8 || x == 9) && unitOf[i] != 0xFF) taken |= 1u << (rT0 + unitOf[i]);
+                if ((x == 10 || x == 11) && ((k.order[i] >> 7) & 7) == 1) taken |= 1u << rV1;
+            }
+            for (const u8 x : {a.a, a.b, a.c, a.d}) {
+                if (x == 4 && unitOf[i] != 0xFF) taken |= 1u << (rT0 + unitOf[i]);
+                if (x == 5 && ((k.order[i] >> 7) & 7) == 1) taken |= 1u << rV1;
+            }
+        }
+        for (int r = 0; r < 4; r++) {
+            const bool reads[2] = {live(s, r, false), live(s, r, true)};
+            if (r && !reads[0] && !reads[1]) g.home[r] = 0;
+            if (g.home[r]) taken |= 1u << g.home[r];
+            for (int al = 0; al < 2; al++)
+                if (reads[al] && g.val[al][r].kind == Arg::Reg) taken |= 1u << g.val[al][r].reg;
+        }
+        g.freeCount = 0;
+        for (const u8 r : {rT0, rT1, rT2, rT3, rV1, rR1})
+            if (!(taken >> r & 1)) g.freeRegs[g.freeCount++] = r;
+    };
 
     // the inputs of stage s
     const auto tex = [&](int s, bool alpha) {
@@ -291,10 +406,13 @@ void generate(RcProgram& p, bool moveConstants) {
 
     int lastReg = 0;
     for (int s = 0; s < k.stages; s++) {
+        findFree(s);
         // emboss: this stage and the next
         if (s + 1 < k.stages) {
             const Words c0(colorWord[s], false), c1(colorWord[s + 1], false);
-            const bool noAlpha = (alphaWord[s] & 0xFFF0) == kAlphaNothing && (alphaWord[s + 1] & 0xFFF0) == kAlphaNothing;
+            // (their alpha is zero, or PREV's as it was)
+            const auto idle = [&](u32 w) { return (w & 0xFFF0) == kAlphaNothing || (w & 0xC3FFF0) == 0xFF80; };
+            const bool noAlpha = idle(alphaWord[s]) && idle(alphaWord[s + 1]);
             if (noAlpha && !c0.clamp && !c0.sub && !c0.bias && !c0.scale && c0.a == 15 && c0.b != 15 && c0.c != 15 && c0.d != 15 && c1.sub && !c1.bias &&
                 c1.a == 15 && c1.b != 15 && c1.c != 15 && c1.d == 2 * c0.dest && c1.b != c1.d && c1.c != c1.d &&
                 (c1.dest == c0.dest || !live(s + 2, c0.dest, false)) && g.freeCount) {
@@ -315,8 +433,8 @@ void generate(RcProgram& p, bool moveConstants) {
                     g.emitNothing(true);
                     p.count++;
                     g.val[0][c1.dest] = inRegister(g.homeOf(c1.dest), false, !c1.clamp);
-                    g.val[1][Words(alphaWord[s], true).dest] = Arg{};
-                    g.val[1][Words(alphaWord[s + 1], true).dest] = Arg{};
+                    for (const u32 w : {alphaWord[s], alphaWord[s + 1]})
+                        if ((w & 0xFFF0) == kAlphaNothing) g.val[1][Words(w, true).dest] = Arg{};
                     lastReg = c1.dest;
                     s++;
                     continue;
@@ -392,6 +510,8 @@ void generate(RcProgram& p, bool moveConstants) {
                 if (a.kind != Arg::Zero && c.kind != Arg::One) t[terms++] = {a, c, plus, mINV};
                 if (b.kind != Arg::Zero && c.kind != Arg::Zero) t[terms++] = {b, c, plus, mID};
             }
+            for (int i = 0; i < terms; i++)  // 1 x is x 1: perhaps no more than a move
+                if (t[i].x.kind == Arg::One && t[i].my == mID) std::swap(t[i].x, t[i].y);
             const int blend = terms;
             if (d.kind != Arg::Zero) t[terms++] = {d, Arg{Arg::One}, u8(d.sign ? mSIGNED : mID), mID};
             if (w.bias == 1) t[terms++] = {Arg{Arg::Half}, Arg{Arg::One}, mID, mID};
@@ -502,6 +622,7 @@ void generate(RcProgram& p, bool moveConstants) {
     if (k.fog) p.final0 = (u32(rFOG | kAlpha) << 24) | (u32(fromC) << 16) | (u32(rFOG) << 8);
     else p.final0 = fromC;
     p.final1 = (u32(fromA) << 8) | 0x80;
+    if (p.key.part == kMist) p.final0 = rFOG, p.final1 = (u32(rFOG | kAlpha) << 8) | 0x80;  // (alpha: what is left of what is there)
 }
 
 }  // namespace
@@ -509,6 +630,34 @@ void generate(RcProgram& p, bool moveConstants) {
 void rcGenerate(RcProgram& p) {
     generate(p, true);
     if (p.approximate) generate(p, false);  // (constants read where they are can be too many for a stage)
+    p.passes = 0;
+    if (!p.approximate || p.key.part) return;
+    memset(p.parts, 0, sizeof p.parts);
+    static const u8 ways[][4] = {{kSurface | kLight, kHaze}, {kSurface, kLight}, {kSurface | kDetail, kLight | kDetail},
+                                 {kSurface, kLight, kHaze}, {kSurface | kDetail, kLight | kDetail, kHaze}};
+    Words last(p.key.color[p.key.stages - 1], false);
+    const bool haze = last.a == 0 && last.b == 14;
+    static RcProgram t;
+    for (const auto& way : ways) {
+        int n = 0;
+        bool fits = (way[1] == kHaze || way[2] == kHaze) == haze;
+        for (; fits && n < 3 && way[n]; n++) {
+            RcKey k;
+            memset(&t, 0, sizeof t);
+            t.key = p.key;
+            t.key.part = way[n];
+            fits = slice(p.key, way[n], k);
+            if (!fits) break;
+            generate(t, true);
+            if (t.approximate) generate(t, false);
+            fits = !t.approximate;
+        }
+        if (!fits) continue;
+        memcpy(p.parts, way, 3);
+        if (p.key.fog) p.parts[n++] = kMist;
+        p.passes = u8(n);
+        return;
+    }
 }
 
 }  // namespace rt::nv
