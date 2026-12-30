@@ -15,6 +15,7 @@ struct Tex {
     u8 bytesPerPixel = 0;   // copy targets
     bool linear = false;    // texel coordinates instead of 0..1
     bool scaled = false;    // su / sv are not 1
+    u32 hole = 0;           // DXT1: what its transparent texels show on the GameCube, their mean (RGB); 0: it has none
     float su = 1.f, sv = 1.f;  // a GX coordinate of 1 in this texture's units
 };
 
@@ -23,6 +24,9 @@ bool texInit(u32 poolBytes);
 // palette register, the number of levels. nullptr if there is none in memory.
 const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels);
 void texTlutLoad(u32 tmem, u32 addr, u32 entries);  // BP 0x65
+// Whether the CMPR texture at an image3 register's address has a Tex::hole, and how often that changed
+bool texHoled(u32 image3);
+extern u32 g_texHoleGen;
 void texFrameEnd(u32 fence);       // everything used since the last call is behind this mark
 void texInvalidate();              // BP 0x66: the game says textures in memory changed
 

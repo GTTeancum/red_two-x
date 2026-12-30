@@ -33,6 +33,7 @@ extern u32 g_mem1Phys;
 }
 
 namespace rt::nv {
+extern u32 g_texHoleGen;
 namespace {
 
 constexpr u32 kGranule = 512;
@@ -422,6 +423,119 @@ void dxtLevel(const u8* src, u32 w, u32 h, u32 W, u32 H, u8* dst) {
     }
 }
 
+// Transparent texels: DXT1 has them black, on the GameCube they have the mean of the block's two
+// colors. The combiners put the texture's mean of those in (nv2a_rc.cpp).
+struct Holed {
+    u32 addr = 0, color = 0;
+};
+Holed s_holed[64];
+u32 s_holedNext = 0, s_holedFilter[32];
+u32 holedHash(u32 a) { return (a >> 5 ^ a >> 12 ^ a >> 19) & 1023; }
+
+u32 holeColor(const u8* s, u32 blocks, bool gx) {  // of a level; gx: before the conversion
+    u32 r = 0, g = 0, b = 0, n = 0, looked = 0;
+    const u32 step = blocks > 4096 ? 3 : 1;
+    for (u32 i = 0; i < blocks; i += step) {
+        const u8* q = s + 8 * i;
+        looked += 16;
+        const u32 c0 = gx ? be16(q) : q[0] | q[1] << 8, c1 = gx ? be16(q + 2) : q[2] | q[3] << 8;
+        if (c0 > c1) continue;
+        const u32 v = *reinterpret_cast<const u32*>(q + 4), h = v & (v >> 1) & 0x55555555u;
+        if (!h) continue;
+        const u32 k = u32(__builtin_popcount(h));
+        n += k;
+        r += k * ((c0 >> 11) + (c1 >> 11)), g += k * (((c0 >> 5) & 63) + ((c1 >> 5) & 63)), b += k * ((c0 & 31) + (c1 & 31));
+    }
+    if (n * 512 < looked) return 0;  // (a texel in 500: not worth a combiner stage)
+    r = r * 255 / 62 / n, g = g * 255 / 126 / n, b = b * 255 / 62 / n;
+    return r + g + b < 24 ? 0 : (r << 16) | (g << 8) | b;
+}
+
+void noteHoles(u32 addr, u32 color) {
+    Holed* at = nullptr;
+    for (Holed& h : s_holed)
+        if (h.addr == addr) at = &h;
+    if (at ? (at->color != 0) == (color != 0) : !color) {
+        if (at) at->color = color;
+        return;
+    }
+    if (!at) at = &s_holed[s_holedNext++ & 63];
+    *at = {addr, color};
+    g_texHoleGen++;
+    memset(s_holedFilter, 0, sizeof s_holedFilter);
+    for (const Holed& h : s_holed)
+        if (h.color) s_holedFilter[holedHash(h.addr) >> 5] |= 1u << (holedHash(h.addr) & 31);
+}
+
+// RGBA8 to DXT5, a quarter of the size: what the game has in RGBA8 is the glow of suns and clouds
+// of 256 x 256 texels, smooth ones with a smooth alpha.
+void dxt5Block(const u32* px, u32* out) {
+    u32 a0 = 0, a1 = 255;
+    for (int i = 0; i < 16; i++) a0 = std::max(a0, px[i] >> 24), a1 = std::min(a1, px[i] >> 24);
+    u64 ai = 0;
+    if (a0 > a1) {
+        const u32 range = a0 - a1;
+        for (int i = 0; i < 16; i++) {
+            const u32 d = ((a0 - (px[i] >> 24)) * 14 + range) / (2 * range);  // 0..7 from a0 down
+            ai |= u64(d == 0 ? 0 : d == 7 ? 1 : d + 1) << (3 * i);
+        }
+    }
+    out[0] = a0 | a1 << 8 | u32(ai) << 16;
+    out[1] = u32(ai >> 16);
+    // the colors' line: from the mean, along the greatest covariance; what cannot be seen counts little
+    s32 mean[3] = {}, total = 0;
+    for (int i = 0; i < 16; i++) {
+        const s32 w = s32(px[i] >> 27) + 1;
+        total += w;
+        for (int c = 0; c < 3; c++) mean[c] += w * s32((px[i] >> (8 * c)) & 255);
+    }
+    float cov[6] = {}, m[3];
+    for (int c = 0; c < 3; c++) m[c] = float(mean[c]) / float(total);
+    for (int i = 0; i < 16; i++) {
+        const float w = float((px[i] >> 27) + 1), d0 = float(px[i] & 255) - m[0], d1 = float((px[i] >> 8) & 255) - m[1], d2 = float((px[i] >> 16) & 255) - m[2];
+        cov[0] += w * d0 * d0, cov[1] += w * d0 * d1, cov[2] += w * d0 * d2, cov[3] += w * d1 * d1, cov[4] += w * d1 * d2, cov[5] += w * d2 * d2;
+    }
+    float v[3] = {1.f, 1.f, 1.f};
+    for (int n = 0; n < 4; n++) {
+        const float x = v[0] * cov[0] + v[1] * cov[1] + v[2] * cov[2], y = v[0] * cov[1] + v[1] * cov[3] + v[2] * cov[4], z = v[0] * cov[2] + v[1] * cov[4] + v[2] * cov[5];
+        const float l = std::max({x < 0 ? -x : x, y < 0 ? -y : y, z < 0 ? -z : z});
+        if (l < 1e-3f) break;
+        v[0] = x / l, v[1] = y / l, v[2] = z / l;
+    }
+    const float vv = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    float t[16], lo = 1e9f, hi = -1e9f;
+    for (int i = 0; i < 16; i++) {
+        t[i] = ((float(px[i] & 255) - m[0]) * v[0] + (float((px[i] >> 8) & 255) - m[1]) * v[1] + (float((px[i] >> 16) & 255) - m[2]) * v[2]) / vv;
+        if (px[i] >> 27) lo = std::min(lo, t[i]), hi = std::max(hi, t[i]);
+    }
+    if (hi < lo) lo = hi = 0.f;
+    const auto end = [&](float at) {
+        u32 q[3];
+        for (int c = 0; c < 3; c++) {
+            const float x = std::clamp(m[c] + at * v[c], 0.f, 255.f);
+            q[c] = u32(x * (c == 1 ? 63.f : 31.f) / 255.f + 0.5f);
+        }
+        return q[2] << 11 | q[1] << 5 | q[0];
+    };
+    out[2] = end(hi) | end(lo) << 16;
+    u32 idx = 0;
+    if (hi > lo)
+        for (int i = 0; i < 16; i++) {
+            static const u8 kIndex[4] = {0, 2, 3, 1};
+            idx |= u32(kIndex[std::clamp(s32((hi - t[i]) * 3.f / (hi - lo) + 0.5f), 0, 3)]) << (2 * i);
+        }
+    out[3] = idx;
+}
+void dxt5Level(const u8* src, u32 w, u32 h, u32* dst) {  // sides of at least 4
+    for (u32 t = 0; t < w * h / 16; t++, src += 64, dst += 4) {
+        u32 px[16];
+        alignas(8) u32 out[4];
+        for (int i = 0; i < 16; i++) px[i] = u32(src[2 * i]) << 24 | u32(src[2 * i + 1]) << 16 | u32(src[2 * i + 32]) << 8 | src[2 * i + 33];
+        dxt5Block(px, out);
+        memcpy(dst, out, 16);
+    }
+}
+
 // --- palettes -----------------------------------------------------------------------------------
 void convertPalette(const u8* s, u32 entries, u32 fmt, u32* out) {
     for (u32 i = 0; i < entries; i++, s += 2) {
@@ -685,10 +799,21 @@ const Tex* inPlace(u32 addr, u32 fmt, u32 image0, u32 w, u32 h, u32 levels) {
     n.tex.levels = u8(f.levels);
     n.tex.format = formatReg(0x0C, w, h, f.levels, false);
     n.tex.rect = (w << 16) | h;
+    if (fmt == 14) n.tex.hole = holeColor(mem + f.shift, w * h / 16, false);
+    noteHoles(addr, n.tex.hole);
     return &n.tex;
 }
 
 }  // namespace
+
+u32 g_texHoleGen = 0;
+bool texHoled(u32 image3) {
+    const u32 a = (image3 & 0x1FFFFF) << 5, h = holedHash(a);
+    if (!(s_holedFilter[h >> 5] >> (h & 31) & 1)) return false;
+    for (const Holed& e : s_holed)
+        if (e.addr == a) return e.color != 0;
+    return false;
+}
 
 bool texInit(u32 poolBytes) {
     s_pool = static_cast<u8*>(MmAllocateContiguousMemoryEx(poolBytes, 0, 0x03FFAFFF, 0, PAGE_READWRITE | PAGE_WRITECOMBINE));
@@ -815,7 +940,10 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
         else c = c5A3_4444, color = linear ? 0x1D : 0x04;
         break;
     }
-    case 6: c = c8888, color = linear ? 0x12 : 0x06, bpp = 4; break;
+    case 6:
+        c = c8888, color = linear ? 0x12 : 0x06, bpp = 4;
+        if (!linear && w >= 64 && h >= 64 && levels == 1) color = 0x0F;
+        break;
     case 8: case 9: case 10:
         if (expand) c = cPal32, color = linear ? 0x12 : 0x06, bpp = 4;
         else c = fmt == 8 ? cC4 : cC8, color = 0x0B, bpp = 1;
@@ -835,6 +963,8 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
     } else if (linear) {
         pitch = (w * bpp + 63) & ~63u;
         need = pitch * h;
+    } else if (color == 0x0F) {
+        need = w * h;
     } else {
         for (u32 l = 0, lw = w, lh = h; l < levels; l++) need += lw * lh * bpp, lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2);
     }
@@ -860,6 +990,8 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
             d += std::max(1u, LW / 4) * std::max(1u, LH / 4) * 8;
             lw = std::max(1u, lw / 2), lh = std::max(1u, lh / 2), LW = std::max(1u, LW / 2), LH = std::max(1u, LH / 2);
         }
+    } else if (color == 0x0F) {
+        dxt5Level(src, w, h, reinterpret_cast<u32*>(dst));
     } else if (linear) {
         if (bpp == 1) linearLevel<u8>(c, fmt, src, w, h, dst, pitch);
         else if (bpp == 2) linearLevel<u16>(c, fmt, src, w, h, dst, pitch);
@@ -893,6 +1025,7 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
     x.format = formatReg(color, W, H, levels, linear);
     x.pitchReg = pitch << 16;
     x.rect = (w << 16) | h;
+    if (fmt == 14) x.hole = holeColor(src, ((w + 7) & ~7u) * ((h + 7) & ~7u) / 16, true), noteHoles(addr, x.hole);
     if (linear) x.su = float(w), x.sv = float(h), x.scaled = true;
     else if (W != w || H != h) x.su = float(w) / float(W), x.sv = float(h) / float(H), x.scaled = true;
     if (pal && !expand) x.palette = paletteFor(*t, tlutFmt, fmt == 8 ? 32 : 256);

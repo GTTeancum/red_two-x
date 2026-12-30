@@ -628,6 +628,7 @@ void selectPrograms() {
                 const u32 m = k.order[i] & 7;
                 if (bits(s_bp[(m < 4 ? 0x88 : 0xA4) + m], 20, 4) < 2) k.intensity |= u8(1u << m);
                 if (isDepthCopy(s_bp[(m < 4 ? 0x94 : 0xB0) + m])) k.depthMaps |= u8(1u << m);
+                if (bits(s_bp[(m < 4 ? 0x88 : 0xA4) + m], 20, 4) == 14 && texHoled(s_bp[(m < 4 ? 0x94 : 0xB0) + m])) k.holes |= u8(1u << m);
             }
             k.konst[i] = u16(bits(s_bp[0xF6 + i / 2], i & 1 ? 14 : 4, 10));
         }
@@ -775,6 +776,7 @@ void selectPrograms() {
 }
 
 Tex s_boundCopy[4];
+u32 s_hole[4];  // the units' Tex::hole
 
 // The textures of the units, and what of them the vertex program has to know
 void bindTextures(VpKey& k) {
@@ -794,6 +796,7 @@ void bindTextures(VpKey& k) {
             continue;
         }
         s_boundCopy[u] = *t;
+        if (t->hole && t->hole != s_hole[u]) s_hole[u] = t->hole, s_dirty |= kDTevConst;
         k.unit[u].scaled = t->scaled || (k.unit[u].type == 4);
         static const u8 wrapOf[4] = {3, 1, 2, 3};
         u32 ws = wrapOf[mode0 & 3], wt = wrapOf[(mode0 >> 2) & 3];
@@ -1021,6 +1024,7 @@ void flushState() {
         // (value + 1) / 2 of a value in -1..1
         const auto half = [](u32 v, int at) { return u32((std::clamp(s32(v << (21 - at)) >> 21, -255, 255) + 256) >> 1); };
         const auto rgbOf = [&](u32 f) -> u32 {
+            if (f >= kFacHole) return s_hole[f - kFacHole];
             if (f >= kFacSigned) {
                 const u32* c = s_tevReg[f - kFacSigned];
                 return (half(c[0], 0) << 16) | (half(c[1], 12) << 8) | half(c[1], 0);
@@ -1149,7 +1153,9 @@ void flushState() {
         p = put(p, NV097_SET_POINT_SIZE, std::max(4u, u32(float(bits(v, 8, 8)) * (8.f / 6.f) * s_scaleY)));
         r2gpu_commit(p);
     }
-    s_dirty = 0;
+    static u32 holeGen = 0;  // (a texture just converted: the next draw's combiners know about it)
+    s_dirty = holeGen != g_texHoleGen ? kDTev : 0;
+    holeGen = g_texHoleGen;
 }
 
 void toPass(int i) {
@@ -2002,8 +2008,8 @@ void bp(u32 raw) {
         break;
     case 0x8: case 0x9: case 0xA: case 0xB:
         s_dirty |= kDTex;
-        if (((reg & 0xDC) == 0x88) && (bits(was, 20, 4) < 2) != (bits(v, 20, 4) < 2)) s_dirty |= kDTev;
-        if (((reg & 0xDC) == 0x94) && isDepthCopy(was) != isDepthCopy(v)) s_dirty |= kDTev;
+        if (((reg & 0xDC) == 0x88) && bits(was, 20, 4) != bits(v, 20, 4)) s_dirty |= kDTev;
+        if (((reg & 0xDC) == 0x94) && (isDepthCopy(was) != isDepthCopy(v) || texHoled(was) != texHoled(v))) s_dirty |= kDTev;
         break;
     case 0xC: case 0xD: s_dirty |= kDTev; break;
     case 0xE:

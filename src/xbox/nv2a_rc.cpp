@@ -102,7 +102,7 @@ struct Gen {
         case Arg::Fac: {
             const bool alpha = a.facA != 0;
             const u8 src = alpha ? a.facA : a.facRgb, r = factor(s, src, alpha);
-            if (src >= kFacSigned) map = mEXP;
+            if (src >= kFacSigned && src < kFacHole) map = mEXP;
             return u8(r | (alpha ? kAlpha : 0) | map);
         }
         }
@@ -368,6 +368,28 @@ void generate(RcProgram& p, bool moveConstants) {
         }
         unitOf[s] = u8(u);
     }
+    // a transparent texel of a CMPR texture has a color on the GameCube, the mean of its block's two;
+    // DXT1 makes it black. The ships' textures keep in the alpha how much a texel shines: their dull
+    // spots and lines would be black. They get the texture's mean of such colors.
+    for (int u = 0; u < p.units; u++) {
+        if (!(p.holes >> p.unit[u].map & 1) || p.unit[u].shadow) continue;
+        bool read = false;
+        for (int s = 0; s < k.stages; s++) {
+            const Words c(colorWord[s], false);
+            if (unitOf[s] == u)
+                for (const u8 x : {c.a, c.b, c.c, c.d}) read |= x == 8;
+        }
+        if (!read || !g.room(1)) continue;
+        Half h;
+        h.x[0].kind = h.x[2].kind = Arg::Reg;
+        h.x[0].reg = h.x[2].reg = u8(rT0 + u), h.x[2].alpha = true;
+        h.x[1].kind = Arg::One, h.map[2] = mINV;
+        h.x[3].kind = Arg::Fac, h.x[3].facRgb = u8(kFacHole + u);
+        g.emit(h, false, 0, u8(rT0 + u));
+        g.emitNothing(true);
+        p.count++;
+    }
+
     // The registers free from stage s on: those no later stage reads any more, a texture's and the
     // second color's included
     const auto findFree = [&](int s) {
@@ -696,13 +718,19 @@ void generate(RcProgram& p, bool moveConstants) {
 
 }  // namespace
 
-void rcGenerate(RcProgram& p) {
+namespace {
+bool whole(RcProgram& p, u8 holes) {
+    p.holes = holes;
     generate(p, true);
     if (p.approximate) generate(p, false);  // (constants read where they are can be too many for a stage)
+    return !p.approximate;
+}
+
+// how a setup that does not fit can be drawn in several passes
+void split(RcProgram& p, u8 holes) {
     p.passes = 0;
     p.masks = p.cuts = p.stacks = false;
     memset(p.parts, 0, sizeof p.parts);
-    if (!p.approximate || p.key.part) return;
     static const u8 ways[][4] = {{kSurface | kLight, kHaze}, {kSurface, kLight}, {kSurface | kDetail, kLight | kDetail},
                                  {kSurface, kLight, kHaze}, {kSurface | kDetail, kLight | kDetail, kHaze},
                                  {kBase, kGlow}, {kBase, kGlow, kHaze}};
@@ -715,9 +743,7 @@ void rcGenerate(RcProgram& p) {
         t.key = p.key;
         t.key.part = part;
         if (!slice(p.key, part, k)) return false;
-        generate(t, true);
-        if (t.approximate) generate(t, false);
-        return !t.approximate;
+        return whole(t, holes);
     };
     if (fitsAs(kUnder) && fitsAs(kOver)) {
         p.stacks = true;
@@ -742,6 +768,25 @@ void rcGenerate(RcProgram& p) {
         p.passes = u8(n);
         return;
     }
+}
+}  // namespace
+
+void rcGenerate(RcProgram& p) {
+    const u8 holes = p.key.holes;
+    p.passes = 0;
+    p.masks = p.cuts = p.stacks = false;
+    memset(p.parts, 0, sizeof p.parts);
+    if (whole(p, holes)) return;
+    if (p.key.part) {
+        if (holes) whole(p, 0);
+        return;
+    }
+    // (the color of transparent texels costs a stage: worth another pass, but not doing without the rest)
+    if (holes) {
+        split(p, holes);
+        if (whole(p, 0) || p.passes || p.stacks) return;
+    }
+    split(p, 0);
 }
 
 }  // namespace rt::nv
