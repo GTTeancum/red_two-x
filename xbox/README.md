@@ -4,9 +4,9 @@ A port of Red Two (Star Wars: Rogue Squadron II - Rogue Leader) to the original 
 [nxdk](https://github.com/XboxDev/nxdk). The target is a stock console: 733 MHz Pentium III and
 64 MB of RAM, no upgrades.
 
-**Status: work in progress.** The game boots in XEMU: its own OS, threads, disc reads, the
-sound DSP and the GX command stream run, and the title scene draws. Speed, controllers and
-sound output are being worked on (see "State" below).
+**Status: work in progress, not yet tried on a real console.** In XEMU the game runs from the logos
+through the menus into its missions, with sound and a controller. Death Star Attack looks right;
+the ground on some planets does not yet (see "State" below).
 
 As with the PC port, nothing of the game is included. You need your own disc image of Rogue
 Leader (USA, `GSWE64`, revision 0) as `.iso`, `.gcm` or `.ciso`: the build recompiles the game's
@@ -34,16 +34,20 @@ Put `default.xbe` in a folder on the hard disk (or burn it) with your disc image
 The picture follows the dashboard's video settings: 480i, or 480p with component cables and
 480p allowed; 4:3, or 16:9 when the dashboard's widescreen setting is on.
 
+`E:\RedTwo\red_two.log` tells how a run went (the run before it: `red_two_last.log`): every five
+seconds the frames' times on the processor and the graphics chip, free memory and where the
+processor's cycles go, and after a crash or a hang what the program was doing.
+
 For XEMU, set the system memory to 64 MB. `--serial` builds also write the log to XEMU's serial
 port: add `-device lpc47m157 -serial file:serial.log` to XEMU's command line.
 
 ## How it fits in 64 MB
 
-- The game's code, recompiled from PowerPC, is 23.8 MB of x86 as the PC port builds it. On the
-  Xbox every guest memory access that is not certainly MEM1 is a call (`gen.h`, `R2_XBOX`), and
-  that code is 8.7 MB.
-- MEM1 (24 MB), a 1 MiB heap extension and the port's own memory are one block; the recompiled
-  code reaches it through a biased base pointer, as on the PC (`memory_xbox.cpp`).
+- The guest's memory is mapped with the processor's own page tables at a fixed distance from the
+  GameCube's addresses, in 4 MiB pages where it can be, so the recompiled code loads and stores
+  directly. Hardware registers are left unmapped: the fault handler does those (`memory_xbox.cpp`).
+- That code is built for size, without the register saves and return addresses nobody reads: the
+  whole program is about 7 MB.
 - ARAM (16 MB on the GameCube) is allocated on demand in 64 KiB pieces as the game writes it:
   about 12 MB at the title screen. The disc cache is 512 KiB (32 MiB on the PC), and each fiber
   stack is 64 KiB (about 6 KiB is used).
@@ -55,7 +59,9 @@ port: add `-device lpc47m157 -serial file:serial.log` to XEMU's command line.
 | Part | |
 | --- | --- |
 | Boot, threads, VM paging, disc, memory card | working in XEMU |
-| Rendering (GX on the NV2A) | the title scene draws in XEMU; texture memory and missing effects in progress |
-| Controllers | driver written (nxdk's USB stack), untested |
-| Sound (MusyX DSP emulation, AC97 output) | DSP runs; output in progress |
-| 720p | after the renderer, memory permitting |
+| Rendering (GX on the NV2A) | logos, menus, hangar, Death Star Attack and Ison Corridor draw well; surfaces with more than four textures (the ground on Tatooine and Hoth) and bump mapping are missing |
+| Controllers | working in XEMU through its emulated USB controller; rumble untested |
+| Sound (MusyX DSP emulation, AC97 output) | working in XEMU |
+| Video modes | 480i and 480p, 4:3 and 16:9 (a wider view) |
+| Speed | about 30 frames a second estimated in Death Star Attack; the GameCube's own rate is the goal |
+| 720p | set aside for now |
