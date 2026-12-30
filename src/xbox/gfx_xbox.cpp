@@ -792,6 +792,7 @@ void bindTextures(VpKey& k) {
         if (!t) {
             s_boundCopy[u] = Tex{};
             p = put(p, NV097_SET_TEXTURE_CONTROL0 + at, 0);
+            p = put(p, NV097_SET_TEXTURE_FORMAT + at, 0x0001062A);  // (two dimensions all the same: the stage still reads it, and XEMU stops at none)
             r2gpu_commit(p);
             continue;
         }
