@@ -234,7 +234,7 @@ int s_rcCount = 0;
 RcProgram* s_rc = nullptr;
 // A setup that needs more than one pass (nv2a_rc.h) has its geometry drawn once a pass
 int s_pass = 0, s_passes = 1;
-u8 s_part = 0;           // what this pass does (0: everything)
+u16 s_part = 0;          // what this pass does (0: everything)
 u16 s_setupCoords = 0;   // the texture coordinates of all passes
 
 #ifdef R2_XBOX_SERIAL
@@ -594,9 +594,12 @@ void choosePlace() {
 
 // Whether what is drawn just replaces what is there: then it can be done in several passes
 bool drawsPlain() {
-    const u32 b = s_bp[0x41], ac = s_bp[0xF3], f0 = bits(ac, 16, 3), f1 = bits(ac, 19, 3), op = bits(ac, 22, 2);
-    const bool passes = op == 0 ? f0 == 7 && f1 == 7 : op == 1 && (f0 == 7 || f1 == 7);
-    return (b & 0x80B) == 8 && passes && !(s_sizer.vcdLo & 0x1FE);
+    return (s_bp[0x41] & 0x80B) == 8 && !(s_sizer.vcdLo & 0x1FE);
+}
+// Whether the alpha test can leave something out
+bool drawsCut() {
+    const u32 ac = s_bp[0xF3], f0 = bits(ac, 16, 3), f1 = bits(ac, 19, 3), op = bits(ac, 22, 2);
+    return !(op == 0 ? f0 == 7 && f1 == 7 : op == 1 && (f0 == 7 || f1 == 7));
 }
 
 // Whether it is blended by its alpha over what is there: that can go through the back buffer's own alpha
@@ -609,8 +612,8 @@ bool drawsByAlpha() {
 void selectPrograms() {
     // the combiners first: they say which textures and coordinates are used
     static RcKey k;
-    static u8 parts[4];
-    static bool masks;
+    static u16 parts[4];
+    static bool masks, cuts, unfit;
     static int splits = 0;
     if (s_dirty & (kDTev | kDFog)) {
         memset(&k, 0, sizeof k);
@@ -633,17 +636,26 @@ void selectPrograms() {
             k.swap[t][0] = rg & 3, k.swap[t][1] = (rg >> 2) & 3, k.swap[t][2] = ba & 3, k.swap[t][3] = (ba >> 2) & 3;
         }
         const RcProgram* r = findRc(k);
-        splits = r->passes, masks = r->masks;
+        splits = r->passes, masks = r->masks, cuts = r->cuts, unfit = r->approximate;
         memcpy(parts, r->parts, sizeof parts);
         s_setupCoords = 0;
         for (u32 i = 0; i < k.stages; i++)
             if (k.order[i] & 0x40) s_setupCoords |= u16(1u << (k.order[i] >> 3 & 7));
     }
     if (s_dirty & (kDTev | kDFog | kDPixel | kDFormat | kDPass)) {
-        const bool plain = splits && drawsPlain(), masked = masks && !plain && drawsByAlpha();
-        const int passes = plain ? splits : masked ? 2 : 1;
-        if (splits && !plain && !masked) { static u32 seen[64]; static int n; const u32 h = s_bp[0x41] ^ s_bp[0xF3] * 7 ^ s_bp[0x40] << 24 ^ s_sizer.vcdLo * 77 ^ k.stages << 27; int i = 0; while (i < n && seen[i] != h) i++; if (i == n && n < 64) seen[n++] = h, logf("gfx", "not plain: blend %06X alpha %06X z %06X vcd %X stages %u fog %u way %u %u %u", s_bp[0x41], s_bp[0xF3], s_bp[0x40], s_sizer.vcdLo, k.stages, k.fog, parts[0], parts[1], parts[2]); }//DBG
-        const u8 part = plain ? parts[s_pass] : masked ? (s_pass ? kPaint : kMask) : 0;
+        const bool cut = drawsCut(), plain = splits && (!cut || cuts) && drawsPlain(), masked = masks && !plain && drawsByAlpha();
+        const int passes = plain ? splits : masked ? splits + 1 : 1;
+        if (kLogSetups && unfit && !plain && !masked) {  // drawn with something left out
+            static u32 seen[64];
+            static int n = 0;
+            const u32 h = s_bp[0x41] ^ s_bp[0xF3] * 7 ^ s_bp[0x40] << 24 ^ s_sizer.vcdLo * 77 ^ k.stages << 27;
+            int i = 0;
+            while (i < n && seen[i] != h) i++;
+            if (i == n && n < 64)
+                seen[n++] = h, logf("gfx", "not taken apart: blend %06X alpha %06X z %06X vcd %X stages %u color %06X.. fog %u, ways %d %u %u %u, masks %d cuts %d", s_bp[0x41], s_bp[0xF3], s_bp[0x40],
+                                    s_sizer.vcdLo, k.stages, k.color[0], k.fog, splits, parts[0], parts[1], parts[2], masks, cuts);
+        }
+        const u16 part = plain ? u16(parts[s_pass] | (cut && !s_pass ? kCut : 0)) : masked ? (s_pass ? parts[s_pass - 1] : u16(kMask)) : 0;
         if (part != s_part || passes != s_passes) s_dirty |= kDPixel | kDFormat;
         s_part = part, s_passes = passes;
         k.part = part;
@@ -697,7 +709,7 @@ void selectPrograms() {
         k.colors = L.colors;
         k.numChans = u8(std::min(2u, s_xr[0x09].u & 7));
         k.numUnits = s_rc->units;
-        k.fog = s_rc->key.fog && (!s_part || s_part == kMist);
+        k.fog = s_rc->fog;
         bool lit = false;
         for (u32 i = 0; i < k.numChans; i++) {
             k.chan[i] = u16(s_xr[0x0E + i].u & 0x7FFF);
@@ -1041,9 +1053,9 @@ void flushState() {
         u32* p = r2gpu_reserve(48);
         // depth
         const u32 z = s_bp[0x40];
-        const bool zOn = z & 1, over = s_pass && s_part != kPaint;  // over: a later pass on the first one's surface
+        const bool zOn = z & 1, byAlpha = s_part == kMask || (s_bp[0x41] & 1), over = s_pass && !(byAlpha && s_pass == 1);  // over: a later pass on the first one's surface
         p = put(p, NV097_SET_DEPTH_TEST_ENABLE, zOn);
-        p = put(p, NV097_SET_DEPTH_FUNC, over ? 0x202 : 0x200 + bits(z, 1, 3));
+        p = put(p, NV097_SET_DEPTH_FUNC, over && (!byAlpha || z & 0x10) ? 0x202 : 0x200 + bits(z, 1, 3));
         p = put(p, NV097_SET_DEPTH_MASK, zOn && (z & 0x10) && !over && s_part != kMask);
         // blending
         const u32 b = s_bp[0x41];
@@ -1066,7 +1078,7 @@ void flushState() {
         if (over) {  // over what the first pass left: times this one, or mixed with it
             if (s_part == kHaze) sf = 0x302, df = 0x303;
             else if (s_part == kMist) sf = 0x303, df = 0x302;
-            else if (s_part == kGlow) sf = df = 1;
+            else if (s_part == kGlow) sf = byAlpha && sf != 1 ? sf + 2 : 1, df = 1;
             else sf = 0x306, df = 0;
         }
         p = put(p, NV097_SET_BLEND_ENABLE, blend || subtract);
@@ -1088,7 +1100,7 @@ void flushState() {
         if (op == 0 ? f0 == 7 : f0 == 0) f0 = f1, r0 = r1;
         else if (op == 1 && f1 == 7) f0 = 7;
         else if (op == 0 && f1 == 0) f0 = 0;
-        p = put(p, NV097_SET_ALPHA_TEST_ENABLE, f0 != 7);
+        p = put(p, NV097_SET_ALPHA_TEST_ENABLE, f0 != 7 && !s_pass);
         *p++ = R2_M(NV097_SET_ALPHA_FUNC, 2);
         *p++ = 0x200 + f0;
         *p++ = r0;

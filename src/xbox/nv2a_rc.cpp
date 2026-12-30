@@ -156,7 +156,9 @@ bool slice(const RcKey& k, u32 part, RcKey& out) {
         out.alpha[k.stages - 1] = 0x08FFF0;
         return true;
     }
-    if (part != kMist) out.fog = 0;
+    const bool cut = part & kCut;
+    part &= ~kCut;
+    if (part != kMist && !((part == kBase || part == kGlow) && !haze)) out.fog = 0;
     if (part == kMask) {
         out.color[k.stages - 1] = 0x08FFFF;
         return true;
@@ -185,7 +187,7 @@ bool slice(const RcKey& k, u32 part, RcKey& out) {
     if (m < 1) return false;
     const Words w(k.color[m], false);
     const bool sum = part & (kBase | kGlow);
-    if (sum ? !plain(w) || w.a != 15 || w.d != 0 : !plain(w) || w.a != 15 || w.d != 15 || !(w.b == 0 || w.c == 0)) return false;
+    if (sum ? !plain(w) || w.d != 0 : !plain(w) || w.a != 15 || w.d != 15 || !(w.b == 0 || w.c == 0)) return false;
     u8 surface = w.b ? w.b : w.c;
     if (!sum && surface != 2 && surface != 4 && surface != 6) return false;
     {
@@ -204,7 +206,7 @@ bool slice(const RcKey& k, u32 part, RcKey& out) {
         if (part == kBase) {
             need[0][0] = true;
         } else if (part == kGlow) {
-            for (const u8 x : {w.b, w.c})
+            for (const u8 x : {w.a, w.b, w.c})
                 if (x < 8) need[x & 1][x >> 1] = true;
         } else if (part & kSurface) {
             need[0][surface / 2] = true;
@@ -218,11 +220,17 @@ bool slice(const RcKey& k, u32 part, RcKey& out) {
                 need[0][by / 2] = true;
             }
         }
-        for (int s = from; s >= 0; s--) {
+        bool finalAlpha = cut;  // (still to be found)
+        RcKey w2 = k;
+        for (int s = cut ? m : from; s >= 0; s--) {
             const Words c(k.color[s], false), a(k.alpha[s], true);
-            const bool color = need[0][c.dest], alpha = need[1][a.dest];
+            const bool color = s <= from && need[0][c.dest], alpha = need[1][a.dest] || (finalAlpha && !a.dest);
             if (!color && !alpha) continue;
+            if (alpha && !a.dest) finalAlpha = false;
             keep[s] = true;
+            // (nobody reads the other one, but for a color past what this part takes: that stays as it is)
+            if (!color) w2.color[s] = 0x08FFF0 | (u32(c.dest) << 22) | (s > from ? c.dest * 2u : 15u);
+            if (!alpha) w2.alpha[s] = (k.alpha[s] & 0xF) | 0x08FFF0 | (u32(a.dest) << 22);
             if (color) need[0][c.dest] = false;
             if (alpha) need[1][a.dest] = false;
             if (color)
@@ -233,10 +241,15 @@ bool slice(const RcKey& k, u32 part, RcKey& out) {
                     if (x < 4) need[1][x] = true;
         }
         int n = 0;
-        for (int s = 0; s < m; s++)
-            if (keep[s]) take(n++, s);
+        for (int s = 0; s <= m; s++)
+            if (keep[s]) out.color[n] = w2.color[s], out.alpha[n] = w2.alpha[s], out.order[n] = k.order[s], out.konst[n++] = k.konst[s];
+        if (cut) {
+            if (n > 15) return false;
+            out.color[n] = 0x08FFF0 | (part == kBase ? 0 : surface), out.alpha[n] = 0x08FF80, out.order[n] = 0x380, out.konst[n] = 0;
+            return rest(n + 1);
+        }
         if (!n && part != kGlow) return false;
-        if (part == kGlow) take(n, m), out.color[n++] |= 15, out.alpha[n - 1] = 0x08FFC0;
+        if (part == kGlow) take(n, m), out.color[n++] |= 15, out.alpha[n - 1] = 0x08FFF0;
         // (the highlights do without the relief of the light: raster + map - the map a little further on)
         for (int s = 0; part == kGlow && s + 1 < n; s++) {
             const Words c(out.color[s], false), d(out.color[s + 1], false);
@@ -248,7 +261,7 @@ bool slice(const RcKey& k, u32 part, RcKey& out) {
             take(n, by == 8 ? factor : m);
             if (by != 8) out.order[n] = 0x380;
             out.color[n] = 0x08F00F | (u32(by) << 4);
-            out.alpha[n++] = 0x08FFC0;  // (alpha stays)
+            out.alpha[n++] = 0x08FFF0;
         }
         return rest(n);
     }
@@ -648,7 +661,8 @@ void generate(RcProgram& p, bool moveConstants) {
         }
     }
     // final combiner: A B + (1 - A) C + D, alpha from G
-    if (k.fog) p.final0 = (u32(rFOG | kAlpha) << 24) | (u32(fromC) << 16) | (u32(rFOG) << 8);
+    p.fog = k.fog;
+    if (k.fog) p.final0 = (u32(rFOG | kAlpha) << 24) | (u32(fromC) << 16) | (u32(p.key.part == kGlow ? rZERO : rFOG) << 8);
     else p.final0 = fromC;
     p.final1 = (u32(fromA) << 8) | 0x80;
     if (p.key.part == kMist) p.final0 = rFOG, p.final1 = (u32(rFOG | kAlpha) << 8) | 0x80;  // (alpha: what is left of what is there)
@@ -660,16 +674,16 @@ void rcGenerate(RcProgram& p) {
     generate(p, true);
     if (p.approximate) generate(p, false);  // (constants read where they are can be too many for a stage)
     p.passes = 0;
-    if (!p.approximate || p.key.part) return;
+    p.masks = p.cuts = false;
     memset(p.parts, 0, sizeof p.parts);
-    p.masks = false;
+    if (!p.approximate || p.key.part) return;
     static const u8 ways[][4] = {{kSurface | kLight, kHaze}, {kSurface, kLight}, {kSurface | kDetail, kLight | kDetail},
                                  {kSurface, kLight, kHaze}, {kSurface | kDetail, kLight | kDetail, kHaze},
                                  {kBase, kGlow}, {kBase, kGlow, kHaze}};
     Words last(p.key.color[p.key.stages - 1], false);
     const bool haze = last.a == 0 && last.b == 14;
     static RcProgram t;
-    const auto fitsAs = [&](u8 part) {
+    const auto fitsAs = [&](u16 part) {
         RcKey k;
         memset(&t, 0, sizeof t);
         t.key = p.key;
@@ -690,8 +704,11 @@ void rcGenerate(RcProgram& p) {
         bool fits = (way[1] == kHaze || way[2] == kHaze) == haze;
         for (; fits && n < 3 && way[n]; n++) fits = fitsAs(way[n]);
         if (!fits) continue;
-        memcpy(p.parts, way, 3);
-        if (p.key.fog) p.parts[n++] = kMist;
+        for (int i = 0; i < 3; i++) p.parts[i] = way[i];
+        p.cuts = fitsAs(way[0] | kCut);
+        const bool sum = way[1] == kGlow && !haze;
+        if (sum) p.masks = fitsAs(kMask);
+        if (p.key.fog && !sum) p.parts[n++] = kMist;
         p.passes = u8(n);
         return;
     }
