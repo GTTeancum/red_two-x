@@ -74,7 +74,10 @@ bool memInit();
 inline bool isMem1(u32 a) { return (a >= 0x80000000u && a < 0x80000000u + kMem1Mapped) || (a >= 0xC0000000u && a < 0xC0000000u + kMem1Mapped); }
 // Physical address (as DMA engines see it) -> host pointer into MEM1, or nullptr.
 u8* physPtr(u32 phys, u32 len);
-#if R2_FASTMEM
+#ifdef R2_XBOX
+void xboxMapVm(u32 idx, const u8* host, bool writable);  // a page of the VM region: a frame of MEM1
+void xboxUnmapVm(u32 idx, u32 count);
+#elif R2_FASTMEM
 int mem1Fd();  // the memfd MEM1 is mapped from (vm.cpp maps its pages into the VM region)
 #endif
 

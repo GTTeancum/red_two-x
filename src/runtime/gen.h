@@ -21,7 +21,7 @@
 namespace rt {
 
 // --- addresses --------------------------------------------------------------------------------
-#if R2_FASTMEM
+#if R2_FASTMEM && !defined(R2_XBOX)
 R2_AI u64 EA(u32 r, s32 d) { return u64(r) + u64(s64(d)); }
 #else
 R2_AI u64 EA(u32 r, s32 d) { return u32(r + u32(d)); }
@@ -71,7 +71,20 @@ R2_AI void stD64(u8* m, u64 ea, u64 v) {
 u64 ldSlow(u32 a, int size);
 void stSlow(u32 a, u64 v, int size);
 
-#if R2_FASTMEM
+#ifdef R2_XBOX
+// Original Xbox (i386, 64 MB): a load or a store is one instruction with a constant displacement
+// (g_base); only the DOL's own code, which reaches registers through pointers, calls.
+#define R2_XCALL __attribute__((regparm(3), noinline))
+#define R2_MEM(n, T)                                                              \
+    R2_XCALL T ldX##n(u32 ea);                                                    \
+    R2_XCALL void stX##n(u32 ea, T v);                                            \
+    R2_AI T ldA##n(const u8* m, u64 ea) { return ldD##n(m, ea); }                 \
+    R2_AI T ldV##n(const u8* m, u64 ea) { return ldD##n(m, ea); }                 \
+    R2_AI void stA##n(u8* m, u64 ea, T v) { stD##n(m, ea, v); }                   \
+    R2_AI void stV##n(u8* m, u64 ea, T v) { stD##n(m, ea, v); }                   \
+    R2_AI T ldC##n(const u8*, u64 ea) { return ldX##n(u32(ea)); }                 \
+    R2_AI void stC##n(u8*, u64 ea, T v) { stX##n(u32(ea), v); }
+#elif R2_FASTMEM
 #define R2_MEM(n, T)                                                              \
     R2_AI T ldA##n(const u8* m, u64 ea) { return ldD##n(m, ea); }                 \
     R2_AI T ldV##n(const u8* m, u64 ea) { return ldD##n(m, ea); }                 \
@@ -85,20 +98,6 @@ void stSlow(u32 a, u64 v, int size);
         if (isIo(u32(ea))) [[unlikely]] return stSlow(u32(ea), v, n / 8);         \
         stD##n(m, ea, v);                                                         \
     }
-#elif defined(R2_XBOX)
-// Original Xbox (i386, 64 MB): every access the emitter cannot prove to be MEM1 is a call, its
-// address in a register (regparm), so the 23 MB of inlined checks shrink to a few bytes each.
-// MEM1 itself stays inline: m is biased so that m + ea lands in the host's MEM1 (memory.cpp).
-#define R2_XCALL __attribute__((regparm(3), noinline))
-#define R2_MEM(n, T)                                                              \
-    R2_XCALL T ldX##n(u32 ea);                                                    \
-    R2_XCALL void stX##n(u32 ea, T v);                                            \
-    R2_AI T ldA##n(const u8*, u64 ea) { return ldX##n(u32(ea)); }                 \
-    R2_AI T ldV##n(const u8*, u64 ea) { return ldX##n(u32(ea)); }                 \
-    R2_AI T ldC##n(const u8*, u64 ea) { return ldX##n(u32(ea)); }                 \
-    R2_AI void stA##n(u8*, u64 ea, T v) { stX##n(u32(ea), v); }                   \
-    R2_AI void stV##n(u8*, u64 ea, T v) { stX##n(u32(ea), v); }                   \
-    R2_AI void stC##n(u8*, u64 ea, T v) { stX##n(u32(ea), v); }
 #else
 // (an access that crosses a page goes the slow way: its halves may be in different frames)
 #define R2_MEM(n, T)                                                              \

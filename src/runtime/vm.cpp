@@ -158,17 +158,25 @@ u8 s_mapped[kVmLen >> 12];
 u32 s_mappedCount = 0;
 
 void mapPage(u32 idx, const u8* host, bool writable) {
+#ifdef R2_XBOX
+    xboxMapVm(idx, host, writable);
+#else
     void* at = g_base + kVmStart + (u64(idx) << 12);
     if (mmap(at, 0x1000, PROT_READ | (writable ? PROT_WRITE : 0), MAP_SHARED | MAP_FIXED, mem1Fd(), off_t(host - (g_base + 0x80000000u))) ==
         MAP_FAILED)
         fatal("cannot map VM page %08X", kVmStart + (idx << 12));
+#endif
     if (!s_mapped[idx]) s_mappedCount++;
     s_mapped[idx] = writable ? 2 : 1;
 }
 void unmapPages(u32 idx, u32 count) {
+#ifdef R2_XBOX
+    xboxUnmapVm(idx, count);
+#else
     if (mmap(g_base + kVmStart + (u64(idx) << 12), u64(count) << 12, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) ==
         MAP_FAILED)
         fatal("cannot unmap VM page %08X", kVmStart + (idx << 12));
+#endif
 }
 #endif
 }  // namespace

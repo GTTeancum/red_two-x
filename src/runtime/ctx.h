@@ -20,7 +20,11 @@
 // Guest memory mapped directly where the recompiled code reads it, VM pages included (vm.cpp):
 // Linux on x86-64, where a 4 KiB page of MEM1 can be mapped anywhere at any time. Windows maps
 // sections in 64 KiB steps and macOS has 16 KiB pages: there the VM region keeps a software TLB.
-#if defined(__linux__) && defined(__x86_64__) && !defined(__ANDROID__) && !defined(R2_NO_FASTMEM)
+// So does the original Xbox, where the program runs in kernel mode and writes the page tables itself
+// (memory_xbox.cpp): there the guest's address space lies at a fixed place, a constant in the code.
+#if defined(R2_XBOX)
+#define R2_FASTMEM 1
+#elif defined(__linux__) && defined(__x86_64__) && !defined(__ANDROID__) && !defined(R2_NO_FASTMEM)
 #define R2_FASTMEM 1
 #else
 #define R2_FASTMEM 0
@@ -37,7 +41,12 @@ using s16 = int16_t;
 using s32 = int32_t;
 using s64 = int64_t;
 
+#ifdef R2_XBOX
+constexpr u32 kXboxGuest = 0xB0000000u;  // guest address + this (mod 2^32): MEM1 at 0x30000000, the VM region at 0x2E000000
+#define g_base (reinterpret_cast<::rt::u8*>(::rt::kXboxGuest))
+#else
 extern u8* g_base;
+#endif
 extern volatile u32 g_irqPending;  // nonzero when an interrupt/event wants service
 extern bool g_watch;               // R2_WATCH: report guest stores to an address range
 void watchStore(u32 a, u32 v, int size);
@@ -95,10 +104,7 @@ u32 rdSplit(u32 a, int n);   // VM access crossing a page: byte by byte
 void wrSplit(u32 a, u32 v, int n);
 
 #ifdef R2_XBOX
-// Original Xbox: g_base is biased so that g_base + a is MEM1, its extension and the port's
-// memory for a cached address (one block from 0x80000000); the uncached mirror and the locked
-// cache are translated, anything else reads a scratch page (memory.cpp).
-extern u8* g_lockedCache;
+// Original Xbox: MEM1, its extension and the port's memory are one block at guest 0x80000000
 inline u8* hp(u32 a) {
     if (a - 0x80000000u < kXboxLinear) [[likely]] return g_base + a;
     return hpOther(a);

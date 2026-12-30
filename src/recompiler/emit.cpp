@@ -25,6 +25,7 @@ using flow::NK;
 using flow::Node;
 using flow::RegSet;
 
+extern bool g_directMem1Only;  // main.cpp
 namespace {
 
 std::string fmt(const char* f, ...) {
@@ -95,7 +96,8 @@ struct Text {
         switch (n.cls) {
         case Addr::Direct: return 'D';
         case Addr::Vm: return 'V';
-        default: return n.pc >= 0x80000000u ? 'C' : 'A';
+        // (the sound driver, MusyX, does not touch registers itself: its mixing loops are hot)
+        default: return n.pc >= 0x80000000u && !(g_directMem1Only && n.pc >= 0x80010000u && n.pc < 0x8002A000u) ? 'C' : 'A';
         }
     }
     bool io() const { return n.cls == Addr::Io || n.cls == Addr::Pipe; }

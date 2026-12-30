@@ -20,9 +20,9 @@ SRCS := $(addprefix $(SRC)/runtime/,$(addsuffix .cpp,$(RUNTIME))) \
         $(sort $(wildcard $(GEN)/GSWE64/*.cpp)) $(GEN)/regions.cpp
 
 R2_DEFS := -DR2_XBOX=1 -DR2_NO_FASTMEM=1 -DR2_NO_ZSTD=1 -D_CRT_SECURE_NO_WARNINGS -DNOMINMAX $(R2_EXTRA_DEFS)
-# -fbuiltin: memcpy and friends inline again (nxdk turns builtins off); -fno-strict-overflow: guest
+# -fhosted -fbuiltin: memcpy and friends inline again (nxdk turns builtins off); -fno-strict-overflow: guest
 # memory is reached through a biased pointer that wraps (memory_xbox.cpp)
-CXXFLAGS += -std=c++20 -O2 -fbuiltin -fno-strict-overflow -fno-strict-aliasing -fno-math-errno -ffp-contract=off \
+CXXFLAGS += -std=c++20 -O2 -fhosted -fbuiltin -fno-strict-overflow -fno-strict-aliasing -fno-math-errno -ffp-contract=off \
             -Wno-unused-label -Wno-unused-variable -Wno-unused-but-set-variable -Wno-invalid-noreturn \
             -I$(SRC)/runtime -I$(SRC)/xbox -I$(GEN)/GSWE64 $(R2_DEFS)
 
