@@ -21,6 +21,7 @@ u32 crFieldBits(u32 f) { return 0xFu << (4 * f); }
 // CR bit n of the architecture (0 = cr0's LT) is bit n of RegSet::c
 
 const RegSet kAbiArgs{0x000037FEu & ~(1u << 11), 0x000001FEu, 0, 1u << 6, 0};  // r1-r10, r12, r13; f1-f8; cr1 EQ (varargs)
+const RegSet kBases{(1u << 1) | (1u << 2) | (1u << 13), 0, 0, 0, 0};
 const RegSet kAbiRets{(1u << 3) | (1u << 4), 1u << 1, 0, 0, 0};                // r3, r4, f1
 
 // --- abstract values ------------------------------------------------------------------------
@@ -951,11 +952,19 @@ Live Program::callUse(const FuncInfo& fi, const Node& n) const {
     // The callee-saved registers are in the Ctx before every call: a compiled callee only saves them on
     // its stack, so its results do not depend on them - but code that reads uninitialized stack memory
     // (the game has some) then finds the leftovers it finds on the console. (~2% of the speed.)
-    Live l{kSaved, {}};
+    // The original Xbox has 8 registers and little cache: there only the stack and the small data's
+    // bases go to the Ctx, and the rest for hand-written callees, hooks and jumps into other functions.
+    // (What a thread's context holds of them does not matter: they are in the C++ functions' frames,
+    // and each thread has a stack for those.)
+    Live l{g_directMem1Only ? kBases : kSaved, {}};
     if ((n.k == NK::Call || n.k == NK::Tail) && !n.saveCtx) {
         auto it = funcs_.find(n.target);
         if (it != funcs_.end()) {
             const FuncInfo& t = it->second;
+            if (g_directMem1Only) {
+                if (t.hooked) l.s = kSaved;
+                else if (t.odd || n.k == NK::Tail) l.s |= t.savedUse & kSaved;
+            }
             (fi.careful ? l.s : l.w) |= t.in;
             l.w |= t.inWeak;
             return l;
@@ -1165,6 +1174,7 @@ void Program::run() {
     for (auto& [e, fi] : funcs_) {
         RegSet reads;
         const RegSet own = ownFailures(fi, reads);
+        fi.odd = own.any();
         if (!own.any() && !reads.any()) continue;
         auto nm = cfg_.names.find(e);
         char b[240];

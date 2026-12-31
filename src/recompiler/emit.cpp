@@ -729,7 +729,7 @@ void Emitter::function(const Function& f, std::string& o, const std::string& nam
     // A callee-saved register is a local here, and its place in the Ctx stays as the caller left it
     // unless something called needs it there: saving it on the guest's stack and getting it back
     // does nothing then (Xbox build, as above).
-    const RegSet kept = fi.savedFlush | fi.savedClob | fi.savedUse;
+    const RegSet kept = fi.savedFlush | fi.savedClob;
     const auto idle = [&](const Node& n) {
         if (n.k != NK::Op) return false;
         if (n.lrOnly && noLr) return true;

@@ -28,7 +28,8 @@ CXXFLAGS += -std=c++20 -O2 -fhosted -fbuiltin -fno-strict-overflow -fno-strict-a
 
 # The game's code for size: the Pentium III's 16 KiB of code cache and 128 KiB behind it are what it
 # waits for most (tools: p3cache in the port's notes).
-$(GEN)/GSWE64/%.obj: CXXFLAGS += -Os -ffunction-sections
+# (no vectors made of single floats: they are put together in memory, and the processor stalls on that)
+$(GEN)/GSWE64/%.obj: CXXFLAGS += -Os -ffunction-sections -fno-slp-vectorize
 
 LDFLAGS += -map:$(CURDIR)/build/main.map
 include $(NXDK_DIR)/Makefile

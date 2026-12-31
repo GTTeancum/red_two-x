@@ -124,6 +124,7 @@ struct FuncInfo {
     int entry = 0;
     bool hooked = false;
     bool full = false;       // has a barrier: every register it touches goes through the Ctx there
+    bool odd = false;        // does not put callee-saved registers back by itself: hand-written
     bool lrUsed = false;     // looks at its return address
     bool careful = false;    // SDK / OS code: unknown addresses may be hardware registers
     RegSet touched;          // registers read or written here
