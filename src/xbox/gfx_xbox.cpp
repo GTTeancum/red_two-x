@@ -2737,7 +2737,7 @@ u32* pieceElements(u32* o, const GroundPiece& g) {
 }
 inline u32 pieceWords(const GroundPiece& g) { return g.squares * (g.squares + 2u) - 1; }
 
-// The units whose texture is a piece's own (map 0), and whether they can do with another offset alone
+// The units whose texture is a piece's own (map 0), and whether another place, format and number of levels is all that is new to them
 struct PieceUnits {
     u32 unit[4], count = 0;
     void find() {
@@ -2748,7 +2748,7 @@ struct PieceUnits {
     bool take(const Tex& t) const {
         for (u32 i = 0; i < count; i++) {
             const Tex& b = s_boundCopy[unit[i]];
-            if (t.format != b.format || t.pitchReg != b.pitchReg || t.rect != b.rect || t.palette != b.palette || t.levels != b.levels || t.hole != b.hole || t.su != b.su || t.sv != b.sv) return false;
+            if (t.pitchReg != b.pitchReg || t.rect != b.rect || t.palette != b.palette || (t.levels > 1) != (b.levels > 1) || t.hole != b.hole || t.su != b.su || t.sv != b.sv) return false;
         }
         return true;
     }
@@ -2853,6 +2853,7 @@ bool groundDraw(GroundPiece* piece, u32 count, int matrix) {
                     if (!(alike && g.offset)) {
                         const Tex* t = texGet(s_bp[0x88], s_bp[0x94], s_bp[0x98], levels);
                         g.offset = t && own.take(*t) ? t->offset : 0;
+                        if (g.offset) g.format = t->format;
                         if (!g.offset) {
                             s_dirty |= kDTex | kDTev;
                             flushState();
@@ -2861,14 +2862,18 @@ bool groundDraw(GroundPiece* piece, u32 count, int matrix) {
                     }
                     bind = g.offset;
                 } else if (!i && own.count && !pass) {
-                    g.offset = s_boundCopy[own.unit[0]].offset;
+                    g.offset = s_boundCopy[own.unit[0]].offset, g.format = s_boundCopy[own.unit[0]].format;
                 }
-                u32* p = reserve(8 + 16 + words + 8);
+                u32* p = reserve(20 + 16 + words + 8);
                 if (bind)
                     for (u32 k = 0; k < own.count; k++) {
                         const u32 u = own.unit[k];
-                        p = put(p, NV097_SET_TEXTURE_OFFSET + 64 * u, g.offset);
-                        s_boundCopy[u].offset = g.offset;
+                        *p++ = R2_M(NV097_SET_TEXTURE_OFFSET + 64 * u, 2);
+                        *p++ = g.offset;
+                        *p++ = g.format;
+                        const u32 levels = g.format >> 16 & 15;
+                        if (levels != s_boundCopy[u].levels) p = put(p, NV097_SET_TEXTURE_CONTROL0 + 64 * u, NV097_SET_TEXTURE_CONTROL0_ENABLE | ((levels - 1) << 8) << 6);
+                        s_boundCopy[u].offset = g.offset, s_boundCopy[u].format = g.format, s_boundCopy[u].levels = u8(levels);
                         s_bound[u].regs[3] = s_bp[0x94];
                     }
                 if (g.row != row || g.column != column) {

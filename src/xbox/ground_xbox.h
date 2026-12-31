@@ -13,7 +13,7 @@ struct GroundVertex {
 };
 struct GroundPiece {  // a square of the map: rows of strips
     u32 image;        // the texture that is its own (BP 0x94), groundDraw with a matrix
-    u32 offset;       // (groundDraw's: where that is)
+    u32 offset, format;  // (groundDraw's: where that is, and what)
     u16 first, stride;
     s16 column, row;
     u16 squares;      // to a side

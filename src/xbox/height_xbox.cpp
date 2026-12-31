@@ -345,7 +345,7 @@ bool groundTiles(Ctx& c, u32 room) {
             }
             u32 image = 0;
             if (own) image = rd32(textures + 32 * rd16(pictures + 4 * u32(t.column + t.row * blocks.columns)) + 12) & 0xFFFFFF;
-            s_pieces[s_pieceCount++] = {image, 0, t.vertex, t.stride, t.column, t.row, u16(cells >> t.level)};
+            s_pieces[s_pieceCount++] = {image, 0, 0, t.vertex, t.stride, t.column, t.row, u16(cells >> t.level)};
             if (s_pieceCount == kPieces) blocks.draw(own ? matrix : -1);
         }
         blocks.draw(own ? matrix : -1);
@@ -381,7 +381,7 @@ void hle_HeightTerrainWater(Ctx& c) {
                     call(c, 0x7FCC0440, terrain, level, u16(vertex), stride, x, row, blocks.frame + 0x20);  // HeightDrawWaterBlock
                     return;
                 }
-                s_pieces[s_pieceCount++] = {0, 0, u16(vertex), u16(stride), s16(x), s16(row), u16(squares)};
+                s_pieces[s_pieceCount++] = {0, 0, 0, u16(vertex), u16(stride), s16(x), s16(row), u16(squares)};
                 if (s_pieceCount == kPieces) blocks.draw(-1);
             };
             s32 vertex = half(runs + 0x50), i = 0;
