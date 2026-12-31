@@ -20,3 +20,6 @@
 7FCA3DC4 DecorationTreeDraw      # (tree, camera)
 7FC09B68 QuadNodeHit             # (node, from, way; radius)
 7FD2F26C LightsChoose            # fn_7FD2F26C (middle; radius) which lights reach a ball
+80055DA0 ThpUnpack512            # fn_80055DA0 (decoder, y, u, v) a movie's picture (thp_xbox.cpp)
+80055E30 ThpUnpack640
+80055EC0 ThpUnpack               # (decoder, y, u, v, width)

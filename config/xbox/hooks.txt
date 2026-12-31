@@ -25,3 +25,7 @@ hle     DecorationTreeHit
 hle     DecorationTreeDraw
 hle     QuadNodeHit
 hle     LightsChoose
+# (thp_xbox.cpp)
+hle     ThpUnpack512
+hle     ThpUnpack640
+hle     ThpUnpack
