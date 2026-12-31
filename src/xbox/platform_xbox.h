@@ -20,19 +20,20 @@ void videoInit();      // sets the mode
 
 void serialInit();                            // the debug log over XEMU's serial port (R2_XBOX_SERIAL builds)
 // The log (diag_xbox.cpp)
-void logOpen();                               // E:\RedTwo\red_two.log
-void logWatch();                              // the game thread starts: watched from now on
+void logOpen();                               // D:\red_two.log (the first thing the program does)
+void logTell();                               // where the log is, or why there is none
+void logWatch(bool game);                     // starts the watching thread; then (game): the game thread starts
 void logWrite(const char* text, size_t len);  // serial, screen while booting, and the log file
 void logAtOnce(bool on);                      // each line on the disk before the program goes on (while booting)
 void logFlush();
 void screenLog(bool on);                      // (until the renderer takes the picture)
 bool screenLogs();
-void step(const char* what, u32 value = 0);   // what the program is about to do, told if it gets stuck (what: a constant)
+void step(const char* what, u32 value = 0);   // what the program is about to do: a line in the log while booting, told if it gets stuck (what: a constant)
 void at(const char* what, u32 value = 0);     // the same for things done many times a frame: only the last is kept
 // The processor's own counters (a real one's: XEMU has none), the waits left out
 void perfIdle(bool over);                     // the game thread starts or ends a wait
 void perfReport(u32 frames, u32 workUs);      // to the log, for the frames since the last report
 std::string dataDir();                        // where the program sits (D:\), for the disc image
-std::string saveDir();                        // the memory card's folder on the hard disk (E:\UDATA\...)
+std::string saveDir();                        // the memory card's folder: E:\UDATA\<title ID>\, or D:\ if there is no writing there
 
 }  // namespace rt::xbox

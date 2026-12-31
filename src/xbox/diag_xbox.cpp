@@ -1,10 +1,12 @@
-// The log of the original Xbox build, made for a console with nobody watching: E:\RedTwo\red_two.log
-// (the run before it: red_two_last.log). Lines go to a buffer; a thread of its own writes them out
+// The log of the original Xbox build, made for a console with nobody watching: D:\red_two.log, D: being
+// the folder the program was started from (the run before it: red_two_last.log). It is the first thing
+// the program does, and it goes on without one where D: cannot be written (a real disc). Lines go to a buffer; a thread of its own writes them out
 // and has the file system put them on the disk twice a second, while booting at once. The same
 // thread watches the frames: when none comes for a while it writes down what the program was doing
 // (step), what the GPU was doing and where the game thread stood.
 #include <windows.h>
 #include <hal/debug.h>
+#include <nxdk/mount.h>
 #include <xboxkrnl/xboxkrnl.h>
 
 #include <atomic>
@@ -25,7 +27,8 @@ namespace xbox {
 namespace {
 
 HANDLE s_file = INVALID_HANDLE_VALUE;
-bool s_serial = false, s_screen = true, s_atOnce = true;
+bool s_serial = false, s_screen = false, s_atOnce = true;
+char s_where[96] = "no log";
 char s_ring[32 * 1024];
 u32 s_in = 0, s_out = 0;  // running counts
 u32 s_lost = 0, s_written = 0;
@@ -79,7 +82,7 @@ void stalled(u32 seconds) {
     char gpu[200];
     r2gpu_state(gpu, sizeof gpu);
     logf("stall", "GPU: %s", gpu);
-    logf("stall", "guest: in %s, called from %08X; stack %08X", describeAddr(curCtx().curFn).c_str(), curCtx().lr, curCtx().r[1]);
+    if (s_gameThread) logf("stall", "guest: in %s, called from %08X; stack %08X", describeAddr(curCtx().curFn).c_str(), curCtx().lr, curCtx().r[1]);
     if (s_gameThread) {  // (it is not running now: its registers are on its stack)
         const u32* sp = static_cast<const u32*>(s_gameThread->KernelStack);
         char text[400];
@@ -90,22 +93,29 @@ void stalled(u32 seconds) {
         }
         logf("stall", "code on the game thread's stack:%s", n ? text : " -");
     }
-    dumpThreads();
+    if (s_gameThread) dumpThreads();
+}
+
+// what the GPU refused since the last look (any thread; two at once may tell one twice)
+void tellErrors() {
+    static u32 told = 0;
+    while (told != r2gpu_errorCount) {
+        if (r2gpu_errorCount - told > 16) told = r2gpu_errorCount - 16;
+        const R2GpuError e = r2gpu_errors[told & 15];
+        told++;
+        if (told < 200) logf("gpu", "refused command %u: source %X, class %X, method %04X, data %08X", told, e.source, e.cls, e.method, e.data);
+    }
 }
 
 DWORD __stdcall diagThread(void*) {
     u64 frames = 0;
-    u32 since = GetTickCount(), errors = 0;
+    u32 since = GetTickCount();
     int told = 0;
     for (;;) {
         Sleep(500);
-        for (; errors != r2gpu_errorCount; errors++) {
-            if (r2gpu_errorCount - errors > 16) errors = r2gpu_errorCount - 16;
-            const R2GpuError& e = r2gpu_errors[errors & 15];
-            if (errors < 200) logf("gpu", "error %u: source %X, class %X, method %04X, data %08X", errors + 1, e.source, e.cls, e.method, e.data);
-        }
+        tellErrors();
         const u32 now = GetTickCount();
-        if (const u64 f = gfx::frames(); f != frames || !f) {
+        if (const u64 f = gfx::frames(); f != frames) {
             if (told) logf("stall", "going on after %u ms", now - since);
             frames = f, since = now, told = 0;
         } else {
@@ -185,8 +195,14 @@ void step(const char* what, u32 value) {
     const u32 t = GetTickCount();
     s_steps[s_stepCount++ % 16] = {what, value, t};
     s_now.what = what, s_now.value = value, s_now.tick = t;
+    if (s_atOnce) logf("step", "%s", what);
 }
-void at(const char* what, u32 value) { s_now.what = what, s_now.value = value, s_now.tick = GetTickCount(); }
+void at(const char* what, u32 value) {
+    s_now.what = what, s_now.value = value, s_now.tick = GetTickCount();
+    if (!s_atOnce) return;
+    tellErrors();
+    if (value < 8 || value % 16 < 2) logf("step", "%s %u", what, value);
+}
 
 // XEMU's Super I/O serial port (-device lpc47m157 -serial file:...): enabled in R2_XBOX_SERIAL
 // builds only (a retail console has no such chip, and the ports would reach nothing there).
@@ -205,14 +221,32 @@ void serialInit() {
 }
 
 void logOpen() {
-    CreateDirectoryA("E:\\RedTwo", nullptr);
-    DeleteFileA("E:\\RedTwo\\red_two_last.log");
-    MoveFileA("E:\\RedTwo\\red_two.log", "E:\\RedTwo\\red_two_last.log");
-    s_file = CreateFileA("E:\\RedTwo\\red_two.log", GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    struct {
+        const char *log, *last;
+    } const kPlaces[] = {{"D:\\red_two.log", "D:\\red_two_last.log"}, {"E:\\red_two.log", "E:\\red_two_last.log"}};
+    DWORD why[2] = {};
+    for (int i = 0; i < 2 && s_file == INVALID_HANDLE_VALUE; i++) {
+        if (i && !nxIsDriveMounted('E')) nxMountDrive('E', "\\Device\\Harddisk0\\Partition1\\");
+        DeleteFileA(kPlaces[i].last);
+        MoveFileA(kPlaces[i].log, kPlaces[i].last);
+        s_file = CreateFileA(kPlaces[i].log, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+        if (s_file == INVALID_HANDLE_VALUE) why[i] = GetLastError();
+        else snprintf(s_where, sizeof s_where, "log: %s%s", kPlaces[i].log, i ? " (D: cannot be written)" : "");
+    }
+    if (s_file == INVALID_HANDLE_VALUE) snprintf(s_where, sizeof s_where, "no log: D: gave error %lu, E: %lu", why[0], why[1]);
+    logf("log", "%s", s_where);
+}
+void logTell() {
+    if (s_file != INVALID_HANDLE_VALUE) return;
+    logf("log", "%s", s_where);
+    Sleep(4000);  // (time to read it on the screen: nothing else tells)
 }
 
-void logWatch() {
-    s_gameThread = KeGetCurrentThread();
+void logWatch(bool game) {
+    if (game) {
+        s_gameThread = KeGetCurrentThread();
+        return;
+    }
     if (HANDLE h = CreateThread(nullptr, 24 * 1024, diagThread, nullptr, 0, nullptr)) {
         SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);  // (it hardly ever runs, but the game may leave no idle time)
         CloseHandle(h);

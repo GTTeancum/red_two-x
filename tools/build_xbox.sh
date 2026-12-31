@@ -73,5 +73,14 @@ fi
 # (the commit shows in the log)
 commit="$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo unknown)$(git -C "$root" diff --quiet HEAD -- src config 2>/dev/null || echo +)"
 rm -f "$xb/build/src/xbox/platform_xbox.obj"
+make -C "$xb" -j"$jobs" R2_EXTRA_DEFS="$defs" R2_COMMIT="$commit" "$xb/build/out/default.xbe"
+# a title ID of its own (every nxdk program has the same one): dashboards and the saves' folder go by it
+python3 - "$xb/build/out/default.xbe" <<'EOP'
+import struct, sys
+with open(sys.argv[1], "r+b") as f:
+    head = f.read(0x178)
+    f.seek(struct.unpack_from("<I", head, 0x118)[0] - struct.unpack_from("<I", head, 0x104)[0] + 8)
+    f.write(struct.pack("<I", 0x524C0002))  # "RL", 2
+EOP
 make -C "$xb" -j"$jobs" R2_EXTRA_DEFS="$defs" R2_COMMIT="$commit"
 echo "built $xb/build/out/default.xbe and $xb/build/out/RedTwo.iso"

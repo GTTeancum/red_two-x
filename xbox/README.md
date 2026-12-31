@@ -4,9 +4,9 @@ A port of Red Two (Star Wars: Rogue Squadron II - Rogue Leader) to the original 
 [nxdk](https://github.com/XboxDev/nxdk). The target is a stock console: 733 MHz Pentium III and
 64 MB of RAM, no upgrades.
 
-**Status: work in progress, not yet tried on a real console.** In XEMU the game runs from the logos
-through the menus into its missions, with sound and a controller. Death Star Attack looks right;
-the ground on some planets does not yet (see "State" below).
+**Status: work in progress.** In XEMU the game runs from the logos through the menus into its
+missions, with sound and a controller. On its first real console it stopped at the legal screen: the
+graphics chip refuses some values that XEMU takes. Those are fixed, and wait for the next try.
 
 As with the PC port, nothing of the game is included. You need your own disc image of Rogue
 Leader (USA, `GSWE64`, revision 0) as `.iso`, `.gcm` or `.ciso`: the build recompiles the game's
@@ -29,13 +29,15 @@ yours alone: never share them.
 ## Running
 
 Put `default.xbe` in a folder on the hard disk (or burn it) with your disc image next to it as
-`GSWE64.iso` or `GSWE64.ciso`. Saves (the memory card) and the log go to `E:\RedTwo\`.
+`GSWE64.iso` or `GSWE64.ciso`. The log goes into the same folder (the program sees it as `D:\`),
+saves (the memory card) to `E:\UDATA\524C0002\`.
 
 The picture follows the dashboard's video settings: 480i, or 480p with component cables and
 480p allowed; 4:3, or 16:9 when the dashboard's widescreen setting is on.
 
-`E:\RedTwo\red_two.log` tells how a run went (the run before it: `red_two_last.log`): every five
-seconds the frames' times on the processor and the graphics chip, free memory and where the
+`red_two.log` next to `default.xbe` tells how a run went (the run before it: `red_two_last.log`): each
+step of the start, written to the disk before the next one begins, commands the graphics chip
+refused, every five seconds the frames' times on the processor and the graphics chip, free memory and where the
 processor's cycles go, and after a crash or a hang what the program was doing.
 
 For XEMU, set the system memory to 64 MB. `--serial` builds also write the log to XEMU's serial

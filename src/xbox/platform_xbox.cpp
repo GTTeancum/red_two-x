@@ -2,7 +2,7 @@
 //
 // The program boots the game the way main.cpp does - disc, release, FST, DOL, threads - with
 // the Xbox's own video setup, log and paths. The disc image (the player's own Rogue Leader, USA,
-// revision 0: .iso, .gcm or .ciso) sits next to default.xbe (D:\), or in E:\RedTwo.
+// revision 0: .iso, .gcm or .ciso) sits next to default.xbe (D:\), where the log goes too.
 #include <hal/debug.h>
 #include <hal/video.h>
 #include <hal/xbox.h>
@@ -72,7 +72,20 @@ void videoInit() {
 }
 
 std::string dataDir() { return "D:\\"; }
-std::string saveDir() { return "E:\\RedTwo\\"; }
+std::string saveDir() {
+    static const std::string dir = [] {
+        if (!nxIsDriveMounted('E')) nxMountDrive('E', "\\Device\\Harddisk0\\Partition1\\");
+        char path[40];
+        snprintf(path, sizeof path, "E:\\UDATA\\%08lX", CURRENT_XBE_HEADER->CertificateHeader->TitleID);
+        CreateDirectoryA("E:\\UDATA", nullptr);
+        CreateDirectoryA(path, nullptr);
+        const DWORD is = GetFileAttributesA(path);
+        const bool there = is != INVALID_FILE_ATTRIBUTES && (is & FILE_ATTRIBUTE_DIRECTORY);
+        logf("disc", "saves go to %s%s", there ? path : "D:", there ? "" : " (no folder on E:)");
+        return std::string(there ? path : "D:") + "\\";
+    }();
+    return dir;
+}
 
 }  // namespace rt::xbox
 
@@ -332,14 +345,13 @@ static u32 bootDisc() {
 
 static std::string findDisc() {
     const char* names[] = {"GSWE64.iso", "GSWE64.ciso", "GSWE64.gcm", "RogueLeader.iso", "RogueLeader.ciso", "game.iso", "game.ciso"};
-    for (const std::string dir : {xbox::dataDir(), xbox::saveDir()})
-        for (const char* n : names) {
-            const std::string p = dir + n;
-            if (FILE* f = fopen(p.c_str(), "rb")) {
-                fclose(f);
-                return p;
-            }
+    for (const char* n : names) {
+        const std::string p = xbox::dataDir() + n;
+        if (FILE* f = fopen(p.c_str(), "rb")) {
+            fclose(f);
+            return p;
         }
+    }
     return "";
 }
 
@@ -359,6 +371,7 @@ void hwInit();
 int main(int argc, char** argv) {
     using namespace rt;
     xbox::serialInit();
+    xbox::logOpen();  // before anything that can go wrong
     // x87 at double precision, rounding to nearest: the PowerPC's doubles (a Pentium III has no
     // SSE2, so double math is x87's; its default extended precision would round differently)
     {
@@ -370,9 +383,6 @@ int main(int argc, char** argv) {
         const unsigned csr = 0x9F80;
         __asm__ volatile("ldmxcsr %0" : : "m"(csr));
     }
-    xbox::videoInit();
-    nxMountDrive('E', "\\Device\\Harddisk0\\Partition1\\");
-    xbox::logOpen();
     eventsInit();
     s_t0Tb = tbNow();
 #ifndef R2_COMMIT
@@ -381,6 +391,12 @@ int main(int argc, char** argv) {
     logf("session", "build " R2_COMMIT "; kernel %u.%u.%u, hardware %02X, GPU %02X, MCP %02X, AV pack %u, encoder settings %08lX", XboxKrnlVersion.Major,
          XboxKrnlVersion.Minor, XboxKrnlVersion.Build, unsigned(XboxHardwareInfo.Flags), XboxHardwareInfo.GpuRevision, XboxHardwareInfo.McpRevision,
          unsigned(XVideoGetEncoderSettings() & 0xFF), XVideoGetEncoderSettings());
+    logf("session", "started as %.*s", int(XeImageFileName->Length), XeImageFileName->Buffer);
+    xbox::step("setting the video mode");
+    xbox::videoInit();
+    xbox::screenLog(true);
+    xbox::logTell();
+    xbox::logWatch(false);
     {
         const xbox::Video& v = xbox::video();
         MM_STATISTICS ms;
@@ -424,7 +440,7 @@ int main(int argc, char** argv) {
     c.msr = 0x2032;
     logf("boot", "%u recompiled functions; jumping to %s", g_region->funcCount, describeAddr(entry).c_str());
     xbox::step("the game");
-    xbox::logWatch();
+    xbox::logWatch(true);
     threadsRun(entry);
     return 0;
 }
