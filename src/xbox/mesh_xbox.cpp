@@ -49,6 +49,29 @@ struct Look {  // what the meshes of a call have in common
 
 constexpr u32 kDraw = 0x7FE05C18;  // lbl_7FE05C18, the MeshDraw all use
 
+void descriptors(Ctx& c, u32 f) {  // MeshSetDescriptors
+    call(c, 0x800322F4);
+    if (f & kMatrices) call(c, 0x80031E54, 0, 1);
+    call(c, 0x80031E54, 9, f & kPos16 ? 3 : 2);
+    call(c, 0x80031E54, f & kTangents ? 25 : 10, f & kNormal16 ? 3 : 2);
+    if (f & kColors) call(c, 0x80031E54, 11, f & kColor16 ? 3 : 2);
+    if (f & kTexCoords) call(c, 0x80031E54, 13, f & kTex16 ? 3 : 2);
+}
+void arraysOf(gfx::MeshArrays& arrays, u32 mesh) {  // where a mesh's vertices are
+    const u32 list = get32(mesh + 0x24), format = get8(list) & 7;
+    arrays.addr[0] = get32(mesh + 0x10), arrays.stride[0] = get8(kDraw + format);
+    arrays.addr[1] = get32(mesh + 0x14), arrays.stride[1] = get8(kDraw + 8 + format);
+    arrays.addr[2] = get32(mesh + 0x18), arrays.stride[2] = 4;
+    arrays.addr[3] = get32(mesh + 0x1C), arrays.stride[3] = get8(kDraw + 16 + format);
+}
+// What the game has set goes to the renderer. False: that has to wait its turn, and so has what follows
+bool settle(u32 gx, Ctx& c) {
+    if (get32(gx + 0x4F0)) call(c, 0x800330A4);
+    wr16(gx + 2, 0);
+    gxFlushGatherPipe();
+    return gxDirect();
+}
+
 void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
     const u32 gx = get32(c.r[13] - 21056);
     const bool fog = l.flags & 0x100 && get32(get32(0x80096180)) == 1;
@@ -61,12 +84,7 @@ void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
         if (vertexFlags != f) {
             vertexFlags = f;
             settled = false;
-            call(c, 0x800322F4);
-            if (f & kMatrices) call(c, 0x80031E54, 0, 1);
-            call(c, 0x80031E54, 9, f & kPos16 ? 3 : 2);
-            call(c, 0x80031E54, f & kTangents ? 25 : 10, f & kNormal16 ? 3 : 2);
-            if (f & kColors) call(c, 0x80031E54, 11, f & kColor16 ? 3 : 2);
-            if (f & kTexCoords) call(c, 0x80031E54, 13, f & kTex16 ? 3 : 2);
+            descriptors(c, f);
         }
         const u32 colors = f & kColors ? 1 : 0;
         if (!(l.flags & 8) && (item->alpha != lastAlpha || colors != lastColors)) {  // (kMeshNoMaterial: it is set already)
@@ -80,17 +98,10 @@ void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
         if (!settled) {
             settled = true;
             if (l.boned && get32(gx + 0x80) & 0x3F) call(c, 0x8003785C, 0);  // which matrix (vertices with one of their own do not ask)
-            if (get32(gx + 0x4F0)) call(c, 0x800330A4);
-            wr16(gx + 2, 0);
-            gxFlushGatherPipe();
-            direct = gxDirect();
+            direct = settle(gx, c);
         }
-        // where the vertices are
-        const u32 list = get32(mesh + 0x24), format = get8(list) & 7;
-        arrays.addr[0] = get32(mesh + 0x10), arrays.stride[0] = get8(kDraw + format);
-        arrays.addr[1] = get32(mesh + 0x14), arrays.stride[1] = get8(kDraw + 8 + format);
-        arrays.addr[2] = get32(mesh + 0x18), arrays.stride[2] = 4;
-        arrays.addr[3] = get32(mesh + 0x1C), arrays.stride[3] = get8(kDraw + 16 + format);
+        const u32 list = get32(mesh + 0x24);
+        arraysOf(arrays, mesh);
         direct ? gfx::meshArrays(arrays) : sendArrays(arrays);
         // the matrices
         if (l.boned) {
@@ -466,6 +477,78 @@ void hle_StaticModelBodyDraw(Ctx& c) {
         }
     }
 }
+
+// TilesDraw, TilesDrawFading (detail): decomp/src/Engine/TileQueue.cpp. The ground of the Death Stars, some seven
+// hundred tiles a frame, by material; from one to the next mostly only the place differs.
+static void tilesDraw(Ctx& c, u32 lists, bool fading) {
+    const Frame frame(c);
+    const double detail = c.f[1];
+    const u32 renderer = 0x80096200, count = get32(0x80095DB8), places = get32(0x80095DA0), spheres = get32(0x80095DA4), materials = get32(0x80095DB4);
+    const u32 gx = get32(c.r[13] - 21056);
+    call(c, 0x7FD34A78);
+    putArg(c, 1, detail);
+    call(c, 0x7FD341D0, get32(renderer));
+    u32 vertexFlags = 0xFFFF;
+    bool lit = true;
+    gfx::MeshArrays arrays{};
+    for (u32 i = 0; i < count; i++) {
+        u32 piece = get32(lists + 4 * i);
+        if (!piece) continue;
+        call(c, 0x7FD27B00, materials + 12 * i, fading);
+        const float by = getf(0x80096108);
+        const u32 writesDepth = get8(get32(0x80096208) + 0x4C);
+        u32 test = ~0u, alpha0 = ~0u, alpha1 = ~0u;
+        bool settled = false, direct = false;
+        for (; piece; piece = get32(piece + 0x14)) {
+            const u32 number = get16(piece), sphere = spheres + 16 * number;
+            const float radius = getf(sphere + 12);
+            if (radius > 0.f) {
+                putArg(c, 1, radius);
+                call(c, 0x7FD2F26C, sphere);
+                lit = true, settled = false;
+            } else if (lit) {
+                call(c, 0x7FD2F168);
+                lit = false, settled = false;
+            }
+            const u32 t = fading ? get32(piece + 4) : 3, a0 = fading ? get8(piece + 2) : 255, a1 = get8(piece + 3);
+            if (t != test) call(c, 0x7FD34F20, test = t, writesDepth), settled = false;
+            if (a0 != alpha0) call(c, 0x7FD2CA50, 0, alpha0 = a0), settled = false;
+            if (a1 != alpha1) call(c, 0x7FD2CA50, 1, alpha1 = a1), settled = false;
+            alignas(16) simd::Mtx place, turn;
+            simd::load(place, at(places + 48 * number));
+            simd::done();
+            const float unit = simd::rootEstimate(place.m[0][0] * place.m[0][0] + place.m[1][0] * place.m[1][0] + place.m[2][0] * place.m[2][0]) * (by != 0.f ? by : 1.f);
+            float normals[9];
+            for (u32 r = 0; r < 3; r++) {
+                for (u32 k = 0; k < 3; k++) turn.m[r][k] = normals[3 * r + k] = place.m[r][k];
+                turn.m[r][3] = 0.f;
+            }
+            bool placed = false;
+            for (u32 ref = get32(get32(piece + 0x10) + 8); ref; ref = get32(ref)) {
+                const u32 mesh = get32(ref + 4), f = get16(mesh + 4);
+                if (f != vertexFlags) descriptors(c, vertexFlags = f), settled = false;
+                if (!settled) {
+                    call(c, 0x80037BB4, 0);
+                    direct = settle(gx, c), settled = true;
+                }
+                if (!placed) {
+                    placed = true;
+                    if (direct) gfx::meshRows(0, place.m[0], 12), gfx::meshRows(120, turn.m[0], 12), gfx::meshNormals(0, normals, unit);
+                    else sendRows(0, place.m[0]), sendRows(120, turn.m[0]), sendNormals(normals, 0, unit);
+                }
+                arraysOf(arrays, mesh);
+                const u32 list = get32(mesh + 0x24), size = get32(mesh + 0x28);
+                if (direct) gfx::meshArrays(arrays), gfx::meshList(list, size);
+                else sendArrays(arrays), gp8(0x40), gp32(list), gp32(size);
+            }
+        }
+    }
+    put32(0x8009610C, vertexFlags);
+    putArg(c, 1, 1.);
+    call(c, 0x7FD341D0, get32(renderer));
+}
+void hle_TilesDraw(Ctx& c) { tilesDraw(c, get32(0x80095DA8), false); }
+void hle_TilesDrawFading(Ctx& c) { tilesDraw(c, get32(0x80095DB0), true); }
 
 // GXSendTexSizes: the sizes of textures for the GameCube's coordinates in texels; the renderer here does not ask
 void hle_GXSendTexSizes(Ctx&) {}

@@ -20,6 +20,8 @@ hle     MeshesDraw
 hle     ModelBodyDraw
 hle     GXSendTexSizes
 hle     StaticModelBodyDraw
+hle     TilesDraw
+hle     TilesDrawFading
 # (scene_xbox.cpp)
 hle     DecorationTreeHit
 hle     DecorationTreeDraw
