@@ -1115,7 +1115,8 @@ const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, bool depth, u32 gxForm
     }
     for (u32 i = 0; i < count; i++) {
         Entry& e = s_entries[s_copies[i]];
-        if (e.kind != kCopy || e.gxFormat != gxFormat || e.gxW != gxW || addr <= e.addr || addr >= e.addr + e.bytes) continue;
+        if (e.kind != kCopy || e.gxFormat != gxFormat || e.gxW != gxW || addr < e.addr || addr >= e.addr + e.bytes) continue;
+        if (addr == e.addr && (gxH >= e.gxH || e.lastUse != s_frame)) continue;  // (over the top of one just made: a piece as well)
         if ((addr - e.addr) % tileRow || e.tex.rect >> 16 != w) continue;
         row = (addr - e.addr) / tileRow * f.tileH;
         e.lastUse = s_frame, e.tick = ++s_tick;
