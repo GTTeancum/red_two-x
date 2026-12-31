@@ -1380,6 +1380,8 @@ void peWrite(u32 off, u16 v) {
 
 }  // namespace
 
+bool viKnows(u32 addr) { return std::find(s_viFbs.begin(), s_viFbs.end(), addr) != s_viFbs.end(); }
+
 // the perf lines: how late the audio clock's block boundaries came, and blocks it skipped
 std::string aiClockText() {
     const u64 n = s_aiBoundaries.exchange(0), sum = s_aiLateSumUs.exchange(0), mx = s_aiLateMaxUs.exchange(0),

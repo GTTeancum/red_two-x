@@ -1485,6 +1485,25 @@ void toPass(int i) {
 // that differ in nothing else, the first pass goes out at once, and what the later passes need is
 // kept, for all of them together after the last. (Later passes draw only where the depth is equal,
 // so what lies on top stays right.)
+// Kept commands into the ring, whole methods at a time (the ring may end in between, with a jump)
+u32 s_listWordsSent = 0;
+void sendList(const u32* w, u32 count) {
+    s_listWordsSent += count;
+    while (count) {
+        u32 n = count;
+        if (n > 8192)
+            for (n = 0; n < 4096;) n += 1 + (w[n] >> 18 & 0x7FF);
+        u32* p = r2gpu_reserve(n);
+        memcpy(p, w, 4 * n);
+        r2gpu_commit(p + n);
+        w += n, count -= n;
+    }
+}
+struct Commands {
+    const u32* w;
+    u32 count;
+};
+constexpr u32 kRunLists = 64;
 constexpr u32 kRunBits = kDMtx | kDTex | kDTevConst, kRunWords = 6144, kRunDraw = 1536;  // kRunDraw: words of the longest draw taken into a run
 struct RunPass {
     RcProgram* rc;
@@ -1495,6 +1514,11 @@ struct RunPass {
     u32 hole[4];
     u32* words;  // what is kept
     u32 count;
+    struct {
+        u32 at, words;   // a display list's commands come there
+        const u32* cmd;  // (they stay while the frame that draws them lasts)
+    } lists[kRunLists];
+    u32 listCount;
 };
 RunPass s_run[4];
 int s_runPasses = 0;
@@ -1521,9 +1545,16 @@ void runEnd() {
     if (!s_running) return;
     s_running = false;
     for (int i = 1; i < s_runPasses; i++) {
-        u32* p = r2gpu_reserve(s_run[i].count);
-        memcpy(p, s_run[i].words, 4 * s_run[i].count);
-        r2gpu_commit(p + s_run[i].count);
+        const RunPass& r = s_run[i];
+        u32 at = 0;
+        for (u32 k = 0; k <= r.listCount; k++) {
+            const u32 n = (k < r.listCount ? r.lists[k].at : r.count) - at;
+            u32* p = r2gpu_reserve(n);
+            memcpy(p, r.words + at, 4 * n);
+            r2gpu_commit(p + n);
+            at += n;
+            if (k < r.listCount) sendList(r.lists[k].cmd, r.lists[k].words);
+        }
     }
     s_capture = nullptr;
     toRunPass(s_runPasses - 1);  // (what the GPU is left with)
@@ -1558,6 +1589,7 @@ again:
         };
         rows(s_runMtx[0], kCMtx, s_xf, 4), rows(s_runMtx[1], kCMtx + 32, s_xf + 128, 4), rows(s_runNrm, kCNrm, s_xf + 0x400, 3);
         r.count = u32(s_capture - r.words);
+        r.listCount = 0;
         keepRunPass(i);
         good = s_load->id == loader && s_pass == i;
     }
@@ -1593,7 +1625,7 @@ again:
 
 // Adds a draw (the commands for it, the same in every pass) with the state changed since the last
 // one. false: it has to be drawn the other way, the run is over.
-bool runDraw(const u32* words, u32 count, u32 verts) {
+bool runDraw(const u32* words, u32 count, u32 verts, const Commands* list = nullptr) {
     static u32 shared[3 * 96 + 4 * 96], own[4][128];
     u32 sharedCount = 0, ownCount[4] = {};
     const u32 d = s_dirty;
@@ -1642,11 +1674,16 @@ bool runDraw(const u32* words, u32 count, u32 verts) {
         return p + count;
     };
     r2gpu_commit(add(r2gpu_reserve(sharedCount + ownCount[0] + count), 0));
+    if (list) sendList(list->w, list->count);
     for (int i = 0; i < s_runPasses; i++) s_vertWork += verts * s_run[i].vp->length;
     bool full = false;
     for (int i = 1; i < s_runPasses; i++) {
         RunPass& r = s_run[i];
         r.count = u32(add(r.words + r.count, i) - r.words);
+        if (list) {
+            r.lists[r.listCount++] = {r.count, list->count, list->w};
+            full |= r.listCount == kRunLists;
+        }
         full |= r.count > kRunWords - (sizeof shared + sizeof own[0]) / 4 - kRunDraw;
     }
     if (full) runEnd();
@@ -1930,14 +1967,16 @@ u32* putElements(u32* p, u32 nv, u32 count) {
 
 // --- display lists ----------------------------------------------------------------------------------
 // Nearly all of the game's geometry is in display lists of nothing but draws, the same ones frame
-// after frame. Each is converted once into a piece of push buffer the GPU then calls like a
-// subroutine. A kept list is good until the game writes to the pages it and its vertex arrays lie
+// after frame. Each is converted once into a piece of push buffer, copied into the ring at each use.
+// (The GPU could call it like a subroutine, and XEMU's does; a real console's stops for good: the
+// second call finds the return address of the first still in use. TimeSplitters-X met the same.) A kept list is good until the game writes to the pages it and its vertex arrays lie
 // in (g_memGen: what the data cache wrote back, DMA) and the contents did change; a look at the
 // contents now and then catches writes that went around the cache.
 struct List {
     u32 addr, size, loader, bases;  // what it is
-    u32 at = 0, dwords = 0;         // in the pool
-    u32 start = 0;                  // the first command, dwords after that
+    u32 at = 0, dwords = 0;         // its vertices in the pool (numbered ones: the others have them in the commands)
+    u32* cmd = nullptr;             // the commands, in cached memory: only the processor reads them
+    u32 cmdWords = 0;
     u32 gens, sum;
     u32 lastUse, nextLook, looks;   // frames
     u32 draws, verts, normal;       // (normal: s_lastNormal after it)
@@ -1955,9 +1994,19 @@ s16 s_listBuckets[kListBuckets];
 int s_listHead = 0, s_listTail = 0;  // a ring of entries over a ring of memory: the oldest go first
 u32* s_listPool = nullptr;
 u32 s_listPoolWords = 0, s_listPoolPhys = 0, s_listNext = 0;
+// Its second part, from here on: no list lies in both
+u32* s_listPool2 = nullptr;
+u32 s_listCut = 0, s_listPool2Phys = 0;
+constexpr u32 kListCmdMost = 160 * 1024;  // of the commands of all lists together, dwords
+u32 s_listCmdWords = 0;
 struct {
     u32 calls, made, changed, dropped, loose;
 } s_listStats;
+void freeCommands(List& e) {
+    s_listCmdWords -= e.cmdWords;
+    free(e.cmd);
+    e.cmd = nullptr, e.cmdWords = 0;
+}
 struct Restless {
     u32 addr = 0, until = 0;  // lists whose contents keep changing are not worth keeping
 } s_restless[256];
@@ -1985,6 +2034,7 @@ void dropOldestList() {
         if (*b >= 0) *b = e.next;
         s_listStats.dropped++;
     }
+    freeCommands(e);
     s_listTail = (s_listTail + 1) % kLists;
 }
 // The oldest is still drawn: its place in memory stays its own, and it is the newest from here on
@@ -1996,11 +2046,12 @@ void keepOldestList() {
     if (*b >= 0) *b = s16(s_listHead);
     s_listNext = e.at + e.dwords;
     e.addr = 0;
+    e.cmd = nullptr, e.cmdWords = 0;  // (the new entry's)
     s_listHead = (s_listHead + 1) % kLists, s_listTail = (s_listTail + 1) % kLists;
 }
 // Room for n dwords at the ring's head; false: what is drawn these frames leaves none
 bool listRoom(u32 n) {
-    if (n > s_listPoolWords) return false;
+    if (n > std::max(s_listCut, s_listPoolWords - s_listCut)) return false;
     for (u32 kept = 0; kept <= s_listPoolWords;) {
         const List& e = s_lists[s_listTail];
         const u32 age = u32(s_frames) - e.lastUse;
@@ -2010,10 +2061,12 @@ bool listRoom(u32 n) {
             dropOldestList();
             continue;
         }
-        const bool wraps = s_listNext + n > s_listPoolWords;
-        if (s_listTail == s_listHead || (wraps ? e.at < s_listNext : e.at >= s_listNext + n || e.at < s_listNext)) {
+        const bool first = s_listNext < s_listCut;
+        const u32 end = first ? s_listCut : s_listPoolWords;
+        const bool wraps = s_listNext + n > end;
+        if (s_listTail == s_listHead || (wraps ? e.at < s_listNext || e.at >= end : e.at >= s_listNext + n || e.at < s_listNext)) {
             if (!wraps) return true;
-            s_listNext = 0;  // the rest of the pool's end goes, then on at the start
+            s_listNext = first && end < s_listPoolWords ? end : 0;  // the rest of this part goes, then on in the other
             kept++;
             continue;
         }
@@ -2022,6 +2075,16 @@ bool listRoom(u32 n) {
         else return false;  // (given up a moment ago: the GPU may still read it)
     }
     return false;
+}
+
+bool commandRoom(u32 n) {
+    if (n > kListCmdMost) return false;
+    while (s_listCmdWords + n > kListCmdMost) {
+        const List& e = s_lists[s_listTail];
+        if (s_listTail == s_listHead || u32(s_frames) - e.lastUse < (e.addr ? 16u : 4u)) return false;
+        dropOldestList();
+    }
+    return true;
 }
 
 // The bytes of the arrays the list's vertices use, and that it is only draws of one format
@@ -2075,7 +2138,7 @@ u32 listWords(const List& e) {
     const u32 vertices = e.verts * s_load->dwords;
     return vertices + vertices / 1024 + 8 * e.draws + 16;
 }
-// The list as push buffer, ending in a return, straight to the pool (write-combined memory)
+// The list as push buffer
 u32 listConvert(const u8* p, u32 size, u32* const to) {
     static const u8 kPrim[8] = {8, 8, 5, 6, 7, 2, 4, 1}, kMin[8] = {4, 4, 3, 3, 3, 2, 2, 1};
     const u32 dw = s_load->dwords, stride = [&] {  // bytes a vertex in the list
@@ -2111,7 +2174,6 @@ u32 listConvert(const u8* p, u32 size, u32* const to) {
         if (!joins) o = put(o, NV097_SET_BEGIN_END, 0), open = 0;
     }
     if (open) o = put(o, NV097_SET_BEGIN_END, 0);
-    *o++ = 0x00020000;  // return
     return u32(o - to);
 }
 
@@ -2166,13 +2228,14 @@ u32 listStride() {  // bytes a vertex in the list
     return b;
 }
 constexpr u32 kNumberedExtra = 16 * 4 + 8;
-u32 listConvertNumbered(const u8* p, u32 size, const Numbers& all, u32 pool) {
+u32 listConvertNumbered(const u8* p, u32 size, const Numbers& all, u32 pool, u32* const to) {
     static const u8 kPrim[8] = {8, 8, 5, 6, 7, 2, 4, 1}, kMin[8] = {4, 4, 3, 3, 3, 2, 2, 1};
     const u32 dw = s_load->dwords, stride = listStride();
-    u32* o = s_listPool + pool;
-    const u32 at = s_listPoolPhys + 4 * pool;
+    const bool second = pool >= s_listCut;
+    u32* o = second ? s_listPool2 + (pool - s_listCut) : s_listPool + pool;
+    const u32 at = second ? s_listPool2Phys + 4 * (pool - s_listCut) : s_listPoolPhys + 4 * pool;
     for (u32 i = 0; i < all.count; i++) convert(p + all.first[i], 1, o);
-    const u32 start = u32(o - (s_listPool + pool));
+    o = to;
     for (u32 i = 0; i < 16; i++)
         if (s_load->slotAt[i] != 0xFF) {
             o = put(o, NV097_SET_VERTEX_DATA_ARRAY_FORMAT + 4 * i, s_load->fmt[i] | dw * 4 << 8);
@@ -2207,17 +2270,31 @@ u32 listConvertNumbered(const u8* p, u32 size, const Numbers& all, u32 pool) {
     }
     for (u32 i = 0; i < 16; i++)  // (vertices in the stream follow each other as they are)
         if (s_load->slotAt[i] != 0xFF) o = put(o, NV097_SET_VERTEX_DATA_ARRAY_FORMAT + 4 * i, s_load->fmt[i]);
-    *o++ = 0x00020000;  // return
     if (s_load->normal && last) {  // (s_lastNormal is that of the last one)
-        u32 none[64], *to = none;
-        convert(last, 1, to);
+        u32 none[64], *n = none;
+        convert(last, 1, n);
     }
-    return start;
+    return u32(o - to);
 }
+// The pool's second part is the game's own two frame buffers (it puts them there before anything
+// else, for good): what would be copied into them goes straight to the screen here.
+void listGrow() {
+    constexpr u32 kFirst = 0x25CAE0, kSecond = 0x2F8EE0, kFrom = (kFirst + 0xFFF) & ~0xFFFu, kTo = (2 * kSecond - kFirst) & ~0xFFFu;
+    static bool done = false;
+    if (done || s_frames < 60) return;
+    done = true;
+    if (viKnows(kFirst) && viKnows(kSecond) && (s_listPool2 = xboxWriteCombined(kFrom, kTo - kFrom, s_listPool))) s_listPool2Phys = g_mem1Phys + kFrom;
+    else if ((s_listPool2 = static_cast<u32*>(MmAllocateContiguousMemoryEx(kTo - kFrom, 0, 0x03FFFFFF, 0x1000, PAGE_READWRITE | PAGE_WRITECOMBINE))))
+        s_listPool2Phys = MmGetPhysicalAddress(s_listPool2);
+    if (s_listPool2) s_listPoolWords += (kTo - kFrom) / 4;
+    logf("gfx", "%u KiB for display lists, the second part at %08X", s_listPoolWords / 256, s_listPool2Phys);
+}
+
 bool s_listFresh = false;  // the chip may still hold vertices that lay where new ones do
 
 bool drawList(u32 addr, const u8* p, u32 size) {
     if (s_skipDraws || s_tracing || !s_listPool) return false;
+    listGrow();
     const u8* s = p;
     while (s < p + size && !*s) s++;
     if (s == p + size) return true;
@@ -2276,6 +2353,7 @@ bool drawList(u32 addr, const u8* p, u32 size) {
                     *b = e.next;
                     if (e.looks < 5) w = {addr, frame + 120};  // changed soon after it was made
                     e.addr = 0;
+                    freeCommands(e);
                     found = -1;
                     s_listStats.changed++;
                 }
@@ -2288,25 +2366,28 @@ bool drawList(u32 addr, const u8* p, u32 size) {
         if (!listRanges(t, p, vat)) return false;
         Numbers numbers;
         const u32 plain = listWords(t);
-        u32 most = plain;
+        u32 most = plain, vertices = 0;  // (dwords of commands, of vertices in the pool)
         if (t.verts >= 32 && s_load->dwords <= 32 && numbers.find(t, p, listStride())) {
-            const u32 n = numbers.count * s_load->dwords + numbers.words + kNumberedExtra;
-            if (n < plain - plain / 5) most = n, t.numbered = true;
+            const u32 v = numbers.count * s_load->dwords, n = numbers.words + kNumberedExtra;
+            if (n < plain - plain / 4) most = n, vertices = v, t.numbered = true;  // (what is left to copy at each use counts)
         }
-        if (most > kListWords || !listRoom(most)) {
+        if (most + vertices <= kListWords && listRoom(vertices) && commandRoom(most)) t.cmd = static_cast<u32*>(malloc(4 * most));
+        if (!t.cmd) {
             s_listStats.loose++;
             w = {addr, frame + 120};
             static u32 said = 0;
-            if (most > kListWords && said++ < 10) logf("gfx", "a list at %08X with %u vertices of %u dwords is too long to keep", addr, t.verts, s_load->dwords);
+            if (most + vertices > kListWords && said++ < 10) logf("gfx", "a list at %08X with %u vertices of %u dwords is too long to keep", addr, t.verts, s_load->dwords);
             return false;
         }
         t.at = s_listNext;
+        t.dwords = vertices;
         if (t.numbered) {
-            t.start = listConvertNumbered(p, size, numbers, s_listNext), t.dwords = most;
+            t.cmdWords = listConvertNumbered(p, size, numbers, s_listNext, t.cmd);
             s_listFresh = true;
         } else {
-            t.dwords = listConvert(p, size, s_listPool + s_listNext);
+            t.cmdWords = listConvert(p, size, t.cmd);
         }
+        s_listCmdWords += t.cmdWords;
         t.normal = s_lastNormal;
         t.gens = rangeGens(t);
         t.sum = rangeSum(t);
@@ -2326,7 +2407,6 @@ bool drawList(u32 addr, const u8* p, u32 size) {
     s_drawnBottom = std::max(s_drawnBottom, s_clipBottom);
     s_draws += e.draws, s_verts += e.verts;
     s_listStats.calls++;
-    const u32 call = (s_listPoolPhys + 4 * (e.at + e.start)) | 2;
     if (e.numbered) s_ground.bound = 0;  // (it says itself where its vertices are)
     if (s_listFresh) {
         s_listFresh = false;
@@ -2338,7 +2418,8 @@ bool drawList(u32 addr, const u8* p, u32 size) {
         commit(put(reserve(2), kBreakVertexCache, 0));
     }
     if (again && (s_running || runStart())) {
-        if (runDraw(&call, 1, e.verts)) {
+        const Commands c{e.cmd, e.cmdWords};
+        if (runDraw(nullptr, 0, e.verts, &c)) {
             s_batches++;
             for (int i = 0; i < s_runPasses; i++) s_listWork += e.verts * s_run[i].vp->length;
             return true;
@@ -2349,9 +2430,7 @@ bool drawList(u32 addr, const u8* p, u32 size) {
     for (int pass = 0;;) {
         s_vertWork += e.verts * s_vp->length, s_listWork += e.verts * s_vp->length;
         s_batches++;
-        u32* o = reserve(1);
-        *o++ = call;
-        commit(o);
+        sendList(e.cmd, e.cmdWords);
         if (++pass >= s_passes) break;
         toPass(pass);
         flushState();
@@ -2369,7 +2448,7 @@ bool listInit(u32 bytes) {
     s_lists = static_cast<List*>(calloc(kLists, sizeof(List)));
     if (!s_listPool || !s_lists) return s_listPool = nullptr, false;
     s_listPoolPhys = MmGetPhysicalAddress(s_listPool);
-    s_listPoolWords = bytes / 4;
+    s_listPoolWords = s_listCut = bytes / 4;
     memset(s_listBuckets, 0xFF, sizeof s_listBuckets);
     return true;
 }
@@ -3114,7 +3193,7 @@ bool init(int, char**, std::string&, const std::string&) {
         logf("gfx", "no memory for textures");
         return false;
     }
-    if (!listInit(2 * 1024 * 1024)) logf("gfx", "no memory to keep display lists");
+    if (!listInit(800 * 1024)) logf("gfx", "no memory to keep display lists");
     memset(s_lastFormat, 0xFF, sizeof s_lastFormat);
     for (u32 i = 0; i < 256; i++) s_bpLast[i] = ~(i << 24);
     s_bp[0x20] = (340 << 12) | 340, s_bp[0x21] = ((340 + 639) << 12) | (340 + 479);
@@ -3138,18 +3217,18 @@ void vblank() {
         const TexStats t = texStats();
         static u64 frames = 0;
         const u64 f = s_frames - frames ? s_frames - frames : 1;
-        logf("gfx", "display lists a frame: %u called, %u made, %u changed, %u dropped, %u not kept; pool %u of %u KiB", u32(s_listStats.calls / f), u32(s_listStats.made / f),
-             u32(s_listStats.changed / f), u32(s_listStats.dropped / f), u32(s_listStats.loose / f), s_listNext / 256, s_listPoolWords / 256);
-        s_listStats = {};
+        logf("gfx", "display lists a frame: %u called, %u made, %u changed, %u dropped, %u not kept, %u KiB copied; vertices up to %u of %u KiB, commands %u KiB", u32(s_listStats.calls / f), u32(s_listStats.made / f),
+             u32(s_listStats.changed / f), u32(s_listStats.dropped / f), u32(s_listStats.loose / f), u32(s_listWordsSent / 256 / f), s_listNext / 256, s_listPoolWords / 256, s_listCmdWords / 256);
+        s_listStats = {}, s_listWordsSent = 0;
         logf("gfx", "%u frames in 300 vblanks; a frame: %u draws, %u batches, %u vertices; textures %u of %u KiB, %u entries, %u uploads (%u KiB), %u evicted, %u in place (%u KiB); %u programs, %u combiner setups; vertex programs: %u thousand steps, %u%% for lists",
              u32(s_frames - frames), u32(s_draws / f), u32(s_batches / f), u32(s_verts / f), t.used >> 10, t.pool >> 10, t.entries, t.uploads,
              t.uploadBytes >> 10, t.evictions, t.inPlace, t.inPlaceBytes >> 10, s_vps.count, s_rcs.count, u32(s_vertWork / f / 1000), u32(100 * s_listWork / (s_vertWork + 1)));
         s_vertWork = s_listWork = 0;
         if (const u32 k = s_time.frames) {
             const u32* n = s_time.length;
-            logf("time", "%u frames in 5 s; a frame: CPU %u us (worst %u), waiting for the GPU %u us, idle %u us; GPU %u us (worst %u), busy %u%%; long: 1:%u 2:%u 3:%u 4:%u 5:%u more:%u",
+            logf("time", "%u frames in 5 s; a frame: CPU %u us (worst %u), waiting for the GPU %u us, idle %u us; GPU %u us (worst %u), busy %u%%; long: 1:%u 2:%u 3:%u 4:%u 5:%u more:%u; drawn while shown %u, nudged %u",
                  k, s_time.work / k, s_time.worst, s_time.wait / k, s_time.rest / k, s_time.gpu / k, s_time.gpuWorst,
-                 r2gpu_samples ? 100 * r2gpu_busySamples / r2gpu_samples : 0, n[0] + n[1], n[2], n[3], n[4], n[5], n[6]);
+                 r2gpu_samples ? 100 * r2gpu_busySamples / r2gpu_samples : 0, n[0] + n[1], n[2], n[3], n[4], n[5], n[6], r2gpu_drawnShown, r2gpu_nudges);
         }
         xbox::perfReport(s_time.frames, s_time.work);
         r2gpu_samples = r2gpu_busySamples = 0;

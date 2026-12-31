@@ -75,6 +75,7 @@ inline bool isMem1(u32 a) { return (a >= 0x80000000u && a < 0x80000000u + kMem1M
 // Physical address (as DMA engines see it) -> host pointer into MEM1, or nullptr.
 u8* physPtr(u32 phys, u32 len);
 #ifdef R2_XBOX
+u32* xboxWriteCombined(u32 phys, u32 bytes, const void* like);
 void xboxMapVm(u32 idx, const u8* host, bool writable);  // a page of the VM region: a frame of MEM1
 void xboxUnmapVm(u32 idx, u32 count);
 #elif R2_FASTMEM
@@ -228,6 +229,7 @@ void viSetRateHz(double hz);  // hw.cpp: any retrace rate
 double frameRateHz();
 void presentPaced(bool on);  // gx_bridge.cpp: V-Sync as the setting says (on) or off (a cinematic skip)
 double viRate();           // current retrace rate in Hz
+bool viKnows(u32 addr);  // has been a frame buffer's address
 u32 viRetraceCount();      // retraces so far
 u32 viXfbLines();          // lines the VI scans out (304 for letterboxed cinematics, 450 in game)
 void setAudioSpeed(double speed, bool mute);  // hw.cpp: AI (audio) clock speed-up, output muted

@@ -51,7 +51,7 @@ inline void invlpg(u32 va) { __asm__ volatile("invlpg (%0)" : : "r"(va) : "memor
 
 static u8* s_tables = nullptr;  // page tables, contiguous
 static u32 s_tableCount = 0;
-constexpr u32 kTables = 8 + 1 + 1 + 4;  // the VM region, the end of MEM1, the locked cache, past MEM1
+constexpr u32 kTables = 8 + 1 + 1 + 4 + 1;  // the VM region, the end of MEM1, the locked cache, past MEM1, xboxWriteCombined
 static u32 s_lockedPhys = 0, s_zeroPhys = 0;
 
 static bool newTable(u32 va) {  // an empty table for the 4 MiB around va
@@ -76,6 +76,18 @@ void xboxUnmapVm(u32 idx, u32 count) {
         pte(va + (i << 12)) = 0;
         invlpg(va + (i << 12));
     }
+}
+
+// Guest memory the game leaves alone once more, write-combined (as the kernel maps the page "like"): for
+// the GPU to read. Nobody may use the first mapping from here on.
+u32* xboxWriteCombined(u32 phys, u32 bytes, const void* like) {
+    const u32 va = 0x2DC00000u;  // (before the range memInit took)
+    VirtualAlloc(reinterpret_cast<void*>(uintptr_t(va)), 0x400000, MEM_RESERVE, PAGE_READWRITE);
+    const u32 how = pte(u32(uintptr_t(like))) & 0x1F;
+    if (bytes > 0x400000 || !(how & kPresent) || pde(va) & kPresent || !newTable(va)) return nullptr;
+    __asm__ volatile("wbinvd");
+    for (u32 off = 0; off < bytes; off += 0x1000) pte(va + off) = (g_mem1Phys + phys + off) | how, invlpg(va + off);
+    return reinterpret_cast<u32*>(uintptr_t(va));
 }
 
 static void installHandlers();
