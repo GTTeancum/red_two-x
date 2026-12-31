@@ -2703,16 +2703,7 @@ size_t run(const u8* const from, size_t size, bool inList) {
         } else if ((op & 0xE7) == 0x20) {  // XF from arrays 12..15
             if (left < 5) break;
             const u32 a = (op - 0x20) >> 3, w = gxBe16(p + 3);
-            if (const u8* base = s_xfArray[a]) {
-                const u8* from = base + gxBe16(p + 1) * s_xfStride[a];
-                const u32 n = (w >> 12) + 1;
-                u32 turned[16];
-                if (s_cp[0xAC + a] >> 31) {  // (mesh_xbox.cpp: they are in this processor's order)
-                    for (u32 i = 0; i < n; i++) turned[i] = gxBe32(from + 4 * i);
-                    from = reinterpret_cast<const u8*>(turned);
-                }
-                xf(w & 0xFFF, from, n);
-            }
+            if (const u8* base = s_xfArray[a]) xf(w & 0xFFF, base + gxBe16(p + 1) * s_xfStride[a], (w >> 12) + 1);
             p += 5;
         } else {
             p++;  // NOP, or nothing we know

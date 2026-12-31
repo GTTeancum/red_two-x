@@ -11,3 +11,8 @@
 7FD28AB0 MeshesDraw              # (draw, items, count, color, material, boned, normals, normalStride; flags, shadow, detail, fade) meshes of one material (mesh_xbox.cpp)
 7FD25E08 ModelBodyDraw           # fn_7FD25E08 (body, place, clear, flags, shadow, detail, pass; depth, fade) a model with bones (mesh_xbox.cpp)
 80035A40 GXSendTexSizes          # BP 0x30..0x3F from the textures in use
+7FD276CC StaticModelBodyDraw     # fn_7FD276CC (model, place, second, flags, detail) a model without bones (mesh_xbox.cpp)
+7FCA522C DecorationTreeHit       # (tree, from, way, length, what, hit, found, node, center; radius, size) (scene_xbox.cpp)
+7FCA3DC4 DecorationTreeDraw      # (tree, camera)
+7FC09B68 QuadNodeHit             # (node, from, way; radius)
+7FD2F26C LightsChoose            # fn_7FD2F26C (middle; radius) which lights reach a ball

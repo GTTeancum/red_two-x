@@ -3,6 +3,7 @@
 // each. Here what stays the same is left out, and the rest goes to the renderer without the command stream.
 #include "gen.h"
 #include "hw/gx_fifo.h"
+#include "guest_xbox.h"
 #include "mesh_xbox.h"
 #include "runtime.h"
 #include "simd_xbox.h"
@@ -13,22 +14,6 @@
 namespace rt {
 namespace {
 
-void call(Ctx& c, u32 fn) { lookupFn(fn)(c); }
-template <class... A> u32 call(Ctx& c, u32 fn, A... args) {
-    u32 r = 3;
-    ((c.r[r++] = u32(args)), ...);
-    call(c, fn);
-    return c.r[3];
-}
-inline const u8* at(u32 a) { return g_base + a; }
-// (all this reads lies in plain memory: no look at what kind of address it is)
-inline u32 get32(u32 a) { return __builtin_bswap32(*reinterpret_cast<const u32*>(g_base + a)); }
-inline u32 get16(u32 a) { return __builtin_bswap16(*reinterpret_cast<const u16*>(g_base + a)); }
-inline u32 get8(u32 a) { return g_base[a]; }
-inline float getf(u32 a) { return bflt(get32(a)); }
-inline void put32(u32 a, u32 v) { *reinterpret_cast<u32*>(g_base + a) = __builtin_bswap32(v); }
-inline void putf(u32 a, float v) { put32(a, fbits(v)); }
-
 // The same as commands, for when they have to wait their turn behind others
 void sendArrays(const gfx::MeshArrays& a) {
     static const u8 kArray[4] = {0, 1, 2, 4};
@@ -38,14 +23,19 @@ void sendArrays(const gfx::MeshArrays& a) {
         gp8(0x08), gp8(0xB0 | kArray[i]), gp32(a.stride[i]);
     }
 }
-void sendIndexed(u32 command, u32 index, u32 place, u32 words) { gp8(command), gp32(index << 16 | (words - 1) << 12 | place); }
 void sendNormals(const float* from, u32 row, float scale) {
     gp8(0x10), gp32((0x400 + 3 * row) | 8 << 16);
     for (u32 i = 0; i < 9; i++) gp32(fbits(from[i] * scale));
 }
 
+void sendRows(u32 at, const float* from) {
+    gp8(0x10), gp32(at | 11 << 16);
+    for (u32 i = 0; i < 12; i++) gp32(fbits(from[i]));
+}
+
 enum : u32 { kPos16 = 1, kNormal16 = 2, kColor16 = 4, kTex16 = 8, kTangents = 0x1000, kMatrices = 0x2000, kColors = 0x4000, kTexCoords = 0x8000 };  // ModelMesh::mFlags
 
+constexpr u32 kBone = 48;  // bytes a matrix of boneMatrices takes
 struct Item {  // MeshItem
     u32 ref, alpha;
 };
@@ -53,8 +43,8 @@ struct Look {  // what the meshes of a call have in common
     u32 color, material, flags, shadow, detail;  // color: where it is, for the material
     double fade;
     bool boned;
-    u32 matrices, size;  // boned: BoneMatrices in this processor's order, and how far apart
-    u32 normals;         // otherwise the model's normals, in the game's order
+    u32 matrices;          // boned: those of boneMatrices
+    const float* normals;  // otherwise the model's normals
 };
 
 constexpr u32 kDraw = 0x7FE05C18;  // lbl_7FE05C18, the MeshDraw all use
@@ -106,25 +96,20 @@ void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
         if (l.boned) {
             const u32 bones = get16(mesh), table = get32(mesh + 0x0C);
             u32 bone = get16(item->ref + 8);
+            const float* own = nullptr;
             for (u32 k = 0; k < std::max(bones, 1u); k++) {
                 if (bones) bone = get16(table + 2 * k);
-                const float* const own = reinterpret_cast<const float*>(at(l.matrices + l.size * bone));
-                if (direct) {
-                    gfx::meshRows(12 * k, own, 12);
-                    gfx::meshNormals(3 * k, own + 12, scale != 0.f ? scale : 1.f);
-                } else {
-                    sendIndexed(0x20, bone, 12 * k, 12);
-                    if (scale != 0.f) sendNormals(own + 12, 3 * k, scale);
-                    else sendIndexed(0x28, bone, 0x400 + 9 * k, 9);
-                }
+                own = reinterpret_cast<const float*>(at(l.matrices + kBone * bone));
+                const float by = simd::rootEstimate(own[0] * own[0] + own[4] * own[4] + own[8] * own[8]) * (scale != 0.f ? scale : 1.f);
+                const float normals[9] = {own[0], own[1], own[2], own[4], own[5], own[6], own[8], own[9], own[10]};
+                direct ? gfx::meshRows(12 * k, own, 12) : sendRows(12 * k, own);
+                direct ? gfx::meshNormals(3 * k, normals, by) : sendNormals(normals, 3 * k, by);
             }
-            if (direct) gfx::meshRows(120, reinterpret_cast<const float*>(at(l.matrices + l.size * bone)) + 21, 12);
-            else sendIndexed(0x30, bone, 120, 12);
+            const float turn[12] = {own[0], own[1], own[2], 0.f, own[4], own[5], own[6], 0.f, own[8], own[9], own[10], 0.f};
+            direct ? gfx::meshRows(120, turn, 12) : sendRows(120, turn);
         } else if (sentScale != scale) {
             sentScale = scale;
-            float n[9];
-            for (u32 i = 0; i < 9; i++) n[i] = getf(l.normals + 4 * i);
-            direct ? gfx::meshNormals(0, n, scale) : sendNormals(n, 0, scale);
+            direct ? gfx::meshNormals(0, l.normals, scale) : sendNormals(l.normals, 0, scale);
         }
         const u32 size = get32(mesh + 0x28);
         if (direct) gfx::meshList(list, size);
@@ -132,13 +117,6 @@ void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
     }
 }
 
-struct Frame {  // a stack frame of the game's for as long as it lives; 0x20 bytes at +8 are the caller's
-    Ctx& c;
-    u32 sp;
-    explicit Frame(Ctx& c) : c(c), sp(c.r[1]) { put32(sp - 0x40, sp), c.r[1] = sp - 0x40; }
-    ~Frame() { c.r[1] = sp; }
-    u32 room() const { return sp - 0x20; }
-};
 
 constexpr u32 kItems = 1024;
 Item s_items[kItems], s_lateItems[512];
@@ -196,17 +174,12 @@ bool sees(const Placed& p, const Sides& s, u32 bounds) {
     return !_mm_movemask_ps(_mm_add_ps(_mm_add_ps(along(b + 4), pw), reach));
 }
 
-// The matrices a skin's bones are drawn with (MatrixQueueSkin, MatrixQueueAdd), in this processor's order
-[[gnu::noinline]] void bonePut(float* out, const simd::Mtx& m) {
-    const float scale = simd::rootEstimate(m.m[0][0] * m.m[0][0] + m.m[1][0] * m.m[1][0] + m.m[2][0] * m.m[2][0]);
-    for (u32 i = 0; i < 3; i++) {
-        float *const normal = out + 12 + 3 * i, *const texture = out + 21 + 4 * i;
-        _mm_storeu_ps(out + 4 * i, _mm_load_ps(m.m[i]));
-        for (u32 k = 0; k < 3; k++) normal[k] = m.m[i][k] * scale, texture[k] = m.m[i][k];
-        texture[3] = 0.f;
-    }
+// The matrices a skin's bones are drawn with (MatrixQueueSkin, MatrixQueueAdd), in this processor's order:
+// only where each is, 48 bytes; its normals and the matrix for coordinates made from them follow from that
+inline void bonePut(float* out, const simd::Mtx& m) {
+    for (u32 i = 0; i < 3; i++) _mm_storeu_ps(out + 4 * i, _mm_load_ps(m.m[i]));
 }
-void boneMatrices(u32 to, u32 size, u32 geometry, const simd::Mtx& place, u32 bones) {
+void boneMatrices(u32 to, u32 geometry, const simd::Mtx& place, u32 bones) {
     const u32 binds = get32(geometry);
     simd::Mtx at0, at1, a, b, mixed;
     for (u32 skin = geometry + 0x28; skin; skin = get32(skin)) {
@@ -220,7 +193,7 @@ void boneMatrices(u32 to, u32 size, u32 geometry, const simd::Mtx& place, u32 bo
         }
         if (!count) {
             bonePut(reinterpret_cast<float*>(g_base + to), *own);
-            to += size;
+            to += kBone;
             continue;
         }
         const simd::Mtx* from = own;
@@ -230,7 +203,7 @@ void boneMatrices(u32 to, u32 size, u32 geometry, const simd::Mtx& place, u32 bo
             simd::multiply(at1, *own, b);
             from = &at1;
         }
-        for (u32 i = 0, one = skin + 12; i < count; i++, one += 8, to += size) {
+        for (u32 i = 0, one = skin + 12; i < count; i++, one += 8, to += kBone) {
             const u32 weights = get16(one + 2);
             float* const out = reinterpret_cast<float*>(g_base + to);
             if (!weights) {
@@ -260,18 +233,6 @@ void boneMatrices(u32 to, u32 size, u32 geometry, const simd::Mtx& place, u32 bo
     }
 }
 
-// The two arrays of the matrices' register, for commands that come later; bit 31: they are in this processor's order
-void sendMatrixArrays(Ctx& c, u32 matrices, u32 size) {
-    static const u32 kOffset[3] = {0, 0x30, 0x54};
-    const u32 gx = get32(c.r[13] - 21056);
-    for (u32 i = 0; i < 3; i++) {
-        const u32 a = (matrices + kOffset[i]) & 0x3FFFFFFF;
-        put32(gx + 0x88 + 4 * i, a), put32(gx + 0x98 + 4 * i, size);
-        gp8(0x08), gp8(0xAC + i), gp32(a | 0x80000000);
-        gp8(0x08), gp8(0xBC + i), gp32(size);
-    }
-}
-
 }  // namespace
 
 // MeshesDraw (draw, items, count, color, material, boned, normals, normalStride; flags, shadow, detail, fade):
@@ -280,7 +241,9 @@ void hle_MeshesDraw(Ctx& c) {
     const u32 count = c.r[5], sp = c.r[1];
     if (c.r[3] != kDraw || c.r[8] & 0xFF || count > kItems) return ORIG(MeshesDraw)(c);
     for (u32 i = 0; i < count; i++) s_items[i] = {get32(c.r[4] + 8 * i), get8(c.r[4] + 8 * i + 4)};
-    const Look l{c.r[6], c.r[7], get32(sp + 8), get32(sp + 12), get32(sp + 16), c.f[1], false, 0, 0, kDraw + 0x18};
+    float normals[9];
+    for (u32 i = 0; i < 9; i++) normals[i] = getf(kDraw + 0x18 + 4 * i);
+    const Look l{c.r[6], c.r[7], get32(sp + 8), get32(sp + 12), get32(sp + 16), c.f[1], false, 0, normals};
     const Frame frame(c);
     meshesDraw(c, s_items, count, l);
 }
@@ -329,21 +292,20 @@ void hle_ModelBodyDraw(Ctx& c) {
         }
     }
 
-    const u32 size = get16(body + 0x180), bones = get32(body + 0x14C), now = get32(0x800960FC);
+    const u32 bones = get32(body + 0x14C), now = get32(0x800960FC);
     u32 matrices = get32(body + 0x158 + 4 * pass);
     if (get32(body + 0x16C + 4 * pass) != now) {
-        matrices = call(c, 0x7FD27618, size * get16(geometry + 0x22));  // FrameMemoryTake
+        matrices = call(c, 0x7FD27618, (kBone * get16(geometry + 0x22) + 31) & ~31u);  // FrameMemoryTake
         put32(body + 0x158 + 4 * pass, matrices);
         if (!matrices) return;
-        boneMatrices(matrices, size, geometry, model.place, bones);
+        boneMatrices(matrices, geometry, model.place, bones);
         put32(body + 0x16C + 4 * pass, now);
     } else if (!matrices) {
         return;
     }
-    sendMatrixArrays(c, matrices, size);
     const u32 color = frame.room() + 16, materials = get32(body + 0x144) + 8;
     for (u32 i = 0; i < 3; i++) wr8(color + i, get8(body + 0x186 + i));
-    Look look{color, 0, flags, shadow, detail, fade, true, matrices, size, 0};
+    Look look{color, 0, flags, shadow, detail, fade, true, matrices, nullptr};
 
     Sides sides;
     u32 partBone = 0;  // what part is of
@@ -441,6 +403,68 @@ void hle_ModelBodyDraw(Ctx& c) {
         meshesDraw(c, late.items, late.count, look);
     }
     if (faded && alpha == 255) call(c, 0x7FD34414, state, 0), call(c, 0x7FD33D10, state, 3);
+}
+
+// fn_7FD276CC (model, place, second, flags, detail): decomp/src/Engine/StaticModel.cpp
+void hle_StaticModelBodyDraw(Ctx& c) {
+    enum : u32 { kNoLights = 2, kNoMaterial = 8, kNow = 0x80 };
+    const u32 model = c.r[3], placeAt = c.r[4], flags = c.r[6], detail = c.r[7], alpha = get8(model + 0x0F);
+    const bool second = c.r[5] & 0xFF;
+    if (!get32(model + 8)) return;
+    const u32 geometry = get32(get32(model + 8));
+    if (!get16(geometry + 0x26)) return;
+    const u32 solid = get32(geometry + 4), seeThrough = get32(geometry + 8);
+    if (!(flags & kNow)) {  // what is see-through waits
+        const auto queue = [&](bool which) { call(c, 0x7FD2458C, model, placeAt, which, flags, detail); };
+        if (second) return queue(true);
+        if (alpha < 0xFF) {
+            if (solid) queue(false);
+            if (seeThrough) queue(true);
+            return;
+        }
+        if (seeThrough) queue(true);
+    }
+    u32 batch = second ? seeThrough : solid;
+    if (!batch) return;
+    const Frame frame(c);
+    alignas(16) simd::Mtx place, turn;
+    simd::load(place, at(placeAt));
+    simd::done();
+    const float unit = simd::rootEstimate(place.m[0][0] * place.m[0][0] + place.m[1][0] * place.m[1][0] + place.m[2][0] * place.m[2][0]);
+    float normals[9];
+    for (u32 i = 0; i < 3; i++) {
+        for (u32 k = 0; k < 3; k++) turn.m[i][k] = place.m[i][k], normals[3 * i + k] = place.m[i][k] * unit;
+        turn.m[i][3] = 0.f;
+    }
+    if (get32(get32(c.r[13] - 21056) + 0x80) & 0x3F) call(c, 0x8003785C, 0);  // which matrix
+    gxFlushGatherPipe();
+    if (gxDirect()) {
+        gfx::meshRows(0, place.m[0], 12), gfx::meshRows(120, turn.m[0], 12), gfx::meshNormals(0, normals, 1.f);
+    } else {
+        sendRows(0, place.m[0]), sendRows(120, turn.m[0]), sendNormals(normals, 0, 1.f);
+    }
+    if (!(flags & kNoMaterial)) {
+        call(c, 0x7FD34A78);
+        if (!(flags & kNoLights)) {
+            const u32 sphere = get32(geometry + 0x10), center = frame.room();
+            const float x = getf(sphere), y = getf(sphere + 4), z = getf(sphere + 8);
+            for (int i = 0; i < 3; i++) putf(center + 4 * i, place.m[i][0] * x + place.m[i][1] * y + place.m[i][2] * z + place.m[i][3]);
+            putArg(c, 1, getf(sphere + 12));
+            call(c, 0x7FD2F26C, center);
+        }
+    }
+    const u32 color = frame.room() + 16, materials = get32(model) + 8;
+    put32(color, get32(model + 0x0C));
+    Look look{color, 0, flags, 0, detail, 0., false, 0, normals};
+    for (; batch; batch = get32(batch)) {
+        call(c, 0x7FD28640, kDraw, batch);  // MeshSetFormats
+        for (u32 piece = get32(batch + 4); piece; piece = get32(piece)) {
+            u32 count = 0;
+            for (u32 ref = get32(piece + 8); ref && count < kItems; ref = get32(ref)) s_items[count++] = {ref, alpha};
+            look.material = materials + 0x110 * get16(piece + 4);
+            meshesDraw(c, s_items, count, look);
+        }
+    }
 }
 
 // GXSendTexSizes: the sizes of textures for the GameCube's coordinates in texels; the renderer here does not ask

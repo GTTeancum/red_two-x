@@ -15,3 +15,9 @@ hle     HeightTerrainSetup
 hle     MeshesDraw
 hle     ModelBodyDraw
 hle     GXSendTexSizes
+hle     StaticModelBodyDraw
+# (scene_xbox.cpp)
+hle     DecorationTreeHit
+hle     DecorationTreeDraw
+hle     QuadNodeHit
+hle     LightsChoose
