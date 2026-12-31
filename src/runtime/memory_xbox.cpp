@@ -417,7 +417,10 @@ void memLoadState(state::Reader&) {}
         return ldD##n(g_base, ea);                                      \
     }                                                                   \
     R2_XCALL void stX##n(u32 ea, T v) {                                 \
-        if (isIo(ea)) [[unlikely]] return stSlow(ea, v, n / 8);         \
+        if (isIo(ea)) [[unlikely]] {                                    \
+            if ((ea & ~7u) == 0xCC008000u) return gp##n(v); /* (the troopers of the intro: a million bytes a second) */ \
+            return stSlow(ea, v, n / 8);                                \
+        }                                                               \
         stD##n(g_base, ea, v);                                          \
     }
 R2_XMEM(8, u32)

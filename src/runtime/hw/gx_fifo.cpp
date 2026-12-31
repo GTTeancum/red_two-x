@@ -166,12 +166,82 @@ void cpUpdateIrq() {
     piSetIrq(PI_CP, on);
 }
 
+#ifdef R2_XBOX
+// The renderer runs ahead of the breakpoint. The game holds the GP up there until the TV has let go of one of its
+// two frame buffers, and nothing is drawn into those here. Were what comes behind to wait as well, a game quicker than the
+// TV would write each frame to memory and have it read back, a good fifth of the frame. So commands are
+// drawn as they come (s_drawPtr), while for the game all is as before: the read pointer, the breakpoint's interrupt, and the
+// draw-dones and tokens, which wait here until the read pointer has passed them.
+u32 s_drawPtr = 0;                     // up to here is drawn; at the read pointer or ahead of it
+u32 s_written = 0;                     // bytes in all, up to the write pointer
+struct Waiting {
+    u32 at;                            // (s_written after it)
+    u16 token;
+    u8 kind;                           // 0: draw-done, 1: token with an interrupt, 2: without
+};
+Waiting s_waiting[64];
+u32 s_waitingFirst = 0, s_waitingEnd = 0;
+bool s_ahead = false;                  // what is being drawn lies behind the breakpoint
+
+void signal(const Waiting& w) {
+    if (!w.kind) peFinish();
+    else peToken(w.token, w.kind == 1);
+}
+void command(u32 v) {  // 0x45, 0x47 or 0x48 with its number
+    const u8 reg = u8(v >> 24);
+    if (reg == 0x45 && !(v & 2)) return;
+    if (reg != 0x45 && reg != 0x47 && reg != 0x48) return;
+    const Waiting w{s_written, u16(v), u8(reg == 0x45 ? 0 : reg == 0x47 ? 1 : 2)};
+    if (!s_ahead) return signal(w);
+    if (s_waitingEnd - s_waitingFirst == 64) signal(s_waiting[s_waitingFirst++ & 63]);
+    s_waiting[s_waitingEnd++ & 63] = w;
+}
+// The read pointer goes on to the write pointer or the breakpoint
+void readOn() {
+    if (!(s_cpCr & CR_READ) || !s_cpEnd || s_cpEnd <= s_cpBase) return;
+    const u32 size = s_cpEnd + 32 - s_cpBase;
+    if (s_cpRp != s_cpWp && !s_bpHit) {
+        u32 n = cpDistance();
+        if (s_cpCr & CR_BP) {
+            const u32 to = s_cpBp >= s_cpRp ? s_cpBp - s_cpRp : s_cpBp + size - s_cpRp;
+            if (to < n) n = to, s_bpHit = true;
+        }
+        s_cpRp += n;
+        if (s_cpRp >= s_cpEnd + 32) s_cpRp -= size;
+    }
+    const u32 read = s_written - cpDistance();
+    while (s_waitingFirst != s_waitingEnd && s32(read - s_waiting[s_waitingFirst & 63].at) >= 0) signal(s_waiting[s_waitingFirst++ & 63]);
+    cpUpdateIrq();
+}
+#endif
+
 // Feed the bytes between the CP read and write pointers to the command splitter. With the
 // breakpoint enabled the GP stops when its read pointer reaches it (the game keeps one trailing
 // its own write pointer and moves it from the breakpoint interrupt).
 void cpRun() {
     if (!(s_cpCr & CR_READ)) return;  // GP FIFO reading disabled
     if (!s_cpEnd || s_cpEnd <= s_cpBase) return;
+#ifdef R2_XBOX
+    if (s_drawPtr != s_cpWp) {  // (around the buffer's end, or written while the GP was not to read)
+        while (s_drawPtr != s_cpWp) {
+            const u32 stop = s_cpWp > s_drawPtr ? s_cpWp : s_cpEnd + 32, n = stop - s_drawPtr;
+            const u8* const src = s_drawPtr < s_cpEnd + 32 ? physPtr(s_drawPtr, n) : nullptr;
+            if (!src) {
+                logf("gx", "CP FIFO outside memory: drawn to %08X, written to %08X", s_drawPtr, s_cpWp);
+                s_drawPtr = s_cpWp;
+                break;
+            }
+            s_cmd.insert(s_cmd.end(), src, src + n);
+            s_drawPtr += n;
+            if (s_drawPtr >= s_cpEnd + 32) s_drawPtr = s_cpBase;
+        }
+        s_ahead = true;
+        const size_t used = runCommands(s_cmd.data(), s_cmd.size(), false);
+        s_ahead = false;
+        s_cmd.erase(s_cmd.begin(), s_cmd.begin() + ptrdiff_t(used));
+    }
+    return readOn();
+#endif
     int guard = 0;
     while (s_cpRp != s_cpWp && guard++ < 1000000) {
         if ((s_cpCr & CR_BP) && s_cpRp == s_cpBp) {
@@ -214,6 +284,9 @@ void gxRunnerCommand(const u8* p, bool dl) {
         return;
     }
     const u32 v = gxBe32(p + 1);
+#ifdef R2_XBOX
+    return command(v);
+#endif
     if (p[1] == 0x45 && (v & 2)) peFinish();
     else if (p[1] == 0x47) peToken(u16(v), true);
     else if (p[1] == 0x48) peToken(u16(v), false);
@@ -240,8 +313,13 @@ u8* g_pipeEnd = g_pipeBuf + kPipe;
 static bool s_inPipe = false;
 static bool runPipe(u32 n) {
     const u32 wp = s_piWp & 0x03FFFFE0;
+#ifdef R2_XBOX
+    if (s_piEnd != s_cpEnd || s_piBase != s_cpBase || wp != s_cpWp || s_drawPtr != s_cpWp || !s_piEnd) return false;
+    const bool ahead = s_cpRp != s_cpWp || ((s_cpCr & CR_BP) && s_cpBp - wp <= n);
+#else
     if (s_piEnd != s_cpEnd || s_piBase != s_cpBase || wp != s_cpWp || s_cpRp != s_cpWp || !s_piEnd) return false;
     if ((s_cpCr & CR_BP) && s_cpBp - wp <= n) return false;
+#endif
     if (wp + n >= s_piEnd + 32 || !physPtr(wp, n)) return false;
     const u32 before = u32(s_cmd.size());
     if (before > kPipeRoom) return false;
@@ -250,11 +328,21 @@ static bool runPipe(u32 n) {
         s_cmd.clear();
     }
     s_piWp += n;
+#ifdef R2_XBOX
+    s_cpWp = s_drawPtr = wp + n, s_written += n;
+    if (!ahead) s_cpRp = s_cpWp;
+    s_ahead = ahead;
+#else
     s_cpWp = s_cpRp = wp + n;
+#endif
     s_inPipe = true;
     const u8* const p = g_pipeBuf - before;
     const size_t used = runCommands(p, before + n, false);
     s_inPipe = false;
+#ifdef R2_XBOX
+    s_ahead = false;
+    if (ahead) readOn();
+#endif
     if (used < before + n) s_cmd.assign(p + used, p + before + n);
     return true;
 }
@@ -309,6 +397,9 @@ void pipeSync() {
         s_piWp = nwp | wrap;
         if (link) {  // linked: what the CPU writes also advances the GP's write pointer
             s_cpWp += k;
+#ifdef R2_XBOX
+            s_written += k;
+#endif
             if (s_cpWp >= s_cpEnd + 32) s_cpWp = s_cpBase + (s_cpWp - (s_cpEnd + 32));
         }
     }
@@ -323,6 +414,9 @@ void pipeFull() { pipeSync(); }
 bool gxDirect() {
 #ifdef R2_XBOX
     if (g_pipeTaker) return false;
+#endif
+#ifdef R2_XBOX
+    return s_runner && (s_cpCr & CR_LINK) && (s_cpCr & CR_READ) && s_cmd.empty() && s_piEnd == s_cpEnd && s_piBase == s_cpBase && s_drawPtr == s_cpWp && s_piEnd;
 #endif
     return s_runner && (s_cpCr & CR_LINK) && (s_cpCr & CR_READ) && !s_bpHit && s_cmd.empty() && s_piEnd == s_cpEnd && s_piBase == s_cpBase && s_cpRp == s_cpWp && s_piEnd;
 }
@@ -459,6 +553,9 @@ void gxCpWrite(u32 off, u16 v) {
         break;
     case 0x38: case 0x3A:
         s_cpRp = regPair(0x38, 0x3A) & 0x03FFFFE0;
+#ifdef R2_XBOX
+        s_drawPtr = s_cpRp;
+#endif
         s_cmd.clear();
         break;
     case 0x3C: case 0x3E:
