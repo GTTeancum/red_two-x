@@ -41,6 +41,7 @@ extern volatile uint64_t r2gpu_vblankTsc;   // the time stamp counter at the las
 extern volatile uint32_t r2gpu_drawTsc;     // cycles the GPU took from the start to the end of the last frame it finished
 extern volatile uint32_t r2gpu_drawnShown;  // frames the GPU started in the buffer on the screen (none, if it waits as it should)
 extern uint32_t r2gpu_nudges;               // times it had to be told of a flip a second time (none, too)
+extern uint32_t r2gpu_pixels, r2gpu_pixelFrames;  // pixels drawn in the frames that had them counted (one in eight)
 extern volatile uint32_t r2gpu_samples, r2gpu_busySamples;  // times a timer looked at the GPU (1 kHz), and found it working
 typedef struct {
     uint32_t source, cls, method, data;

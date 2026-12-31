@@ -296,9 +296,20 @@ uint32_t r2gpu_backBuffer(void) { return pb_FBAddr[s_back] & 0x03FFFFFF; }
 void* r2gpu_backBufferPtr(void) { return (void*)pb_FBAddr[s_back]; }
 uint32_t r2gpu_zetaBuffer(void) { return pb_DSAddr & 0x03FFFFFF; }
 
+static uint32_t s_flips;
+uint32_t r2gpu_pixels, r2gpu_pixelFrames;
+
 void r2gpu_flip(void) {
     if (s_hasMessage) r2gpu_print("%s", s_message), s_hasMessage = 0;
-    uint32_t* p = r2gpu_reserve(16);
+    uint32_t* p = r2gpu_reserve(24);
+    // one frame in eight has its pixels counted (those drawn, not those behind something)
+    const uint32_t turn = s_flips++ & 7;
+    if (turn == 1) {
+        *p++ = R2_M(NV097_GET_REPORT, 1);
+        *p++ = NV097_GET_REPORT_TYPE_ZPASS_PIXEL_CNT << 24 | 0x10;  // (behind the mark: time, count, zero)
+        *p++ = R2_M(NV097_SET_ZPASS_PIXEL_COUNT_ENABLE, 1);
+        *p++ = 0;
+    }
     *p++ = R2_M(NV097_WAIT_FOR_IDLE, 1);
     *p++ = 0;
     *p++ = R2_M(NV20_TCL_PRIMITIVE_3D_PARAMETER_A, 1);
@@ -317,6 +328,13 @@ void r2gpu_flip(void) {
     *p++ = (uint32_t)((s_back + 1) % r2gpu_cfg.buffers);
     *p++ = R2_M(NV20_TCL_PRIMITIVE_3D_FIRE_INTERRUPT, 1);
     *p++ = MARK_START;
+    if (!turn) {
+        if (s_flips > 8) r2gpu_pixels += s_mark[4 + 2], r2gpu_pixelFrames++;  // (the last one's, long done)
+        *p++ = R2_M(NV097_CLEAR_REPORT_VALUE, 1);
+        *p++ = NV097_CLEAR_REPORT_VALUE_TYPE_ZPASS_PIXEL_CNT;
+        *p++ = R2_M(NV097_SET_ZPASS_PIXEL_COUNT_ENABLE, 1);
+        *p++ = 1;
+    }
     r2gpu_commit(p);
     r2gpu_kick();
     s_back = (s_back + 1) % r2gpu_cfg.buffers;
@@ -367,6 +385,8 @@ int r2gpu_init(const R2GpuConfig* cfg) {
     *p++ = 0;
     *p++ = 1;
     *p++ = cfg->buffers;
+    *p++ = R2_M(NV097_SET_CONTEXT_DMA_REPORT, 1);
+    *p++ = 8;  // (the marks' memory)
     r2gpu_commit(p);
     r2gpu_kick();
     KeInitializeTimerEx(&s_sampleTimer, SynchronizationTimer);

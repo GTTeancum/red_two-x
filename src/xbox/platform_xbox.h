@@ -36,6 +36,7 @@ void at(const char* what, u32 value = 0);     // the same for things done many t
 // The processor's own counters (a real one's: XEMU has none), the waits left out
 void perfIdle(bool over);                     // the game thread starts or ends a wait
 void perfReport(u32 frames, u32 workUs);      // to the log, for the frames since the last report
+u32 leastFreeKiB();                          // of memory, since the start
 std::string dataDir();                        // where the program sits (D:\), for the disc image
 std::string saveDir();                        // the memory card's folder: E:\UDATA\<title ID>\, or D:\ if there is no writing there
 

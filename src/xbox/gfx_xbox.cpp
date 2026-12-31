@@ -3239,6 +3239,7 @@ void vblank() {
         logf("gfx", "%u frames in 300 vblanks; a frame: %u draws, %u batches, %u vertices; textures %u of %u KiB, %u entries, %u uploads (%u KiB), %u evicted, %u in place (%u KiB); %u programs, %u combiner setups; vertex programs: %u thousand steps, %u%% for lists",
              u32(s_frames - frames), u32(s_draws / f), u32(s_batches / f), u32(s_verts / f), t.used >> 10, t.pool >> 10, t.entries, t.uploads,
              t.uploadBytes >> 10, t.evictions, t.inPlace, t.inPlaceBytes >> 10, s_vps.count, s_rcs.count, u32(s_vertWork / f / 1000), u32(100 * s_listWork / (s_vertWork + 1)));
+        const u64 steps = s_vertWork;
         s_vertWork = s_listWork = 0;
         if (const u32 k = s_time.frames) {
             const u32* n = s_time.length;
@@ -3246,6 +3247,11 @@ void vblank() {
                  k, s_time.work / k, s_time.worst, s_time.wait / k, s_time.rest / k, s_time.gpu / k, s_time.gpuWorst,
                  r2gpu_samples ? 100 * r2gpu_busySamples / r2gpu_samples : 0, n[0] + n[1], n[2], n[3], n[4], n[5], n[6], r2gpu_drawnShown, r2gpu_nudges);
         }
+        // what a taller picture would cost: the pixels grow with it, the vertices do not
+        logf("gpu", "a frame: %u thousand pixels (%u%% of the screen's), %u thousand vertex program steps, GPU %u us; %u KiB of memory free at the worst moment so far",
+             r2gpu_pixelFrames ? r2gpu_pixels / r2gpu_pixelFrames / 1000 : 0, r2gpu_pixelFrames ? r2gpu_pixels / r2gpu_pixelFrames * 100 / (s_width * s_height) : 0, u32(steps / f / 1000),
+             u32(u64(r2gpu_samples ? r2gpu_busySamples * 1000ull / f : 0)), xbox::leastFreeKiB());
+        r2gpu_pixels = r2gpu_pixelFrames = 0;
         xbox::perfReport(s_time.frames, s_time.work);
         r2gpu_samples = r2gpu_busySamples = 0;
         s_time.gpu = s_time.gpuWorst = 0;

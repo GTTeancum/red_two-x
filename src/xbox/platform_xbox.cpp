@@ -278,8 +278,15 @@ u32 aramTouchedKiB();  // hw.cpp
 
 u32 fiberStackUsedKiB();  // threads.cpp (R2_XBOX)
 static u32 s_frames = 0;
+static u32 s_leastFree = ~0u;  // pages
+namespace xbox { u32 leastFreeKiB() { return s_leastFree * 4; } }
 void viFrameHook() {
     s_frames++;
+    if (s_frames % 4 == 0) {
+        MM_STATISTICS ms;
+        ms.Length = sizeof ms;
+        if (NT_SUCCESS(MmQueryStatistics(&ms))) s_leastFree = std::min(s_leastFree, u32(ms.AvailablePages));
+    }
     gfx::vblank();
     if (s_frames % 300 == 0) {
         const GxStats& g = gxStats();
