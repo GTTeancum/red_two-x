@@ -59,9 +59,9 @@ port: add `-device lpc47m157 -serial file:serial.log` to XEMU's command line.
 | Part | |
 | --- | --- |
 | Boot, threads, VM paging, disc, memory card | working in XEMU |
-| Rendering (GX on the NV2A) | logos, menus, hangar, Death Star Attack and Ison Corridor draw well; surfaces with more than four textures (the ground on Tatooine and Hoth) and bump mapping are missing |
+| Rendering (GX on the NV2A) | menus, hangar and the opening scenes of all 17 missions draw right in XEMU; indirect textures (the ripple of heat haze) are missing, two setups with many stages are approximate |
 | Controllers | working in XEMU through its emulated USB controller; rumble untested |
 | Sound (MusyX DSP emulation, AC97 output) | working in XEMU |
 | Video modes | 480i and 480p, 4:3 and 16:9 (a wider view) |
-| Speed | about 30 frames a second estimated in Death Star Attack; the GameCube's own rate is the goal |
+| Speed | estimated from a cache model, processor only: 8 of 17 missions reach 30 frames a second in their opening scenes, 6 come to 21 to 28, Strike at the Core 18, Revenge on Yavin 13; not yet measured on a console |
 | 720p | set aside for now |
