@@ -55,6 +55,9 @@ static volatile int s_drawing;
 #define MARK_START 0x7252  // the GPU starts a frame (NV097_NO_OPERATION's data; pbkit's own are small)
 
 static VOID __stdcall kitDpc(PKDPC dpc, PVOID ctx, PVOID a, PVOID b);
+
+static int refused(void);
+static void kitShow(void) {}
 #define KeInitializeDpc(dpc, routine, ctx) (KeInitializeDpc)(dpc, kitDpc, ctx)
 
 // pbkit's messages. Most come from its interrupt routine, where nothing may wait (the log can): they
@@ -85,11 +88,19 @@ static void kitMessage(const char* fmt, ...) {
 #define XVideoGetMode kitVideoMode
 #define NtPulseEvent vblankPulse
 #define debugPrint kitMessage  // (its errors: the screen is ours)
+// At a refused command pbkit's interrupt routine puts nxdk's frame buffer on the screen (it is gone by
+// then) and waits for ever. kitDpc takes the first of them, but others come while pbkit's loop runs.
+// Its one Sleep, in that endless loop, leaves the loop, and its call to show that screen (no argument;
+// the definition has "void") does nothing.
+#define Sleep(ms) if (refused()) break
+#define pb_show_debug_screen(...) kitShow##__VA_ARGS__(__VA_ARGS__)
 #include <pbkit/pbkit.c>
 #undef MmAllocateContiguousMemoryEx
 #undef XVideoGetMode
 #undef NtPulseEvent
 #undef debugPrint
+#undef Sleep
+#undef pb_show_debug_screen
 #undef KeInitializeDpc
 
 static uint32_t *s_head, *s_end;  // the ring; s_end leaves room for the jump back
@@ -99,6 +110,19 @@ static uint32_t* s_limit;         // up to here (exclusive) nothing unread is ov
 static int s_back = 1;            // index of the buffer being drawn
 static uint32_t s_fence;          // the last mark sent
 static volatile uint32_t* s_mark; // the GPU writes the marks here
+
+// A command the GPU has refused (XEMU never refuses one): noted for the log, and left out.
+static int refused(void) {
+    R2GpuError* e = &r2gpu_errors[r2gpu_errorCount & 15];
+    e->source = VIDEOREG(NV_PGRAPH_NSOURCE);
+    e->cls = VIDEOREG(NV_PGRAPH_CTX_SWITCH1) & NV_PGRAPH_CTX_SWITCH1_GRCLASS;
+    e->method = VIDEOREG(NV_PGRAPH_TRAPPED_ADDR) & NV_PGRAPH_TRAPPED_ADDR_MTHD;
+    e->data = VIDEOREG(NV_PGRAPH_TRAPPED_DATA_LOW);
+    r2gpu_errorCount++;
+    VIDEOREG(NV_PGRAPH_INTR) = NV_PGRAPH_INTR_NOTIFY_RESET | NV_PGRAPH_INTR_ERROR_RESET;
+    VIDEOREG(NV_PGRAPH_FIFO) = NV_PGRAPH_FIFO_ACCESS_ENABLE;
+    return 1;
+}
 
 // pbkit's interrupt routine halts the console at the first command the GPU refuses; and it has no
 // use for the marks a frame starts and ends with. Both are taken here before it runs.
@@ -118,14 +142,7 @@ static VOID __stdcall kitDpc(PKDPC dpc, PVOID ctx, PVOID a, PVOID b) {
                     VIDEOREG(NV_PGRAPH_FIFO) = NV_PGRAPH_FIFO_ACCESS_ENABLE;
                 }
             } else {
-                R2GpuError* e = &r2gpu_errors[r2gpu_errorCount & 15];
-                e->source = source;
-                e->cls = VIDEOREG(NV_PGRAPH_CTX_SWITCH1) & NV_PGRAPH_CTX_SWITCH1_GRCLASS;
-                e->method = method;
-                e->data = data;
-                r2gpu_errorCount++;
-                VIDEOREG(NV_PGRAPH_INTR) = NV_PGRAPH_INTR_NOTIFY_RESET | NV_PGRAPH_INTR_ERROR_RESET;
-                VIDEOREG(NV_PGRAPH_FIFO) = NV_PGRAPH_FIFO_ACCESS_ENABLE;
+                refused();
             }
         }
     }

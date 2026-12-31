@@ -1113,7 +1113,7 @@ bool bindTextures(VpKey& k, bool look) {
         *p++ = R2_M(NV097_SET_TEXTURE_ADDRESS + at, 4);
         *p++ = ws | (wt << 8) | (3u << 16);
         *p++ = NV097_SET_TEXTURE_CONTROL0_ENABLE | (u32(t->levels > 1 ? (t->levels - 1) << 8 : 0) << 6);
-        *p++ = t->pitchReg;
+        *p++ = t->pitchReg ? t->pitchReg : 64u << 16;  // (a swizzled texture has none, but the GPU refuses 0)
         *p++ = (u32(bias * 8) & 0x1FFF) | 0x2000 | (mn << 16) | (mg << 24);
         *p++ = R2_M(NV097_SET_TEXTURE_IMAGE_RECT + at, 2);
         *p++ = t->rect;
@@ -1243,6 +1243,13 @@ void flushState() {
         if (s_bp[0] & 0x80000) {
             for (int c = 0; c < 4; c++) m[2][c] = s_plane[0] * m[0][c] + s_plane[1] * m[1][c];
             oz = s_plane[0] * o[0] + s_plane[1] * o[1] + s_plane[2];
+        }
+        if (z == 1) {
+            // The GPU throws out what a rounding puts just outside the planes (a menu drawn right on
+            // the near one; XEMU keeps it): all depths go a little inward, 2 of 16.7 million at the planes
+            constexpr float kIn = 1.f - 4.f / 16777215.f;
+            for (float& f : m[2]) f *= kIn;
+            oz = oz * kIn + 2.f;
         }
         for (int r = 0; r < 3; r++)
             for (int c = 0; c < 4; c++) p = putf(p, m[r][c]);
@@ -2942,6 +2949,7 @@ void meshList(u32 addr, u32 size) {
 }
 
 void groundRoom(u32 guest, u32 vertices) {
+    runEnd(), endBatch();
     if (s_ground.mapped) {
         r2gpu_wait(r2gpu_fence());
         MmUnmapIoSpace(s_ground.mapped, s_ground.vertices * 2 * sizeof(GroundVertex) + 64);
@@ -2969,6 +2977,7 @@ bool groundReady() { return s_ground.mapped; }
 GroundVertex* groundStart(u32 guest) {
     if (!s_ground.mapped || !s_ground.has(guest & 0x03FFFFFF)) return nullptr;
     if (s_running) runEnd();
+    endBatch();  // (the GPU refuses a fence between BEGIN and END)
     s_ground.fence[s_ground.now] = r2gpu_fence();
     s_ground.now ^= 1;
     r2gpu_wait(s_ground.fence[s_ground.now]);
@@ -3100,7 +3109,7 @@ bool init(int, char**, std::string&, const std::string&) {
         XVideoSetFB(reinterpret_cast<unsigned char*>(r2gpu_backBuffer()));  // (a physical address)
         MmFreeContiguousMemory(fb);
     }
-    g_texBeforeWait = runEnd;
+    g_texBeforeWait = [] { runEnd(), endBatch(); };
     if (!texInit(2 * 1024 * 1024)) {
         logf("gfx", "no memory for textures");
         return false;
