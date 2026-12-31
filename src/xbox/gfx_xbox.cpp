@@ -2044,7 +2044,7 @@ void keepOldestList() {
     while (*b >= 0 && *b != s_listTail) b = &s_lists[*b].next;
     s_lists[s_listHead] = e;
     if (*b >= 0) *b = s16(s_listHead);
-    s_listNext = e.at + e.dwords;
+    if (e.dwords) s_listNext = e.at + e.dwords;
     e.addr = 0;
     e.cmd = nullptr, e.cmdWords = 0;  // (the new entry's)
     s_listHead = (s_listHead + 1) % kLists, s_listTail = (s_listTail + 1) % kLists;
@@ -2052,8 +2052,12 @@ void keepOldestList() {
 // Room for n dwords at the ring's head; false: what is drawn these frames leaves none
 bool listRoom(u32 n) {
     if (n > std::max(s_listCut, s_listPoolWords - s_listCut)) return false;
-    for (u32 kept = 0; kept <= s_listPoolWords;) {
+    for (u32 kept = 0, turns = 0; kept <= s_listPoolWords && turns < 2 * kLists; turns++) {
         const List& e = s_lists[s_listTail];
+        // the oldest that has something in the pool is the one in the way (small lists have nothing there)
+        u32 way = s_listTail;
+        while (way != s_listHead && !s_lists[way].dwords) way = (way + 1) % kLists;
+        const u32 at = s_lists[way].at;
         const u32 age = u32(s_frames) - e.lastUse;
         const bool old = e.addr ? age >= 16 : age >= 4;
         if ((s_listHead + 1) % kLists == s_listTail) {  // (no entry left)
@@ -2064,8 +2068,8 @@ bool listRoom(u32 n) {
         const bool first = s_listNext < s_listCut;
         const u32 end = first ? s_listCut : s_listPoolWords;
         const bool wraps = s_listNext + n > end;
-        if (s_listTail == s_listHead || (wraps ? e.at < s_listNext || e.at >= end : e.at >= s_listNext + n || e.at < s_listNext)) {
-            if (!wraps) return true;
+        if (!n || way == s_listHead || (wraps ? at < s_listNext || at >= end : at >= s_listNext + n || at < s_listNext)) {
+            if (!n || !wraps) return true;
             s_listNext = first && end < s_listPoolWords ? end : 0;  // the rest of this part goes, then on in the other
             kept++;
             continue;
@@ -2079,10 +2083,12 @@ bool listRoom(u32 n) {
 
 bool commandRoom(u32 n) {
     if (n > kListCmdMost) return false;
-    while (s_listCmdWords + n > kListCmdMost) {
+    for (u32 turns = 0; s_listCmdWords + n > kListCmdMost; turns++) {
         const List& e = s_lists[s_listTail];
-        if (s_listTail == s_listHead || u32(s_frames) - e.lastUse < (e.addr ? 16u : 4u)) return false;
-        dropOldestList();
+        if (s_listTail == s_listHead || turns == kLists) return false;
+        if (u32(s_frames) - e.lastUse >= (e.addr ? 16u : 4u)) dropOldestList();
+        else if (e.addr && (s_listHead + 1) % kLists != s_listTail) keepOldestList();
+        else return false;
     }
     return true;
 }
@@ -2371,7 +2377,7 @@ bool drawList(u32 addr, const u8* p, u32 size) {
             const u32 v = numbers.count * s_load->dwords, n = numbers.words + kNumberedExtra;
             if (n < plain - plain / 4) most = n, vertices = v, t.numbered = true;  // (what is left to copy at each use counts)
         }
-        if (most + vertices <= kListWords && listRoom(vertices) && commandRoom(most)) t.cmd = static_cast<u32*>(malloc(4 * most));
+        if (most + vertices <= kListWords && commandRoom(most) && listRoom(vertices)) t.cmd = static_cast<u32*>(malloc(4 * most));
         if (!t.cmd) {
             s_listStats.loose++;
             w = {addr, frame + 120};
