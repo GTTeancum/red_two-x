@@ -260,7 +260,13 @@ static bool runPipe(u32 n) {
 }
 
 // The complete bursts in the buffer go to the CPU FIFO; what is left of the last one stays.
+#ifdef R2_XBOX
+void (*g_pipeTaker)() = nullptr;
+#endif
 void pipeSync() {
+#ifdef R2_XBOX
+    if (g_pipeTaker) return g_pipeTaker();
+#endif
     const u32 have = u32(g_pipe - g_pipeBuf), n = have & ~31u;
     if (!n || s_inPipe) return;
     s_stats.bytes += n;

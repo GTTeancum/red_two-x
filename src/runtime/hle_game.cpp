@@ -1072,7 +1072,13 @@ void hle_HeightTerrainSpans(Ctx& c) {
 // call is the number of records used: the most so far is logged (every 512 more), and once a
 // count the list cannot hold.
 static u32 s_tilesMax = 0;
+#ifdef R2_XBOX
+bool groundTiles(Ctx& c, u32 room);  // height_xbox.cpp
+#endif
 void hle_HeightTerrainTiles(Ctx& c) {
+#ifdef R2_XBOX
+    if (groundTiles(c, s_tileListRecords)) return;
+#endif
     ORIG(HeightTerrainTiles)(c);
     const u32 kState = GA(0x7FDF5E60u);
     const u32 buckets = rd32(kState + 0xBC);

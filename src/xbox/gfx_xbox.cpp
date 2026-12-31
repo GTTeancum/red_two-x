@@ -25,6 +25,7 @@
 #include "nv2a_kit.h"
 #include "nv2a_rc.h"
 #include "nv2a_tex.h"
+#include "ground_xbox.h"
 #include "x86_emit.h"
 #include "nv2a_vp.h"
 #include "platform_xbox.h"
@@ -354,6 +355,7 @@ struct Loader {
     u32 fmt[16];
     float posScale = 1.f, texScale[4] = {1.f, 1.f, 1.f, 1.f};
     bool normal = false;
+    bool ground = false;   // the chip reads the vertices itself (groundRoom)
     u8 colors = 0;
     u8 texIn[4];           // GX texture coordinate sets the units read, by input slot
     int texInCount = 0;
@@ -369,6 +371,29 @@ Loader* s_load = &s_noLoader;
 const u8* s_array[12];     // host pointers of the vertex arrays
 u32 s_arrayStride[12];
 u32 s_vatIndex = 0;        // the vertex format the loader is for
+
+// The heightmap terrain's vertices (ground_xbox.h)
+struct Ground {
+    u32 guest = 0;                    // the game's buffers: their physical address
+    u32 bytes = 0, vertices = 0;
+    GroundVertex* buffer[2] = {};     // write-combined
+    u32 phys[2] = {}, fence[2] = {};
+    void* mapped = nullptr;
+    int now = 0;
+    u32 bound = 0;                    // where the chip reads at present
+    bool has(u32 addr) const { return addr - guest < bytes; }
+} s_ground;
+void groundBind() {  // where the vertices are
+    const u32 at = s_ground.phys[s_ground.now];
+    if (s_ground.bound == at) return;
+    s_ground.bound = at;
+    u32* p = reserve(8);
+    const auto slot = [&](u32 i, u32 offset) { p = put(p, NV097_SET_VERTEX_DATA_ARRAY_OFFSET + 4 * i, at + offset); };
+    slot(0, 0), slot(2, 8);
+    slot(3, 12), slot(4, 4);
+    commit(p);
+}
+constexpr u32 kBreakVertexCache = 0x1710, kArrayElement16 = 0x1800, kArrayElement32 = 0x1808;
 
 float fracScale(u32 frac) { return 1.f / float(1u << frac); }
 
@@ -462,6 +487,14 @@ void buildLoader(Loader& L, u32 lo, u32 hi, u32 A, u32 B, u32 C, u8 wanted, cons
         if (f >> 4) f |= (L.dwords * 4) << 8;
 }
 
+// The loader for draws from the ground's vertex buffer
+void groundLoader(Loader& L, u32 lo, u32 A, const u8* texIdx) {
+    buildLoader(L, lo, 0, A, 0, 0, 0, texIdx);
+    L.ground = true;
+    for (u32& f : L.fmt)
+        if (f >> 4) f = (f & 0xFF) | sizeof(GroundVertex) << 8;
+}
+
 // The loader for the vertex format and what the units read of it
 void selectLoader(u32 vat) {
     const u32 lo = s_sizer.vcdLo;
@@ -481,7 +514,8 @@ void selectLoader(u32 vat) {
             const u32 g = s_xr[0x40 + __builtin_ctz(m)].u, row = (g >> 7) & 31;
             if (((g >> 4) & 7) <= 1 && row >= 5 && row < 13) wanted |= u8(1u << (row - 5));
         }
-    u32 key[8] = {lo, s_sizer.vcdHi, s_sizer.vatA[vat], s_sizer.vatB[vat], s_sizer.vatC[vat], wanted, 0, 1};
+    const bool ground = (lo >> 9 & 3) == 3 && s_ground.has(s_cp[0xA0] & 0x03FFFFFF);
+    u32 key[8] = {lo, s_sizer.vcdHi, s_sizer.vatA[vat], s_sizer.vatB[vat], s_sizer.vatC[vat], wanted, 0, ground ? 2u : 1u};
     memcpy(&key[6], texIdx, 4);
     if (sameWords(s_load->key, key)) return;
     const u32 hash = (key[0] ^ key[1] * 5 ^ key[2] * 9 ^ key[3] * 17 ^ key[4] * 33 ^ key[5] << 24 ^ key[6]) * 0x9E3779B1u;
@@ -493,8 +527,12 @@ void selectLoader(u32 vat) {
         }
     static u32 made = 0;
     Loader& L = s_loaders[s_loaderCount < 64 ? s_loaderCount++ : made % 64];
-    buildLoader(L, lo, key[1], key[2], key[3], key[4], wanted, texIdx);
-    compileLoader(L, s_loaderCode[&L - s_loaders]);
+    if (ground) {
+        groundLoader(L, lo, key[2], texIdx);
+    } else {
+        buildLoader(L, lo, key[1], key[2], key[3], key[4], wanted, texIdx);
+        compileLoader(L, s_loaderCode[&L - s_loaders]);
+    }
     memcpy(L.key, key, sizeof key);
     hashes[&L - s_loaders] = hash;
     L.id = ++made;
@@ -1754,6 +1792,28 @@ void traceDraw(const u8* p, u32 prim, u32 count) {
 }
 
 // --- drawing -----------------------------------------------------------------------------------------
+// The vertices' numbers of a draw command, two a dword (the first index of each vertex: all of them are the same)
+u32 s_elements[2048];
+u32 groundElements(const u8* p, u32 len, u32 n, u32 count) {
+    const u32 size = (len - 3) / n;
+    const u8* s = p + 3 + s_load->mtxBytes;
+    u32* o = s_elements;
+    count = std::min(count, 4000u);
+    for (u32 i = 0; i + 1 < count; i += 2, s += 2 * size) *o++ = gxBe16(s) | gxBe16(s + size) << 16;
+    if (count & 1) *o++ = gxBe16(s);
+    return count;
+}
+u32* putElements(u32* p, u32 nv, u32 count) {
+    p = put(p, NV097_SET_BEGIN_END, nv);
+    if (count > 1) {
+        *p++ = R2_MN(kArrayElement16, count / 2);
+        memcpy(p, s_elements, 4 * (count / 2));
+        p += count / 2;
+    }
+    if (count & 1) p = put(p, kArrayElement32, s_elements[count / 2]);
+    return put(p, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_END);
+}
+
 [[gnu::noinline]] void draw(const u8* p, u32 len) {
     const u32 vat = p[0] & 7, prim = (p[0] >> 3) & 7, n = gxBe16(p + 1);
     if (!n || !(s_sizer.vcdLo >> 9 & 3)) return;
@@ -1795,12 +1855,22 @@ void traceDraw(const u8* p, u32 prim, u32 count) {
     if (s_open && (s_open != nv || !joins)) endBatch();
     s_draws++;
     s_verts += count;
-    if (again && count * s_load->dwords < kRunDraw - 8 && (s_running || runStart())) {
+    if (s_load->ground) {
+        endBatch();
+        count = groundElements(p, len, n, count);
+        if (!s_running) groundBind();
+    }
+    if (again && count * (s_load->ground ? 1 : s_load->dwords) < kRunDraw - 8 && (s_running || runStart())) {
         static u32 words[kRunDraw];
-        u32* o = put(words, NV097_SET_BEGIN_END, nv);
-        *o++ = R2_MN(NV097_INLINE_ARRAY, count * s_load->dwords);
-        convert(p + 3, count, o);
-        o = put(o, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_END);
+        u32* o = words;
+        if (s_load->ground) {
+            o = putElements(o, nv, count);
+        } else {
+            o = put(o, NV097_SET_BEGIN_END, nv);
+            *o++ = R2_MN(NV097_INLINE_ARRAY, count * s_load->dwords);
+            convert(p + 3, count, o);
+            o = put(o, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_END);
+        }
         if (runDraw(words, u32(o - words), count)) {
             s_batches++;
             return;
@@ -1810,6 +1880,14 @@ void traceDraw(const u8* p, u32 prim, u32 count) {
     }
     for (int pass = 0;;) {
         s_vertWork += count * s_vp->length;
+        if (s_load->ground) {
+            commit(putElements(reserve(count / 2 + 8), nv, count));
+            s_batches++;
+            if (++pass >= s_passes) break;
+            toPass(pass);
+            flushState();
+            continue;
+        }
         const u8* s = p + 3;
         const u32 dw = s_load->dwords;
         if (!s_open) {
@@ -2502,13 +2580,16 @@ u32 s_xfStride[4] = {4, 4, 4, 4};
 
 [[gnu::noinline]] void cp(u32 reg, u32 v) {
     s_sizer.cp(u8(reg), v);
-    if (!set(s_cp[reg], v)) return;
+    const u32 was = s_cp[reg];
+    if (was == v) return;
+    s_cp[reg] = v;
     switch (reg >> 4) {
     case 5: case 6: s_dirty |= kDFormat; break;
     case 7: case 8: case 9:
         if ((reg & 7) == s_vatIndex) s_dirty |= kDFormat;
         break;
     case 0xA:
+        if (reg == 0xA0 && s_ground.has(was & 0x03FFFFFF) != s_ground.has(v & 0x03FFFFFF)) s_dirty |= kDFormat;
         if (reg < 0xAC) s_array[reg - 0xA0] = physPtr(v & 0x03FFFFFF, 1);
         else s_xfArray[reg - 0xAC] = physPtr(v & 0x03FFFFFF, 1);
         break;
@@ -2641,7 +2722,182 @@ void initState() {
     commit(p);
 }
 
+// --- the heightmap terrain (ground_xbox.h) -----------------------------------------------------------
+// the numbers of a piece's vertices, as one strip: its rows, with nothing drawn from one to the next
+u32* pieceElements(u32* o, const GroundPiece& g) {
+    const u32 n = g.squares + 1;
+    u32 a = g.first;
+    for (u32 r = 0; r < g.squares; r++) {
+        u32 pair = a | (a + g.stride) << 16;
+        if (r) *o = (*(o - 1) >> 16) | a << 16, o++;
+        for (u32 i = 0; i < n; i++, pair += 0x10001) *o++ = pair;
+        a += g.stride;
+    }
+    return o;
+}
+inline u32 pieceWords(const GroundPiece& g) { return g.squares * (g.squares + 2u) - 1; }
+
+// The units whose texture is a piece's own (map 0), and whether they can do with another offset alone
+struct PieceUnits {
+    u32 unit[4], count = 0;
+    void find() {
+        count = 0;
+        for (u32 u = 0; u < s_rc->units; u++)
+            if (!s_rc->unit[u].map) unit[count++] = u;
+    }
+    bool take(const Tex& t) const {
+        for (u32 i = 0; i < count; i++) {
+            const Tex& b = s_boundCopy[unit[i]];
+            if (t.format != b.format || t.pitchReg != b.pitchReg || t.rect != b.rect || t.palette != b.palette || t.levels != b.levels || t.hole != b.hole || t.su != b.su || t.sv != b.sv) return false;
+        }
+        return true;
+    }
+};
+
 }  // namespace
+
+void groundRoom(u32 guest, u32 vertices) {
+    if (s_ground.mapped) {
+        r2gpu_wait(r2gpu_fence());
+        MmUnmapIoSpace(s_ground.mapped, s_ground.vertices * 2 * sizeof(GroundVertex) + 64);
+    }
+    s_ground = {};
+    s_dirty |= kDFormat;
+    if (!guest || vertices < 64 || vertices > 0x10000) return;
+    // the caches let go of what they hold of it: from here on it is only written past them
+    __asm__ volatile("wbinvd");
+    const u32 phys = (g_mem1Phys + (guest & 0x03FFFFFF) + 63) & ~63u;
+    u8* const at = static_cast<u8*>(MmMapIoSpace(phys, vertices * 2 * sizeof(GroundVertex) + 64, PAGE_READWRITE | PAGE_WRITECOMBINE));
+    if (!at) return logf("gfx", "no addresses for the ground's vertices");
+    s_ground.mapped = at;
+    s_ground.guest = guest & 0x03FFFFFF, s_ground.bytes = vertices * 33, s_ground.vertices = vertices;
+    for (u32 i = 0; i < 2; i++) {
+        s_ground.buffer[i] = reinterpret_cast<GroundVertex*>(at) + i * vertices;
+        s_ground.phys[i] = phys + i * vertices * sizeof(GroundVertex);
+        s_ground.fence[i] = r2gpu_fence();
+    }
+    logf("gfx", "the ground: room for %u vertices, twice", vertices);
+}
+
+bool groundReady() { return s_ground.mapped; }
+
+GroundVertex* groundStart(u32 guest) {
+    if (!s_ground.mapped || !s_ground.has(guest & 0x03FFFFFF)) return nullptr;
+    if (s_running) runEnd();
+    s_ground.fence[s_ground.now] = r2gpu_fence();
+    s_ground.now ^= 1;
+    r2gpu_wait(s_ground.fence[s_ground.now]);
+    u32* p = reserve(2);
+    commit(put(p, kBreakVertexCache, 0));
+    return s_ground.buffer[s_ground.now];
+}
+
+bool groundDraw(GroundPiece* piece, u32 count, int matrix) {
+    if (!count || s_skipDraws || bits(s_bp[0], 14, 2) == 3) return true;
+    s_lastCulled = false;
+    if (s_passFresh) choosePlace();
+    if (s_vatIndex) s_vatIndex = 0, s_dirty |= kDFormat;
+    // where a texture lies: 1/64 of it is left at each side
+    constexpr float kScale = 0.96875f / 128.f;
+    const auto move = [](s32 at) { return (2.f + -0.96875f * float(at * 128)) / 128.f; };
+    Word* const m = &s_xf[4 * std::max(matrix, 0)];
+    if (matrix >= 0) {
+        bp(0x94000000u | piece[0].image);
+        m[0].f = kScale, m[1].f = 0.f, m[2].f = 0.f, m[3].f = move(piece[0].column);
+        m[4].f = 0.f, m[5].f = 0.f, m[6].f = kScale, m[7].f = move(piece[0].row);
+        for (const int r : {matrix, matrix + 1}) s_mtxDirty[r >> 5] |= 1u << (r & 31);
+        s_dirty |= kDMtx;
+    }
+    if (s_dirty && s_wide) widen(nullptr, 0, 0, 0);
+    if (s_running) runEnd();
+    endBatch();
+    toPass(0);
+    if (s_dirty) flushState();
+    if (!s_load->ground) return false;
+    if (s_clipBottom <= s_clipTop) return true;
+    groundBind();
+    s_drawnTop = std::min(s_drawnTop, s_clipTop);
+    s_drawnBottom = std::max(s_drawnBottom, s_clipBottom);
+    PieceUnits own;
+    u32 image = piece[0].image, verts = 0;
+    s32 column = piece[0].column, row = piece[0].row;
+    Tex like{};  // what the first pass found for every piece with an offset
+    for (int pass = 0;;) {
+        if (matrix < 0) {  // they are one strip
+            for (u32 i = 0; i < count;) {
+                u32 n = 0, words = 0;
+                for (; i + n < count && words + pieceWords(piece[i + n]) + 1 < 1800; n++) words += pieceWords(piece[i + n]) + 1;
+                words--;
+                u32* p = reserve(words + 8);
+                p = put(p, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_TRIANGLE_STRIP);
+                *p++ = R2_MN(kArrayElement16, words);
+                for (u32 k = 0; k < n; k++) {
+                    if (k) *p = (piece[i + k].first << 16) | (piece[i + k - 1].first + piece[i + k - 1].stride * piece[i + k - 1].squares + piece[i + k - 1].squares), p++;
+                    p = pieceElements(p, piece[i + k]);
+                }
+                commit(put(p, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_END));
+                i += n;
+                s_batches++;
+                if (!pass) verts += 2 * words;
+            }
+        } else {
+            own.find();
+            const u32 mode1 = s_bp[0x84], levels = bits(s_bp[0x80], 5, 2) && bits(mode1, 8, 8) > 0 ? (bits(mode1, 8, 8) + 15) / 16 + 1 : 1;
+            bool alike = own.count && pass && own.take(like);  // (the first pass has looked the textures up)
+            for (u32 i = 0; i < count; i++) {
+                GroundPiece& g = piece[i];
+                const u32 words = pieceWords(g);
+                bool bind = false;
+                if (g.image != image && own.count) {
+                    s_bp[0x94] = image = g.image;
+                    if (!(alike && g.offset)) {
+                        const Tex* t = texGet(s_bp[0x88], s_bp[0x94], s_bp[0x98], levels);
+                        g.offset = t && own.take(*t) ? t->offset : 0;
+                        if (!g.offset) {
+                            s_dirty |= kDTex | kDTev;
+                            flushState();
+                            own.find();
+                        }
+                    }
+                    bind = g.offset;
+                } else if (!i && own.count && !pass) {
+                    g.offset = s_boundCopy[own.unit[0]].offset;
+                }
+                u32* p = reserve(8 + 16 + words + 8);
+                if (bind)
+                    for (u32 k = 0; k < own.count; k++) {
+                        const u32 u = own.unit[k];
+                        p = put(p, NV097_SET_TEXTURE_OFFSET + 64 * u, g.offset);
+                        s_boundCopy[u].offset = g.offset;
+                        s_bound[u].regs[3] = s_bp[0x94];
+                    }
+                if (g.row != row || g.column != column) {
+                    column = g.column;
+                    m[3].f = move(column);
+                    const bool both = g.row != row;
+                    if (both) row = g.row, m[7].f = move(row);
+                    p = constants(p, kCMtx + u32(matrix), both ? 2 : 1);
+                    memcpy(p, m, both ? 32 : 16);
+                    p += both ? 8 : 4;
+                }
+                p = put(p, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_TRIANGLE_STRIP);
+                *p++ = R2_MN(kArrayElement16, words);
+                p = pieceElements(p, g);
+                commit(put(p, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_END));
+                if (!pass) verts += 2 * words;
+            }
+            s_batches += count;
+            if (!pass && own.count) like = s_boundCopy[own.unit[0]];
+        }
+        s_vertWork += verts * s_vp->length;
+        if (++pass >= s_passes) break;
+        toPass(pass);
+        flushState();
+    }
+    s_draws += count, s_verts += verts;
+    s_bpLast[0x94] = 0x94000000u | s_bp[0x94];
+    return true;
+}
 
 bool init(int, char**, std::string&, const std::string&) {
     R2GpuConfig c{640, 480, 4, 2, 512 * 1024};

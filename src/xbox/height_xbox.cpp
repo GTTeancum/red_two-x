@@ -1,9 +1,15 @@
 // The rows of the heightmap terrain's vertices (Hoth, Tatooine, Endor...), which the game makes anew
 // every frame: decomp/src/Engine/HeightTerrain.cpp has them as C++, this is the same in whole numbers.
 // A vertex is 11 bytes: x, height (128ths), z, shade, alpha and the normal; a corner of the map 7:
-// height, normal (3) and what is not used here.
+// height, normal (3) and what is not used here. The vertices go straight into a buffer the graphics chip
+// reads, in its own format, and the blocks of the map out as numbers of vertices: gfx::groundDraw.
 #include <string.h>
 
+#include <algorithm>
+#include <utility>
+
+#include "ground_xbox.h"
+#include "hw/gx_fifo.h"
 #include "gen.h"
 #include "runtime.h"
 #include "table.h"
@@ -25,21 +31,18 @@ struct Place {  // RowPlace
     }
 };
 
-// Vertices go to the gather pipe (the game has it lead to its vertex buffer meanwhile).
+// Where the vertices go: the chip's own buffer (ground_xbox.h; write-combined: written once, in order).
+gfx::GroundVertex* s_out = nullptr;
+
+inline void putVertex(u32 xy, u32 z, u32 shade, u32 alpha, s32 nx, s32 ny, s32 nz) {
+    gfx::GroundVertex* const v = s_out++;
+    v->xy = xy;
+    v->z = (z & 0xFFFF) | shade << 24;
+    v->normal = (u32(nx) << 3 & 0x7FF) | (u32(ny) << 3 & 0x7FF) << 11 | u32(nz) << 24;
+    v->color = alpha << 24 | shade * 0x010101u;
+}
 struct Out {
-    u8* p = g_pipe;
-    void room() {
-        if (p < g_pipeEnd - 64) return;
-        g_pipe = p;
-        pipeSync();
-        p = g_pipe;
-    }
-    void put(u32 x, s32 height, u32 z, u32 shade, u32 alpha, s32 nx, s32 ny, s32 nz) {
-        u32 w[2] = {__builtin_bswap32(x << 16 | (u32(height) & 0xFFFF)), __builtin_bswap32(z << 16 | shade << 8 | alpha)};
-        memcpy(p, w, 8);
-        p[8] = u8(nx), p[9] = u8(ny), p[10] = u8(nz);
-        p += kVertex;
-    }
+    static void put(u32 x, s32 height, u32 z, u32 shade, u32 alpha, s32 nx, s32 ny, s32 nz) { putVertex((x & 0xFFFF) | u32(height) << 16, z, shade, alpha, nx, ny, nz); }
 };
 
 // n / 2^k as the processor stores a float: toward zero
@@ -88,7 +91,6 @@ void rowLast(Args a) {
     Place own = a.place(3, 3);
     s32 n = a.count;
     do {
-        o.room();
         const s8* const c = own.corner;
         s32 height = c[0] * 128;
         if (a.morph > 0) {  // down to -256, by the square of the part
@@ -102,8 +104,6 @@ void rowLast(Args a) {
         own.nextAround();
     } while (--n);
     a.keep(3, own);
-    g_pipe = o.p;
-    if (o.p >= g_pipeEnd) pipeSync();
 }
 
 // A corner that the next level has too: on its way to that one
@@ -117,7 +117,6 @@ void rowOuter(Args a) {
     Out o;
     Place own = a.place(3, 3), next = a.place(1, 1), to = a.place(0, 0);
     for (s32 n = a.count >> 1; n; n--) {
-        o.room();
         putOuter(o, a, own, to);
         own.next();
         a.go();
@@ -135,12 +134,9 @@ void rowOuter(Args a) {
         next.nextAround();
         own.nextAround();
     }
-    o.room();
     putOuter(o, a, own, to);
     own.next();
     a.keep(0, to, false), a.keep(1, next), a.keep(3, own);
-    g_pipe = o.p;
-    if (o.p >= g_pipeEnd) pipeSync();
 }
 
 void rowInner(Args a) {
@@ -153,7 +149,6 @@ void rowInner(Args a) {
         else putCorner(o, a.x, a.z, own.corner, *own.shade, 255);
     };
     for (s32 i = 0;; i++) {
-        o.room();
         if (a.morph >= kMorphed && !i) putCorner(o, a.x, a.z - u32(a.way), above.corner, *above.shade, 0);
         else if (a.morph >= kMorphed && i == last) putCorner(o, a.x, a.z + u32(a.way), below.corner, *below.shade, 0);
         else put();
@@ -167,62 +162,238 @@ void rowInner(Args a) {
         own.nextAround();
     }
     a.keep(0, above), a.keep(2, below), a.keep(3, own);
-    g_pipe = o.p;
-    if (o.p >= g_pipeEnd) pipeSync();
 }
 
-#ifdef R2_XBOX_SERIAL
-// Test builds: now and then the game's own code after it, from the same state, and whether the bytes agree
-void check(Ctx& c, const char* name, void (*orig)(Ctx&), void (*row)(Args)) {
-    static u32 turn = 0, wrong = 0, near = 0, checked = 0;
-    static u8 made[1600];
-    const Args a(c);
-    const u32 bytes = u32(a.count >> 1) * 2 * kVertex + kVertex;
-    if (++turn & 63 || bytes > sizeof made) return row(a);
-    u32 kept[2][12];
-    const auto state = [&](u32* k) {
-        for (int i = 0; i < 4; i++) k[i] = rd32(a.corners + 4 * i), k[4 + i] = rd32(a.left + 4 * i), k[8 + i] = rd32(a.shades + 4 * i);
-    };
-    u32 before[12];
-    state(before);
-    pipeSync();
-    u8* const from = g_pipe;
-    row(a);
-    const u32 n = u32(g_pipe - from);
-    memcpy(made, from, n);
-    g_pipe = from;
-    state(kept[0]);
-    for (int i = 0; i < 4; i++) wr32(a.corners + 4 * i, before[i]), wr32(a.left + 4 * i, before[4 + i]), wr32(a.shades + 4 * i, before[8 + i]);
-    orig(c);
-    state(kept[1]);
-    if (const u32 k = n - u32(g_pipe - from); k && !(k & 31)) return;  // (an interrupt moved the bursts on)
-    checked++;
-    if (u32(g_pipe - from) != n || memcmp(kept[0], kept[1], sizeof kept[0])) {
-        if (wrong++ < 10) logf("height", "%s: %u bytes for %u, or not the same state after it", name, n, u32(g_pipe - from));
-        return;
+// What the game itself still makes of vertices (the water's, 11 bytes each to the gather pipe) is taken from there
+void takeVertices() {
+    const u8* p = g_pipeBuf;
+    for (; p + kVertex <= g_pipe; p += kVertex) {
+        const auto half = [p](int at) { return u32(p[at] << 8 | p[at + 1]); };
+        putVertex(half(0) | half(2) << 16, half(4), p[6], p[7], s8(p[8]), s8(p[9]), s8(p[10]));
     }
-    for (u32 i = 0; i < n; i += kVertex) {
-        const u8 *x = made + i, *y = from + i;
-        if (!memcmp(x, y, kVertex)) continue;
-        const s32 h = s16(x[2] << 8 | x[3]) - s16(y[2] << 8 | y[3]);
-        bool far = memcmp(x, y, 2) || memcmp(x + 4, y + 4, 2) || h < -1 || h > 1;
-        for (int k = 6; k < 11; k++) far |= u8(x[k] - y[k] + 1) > 2;
-        near++;
-        if (far && wrong++ < 10)
-            logf("height", "%s, vertex %u of %u, morph %08X: %02X%02X %02X%02X %02X%02X %02X %02X %02X %02X %02X, not %02X%02X %02X%02X %02X%02X %02X %02X %02X %02X %02X", name, i / kVertex, n / kVertex, u32(a.morph),
-                 x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7], y[8], y[9], y[10]);
-    }
-    if (!(checked & 1023)) logf("height", "%u rows checked: %u wrong, %u vertices off by one", checked, wrong, near);
+    const u32 left = u32(g_pipe - p);
+    memmove(g_pipeBuf, p, left);
+    g_pipe = g_pipeBuf + left;
 }
-#define ROW(name, row) check(c, #name, +[](Ctx& c) { ORIG(name)(c); }, row)
-#else
-#define ROW(name, row) row(Args(c))
-#endif
+
+constexpr u32 kTerrains = 0x7FDF5E60u, kWalk = 0x7FDF5FD4u;  // gHeightTerrains, gHeightWalk (HeightTerrain.hpp)
+constexpr u32 kRuns = 0x56;                                  // sizeof(HeightWalk::Runs)
+inline u32 state(u32 at) { return rd32(kTerrains + at); }
+inline s32 half(u32 a) { return s16(rd16(a)); }
+void call(Ctx& c, u32 fn) { lookupFn(fn)(c); }
+template <class... A> u32 call(Ctx& c, u32 fn, A... args) {
+    u32 r = 3;
+    ((c.r[r++] = u32(args)), ...);
+    call(c, fn);
+    return c.r[3];
+}
+
+// The rows of a level
+template <class F> void eachRow(F f) {
+    const s32 last = s32(state(0x18));
+    for (s32 level = 0; level <= last; level++)
+        for (u32 runs = rd32(kWalk + 0x1C0 + 4 * level); runs < rd32(kWalk + 0x1E4 + 4 * level); runs += kRuns) f(level, runs);
+}
+
+constexpr u32 kPieces = 1024;
+gfx::GroundPiece s_pieces[kPieces];
+u32 s_pieceCount = 0;
+
+struct Blocks {  // what the blocks of a terrain are drawn with
+    Ctx& c;
+    u32 terrain, camera, frame;  // (frame: room on the game's stack)
+    u32 lit = state(0x9C), litWords = state(0x98);
+    s32 columns, rows;
+    bool placed = false;
+    Blocks(Ctx& c, u32 camera, u32 terrain) : c(c), terrain(terrain), camera(camera), columns(s32(rd16(terrain + 0x34))), rows(s32(rd16(terrain + 0x36))) {
+        frame = c.r[1] - 0x80;
+        wr32(frame, c.r[1]);
+        c.r[1] = frame;
+        wr8(kTerrains + 0x109, 0);  // mLightsOn
+    }
+    ~Blocks() { c.r[1] += 0x80; }
+    bool isLit(s32 x, s32 z) const { return rd32(lit + 4 * ((x >> 5) + z * s32(litWords))) >> (x & 31) & 1; }
+    // the matrix for the corners, for the lights, and how far the middle of a block is from its corners, squared
+    void place() {
+        const u32 at = frame + 0x20;
+        const float cell = bflt(rd32(terrain + 0x24)), side = 64.f * cell / 16.f;
+        if (!placed) {
+            placed = true;
+            c.f[1] = cell / 16.f, c.f[2] = bflt(rd32(terrain + 0x28)), c.f[3] = bflt(rd32(terrain + 0x2C)) / 16.f;
+            call(c, 0x7FC8FE8C, at);
+            call(c, 0x7FC907C8, at, terrain);
+            call(c, 0x7FC90610, at, camera + 0x74, at);
+        }
+        c.f[1] = 2.f * side * side;
+        c.ps1[1] = c.f[1];
+    }
+    // what the game has set goes to the chip
+    void settle() {
+        if (rd8(kTerrains + 0x109)) {
+            call(c, 0x7FD2F168);  // no lights
+            wr8(kTerrains + 0x109, 0);
+        }
+        if (rd32(rd32(c.r[13] - 21056) + 0x4F0)) call(c, 0x800330A4);
+        gxFlushGatherPipe();
+    }
+    void draw(int matrix) {
+        if (!s_pieceCount) return;
+        settle();
+        if (!gfx::groundDraw(s_pieces, s_pieceCount, matrix)) {
+            static bool logged = false;
+            if (!logged) logged = true, logf("height", "the ground is not drawn: it is not set up from its buffer");
+        }
+        s_pieceCount = 0;
+    }
+};
 
 }  // namespace
 
-void hle_HeightRowLast(Ctx& c) { ROW(HeightRowLast, rowLast); }
-void hle_HeightRowOuter(Ctx& c) { ROW(HeightRowOuter, rowOuter); }
-void hle_HeightRowInner(Ctx& c) { ROW(HeightRowInner, rowInner); }
+// (without a buffer of ours the game draws as it did)
+void hle_HeightRowLast(Ctx& c) { s_out ? rowLast(Args(c)) : ORIG(HeightRowLast)(c); }
+void hle_HeightRowOuter(Ctx& c) { s_out ? rowOuter(Args(c)) : ORIG(HeightRowOuter)(c); }
+void hle_HeightRowInner(Ctx& c) { s_out ? rowInner(Args(c)) : ORIG(HeightRowInner)(c); }
+
+void hle_HeightTerrainSetup(Ctx& c) {
+    gfx::groundRoom(0, 0);
+    ORIG(HeightTerrainSetup)(c);
+    gfx::groundRoom(state(0x14), state(0x0C));
+}
+
+// Fills this frame's vertex buffer: HeightTerrainVertices (terrain)
+void hle_HeightTerrainVertices(Ctx& c) {
+    gfx::GroundVertex* const buffer = gfx::groundStart(state(0x10));
+    if (!buffer) return ORIG(HeightTerrainVertices)(c);
+    const u32 terrain = c.r[3], cells = rd16(terrain + 0x44), step = state(0x20);
+    u32 gqr[8];
+    memcpy(gqr, c.gqr, sizeof gqr);
+    static const u32 kGqr[8] = {0, 0x08070804, 0x07070807, 0x01040104, 0x01060106, 0x00040004, 0x10050707, 0x00060006};
+    for (int i = 1; i < 8; i++) c.gqr[i] = kGqr[i];
+    gxFlushGatherPipe();
+    g_pipeTaker = takeVertices;
+    s32 count = 0;
+    eachRow([&](s32 level, u32 runs) {
+        for (const auto [has, fn] : {std::pair<u32, u32>{2, 0x7FCBFDB4}, {6, 0x7FCC001C}}) {  // HeightRowGround, HeightRowWater
+            if (half(runs + has) <= 0) continue;
+            s_out = buffer + count;
+            const s32 size = s32(call(c, fn, runs, count, level, step << level, cells >> level));
+            takeVertices();
+            if (size >= 0) count += size;
+            else wr32(kWalk + 0x1E4 + 4 * level, runs);  // no room for it nor for what follows
+        }
+    });
+    g_pipeTaker = nullptr;
+    s_out = nullptr;
+    memcpy(c.gqr, gqr, sizeof gqr);
+}
+
+// Sorts the blocks in sight by their looks and draws them: HeightTerrainTiles (camera, terrain)
+bool groundTiles(Ctx& c, u32 room) {
+    if (!gfx::groundReady()) return false;
+    const u32 camera = c.r[3], terrain = c.r[4], cells = rd16(terrain + 0x44), looks = state(0xAC), buckets = state(0xBC), items = state(0xC0);
+    // (the game's list, but in this machine's byte order; number 1 is one of the game's own, for what it is asked to do)
+    struct Item {
+        u16 next, vertex, stride;
+        s16 column, row;
+        u8 level, unused;
+    };
+    static_assert(sizeof(Item) == 12);
+    Item* const list = reinterpret_cast<Item*>(g_base + items);
+    struct {
+        u16 first, last;
+    } sorted[384] = {};
+    Blocks blocks(c, camera, terrain);
+    u32 count = 2;
+    eachRow([&](s32 level, u32 runs) {
+        const s32 row = half(runs + 0x48), start = half(runs), end = half(runs + 2), squares = s32(cells >> level);
+        const u32 look = looks + u32(row * blocks.columns), stride = rd16(runs + 0x4E);
+        auto* const of = &sorted[std::min(level, 2) * 128];
+        const auto add = [&](s32 x, s32 vertex) {
+            if (count >= room) return;
+            auto& b = of[*reinterpret_cast<const u8*>(g_base + look + x) & 127];
+            if (b.first) list[b.last].next = u16(count);
+            else b.first = u16(count);
+            b.last = u16(count);
+            list[count++] = {0, u16(vertex), u16(stride), s16(x), s16(row), u8(level), 0};
+        };
+        s32 vertex = half(runs + 0x4A), i = 0;
+        for (; i < start; i++, vertex++)
+            for (s32 x = half(runs + 8 + 4 * i); x < half(runs + 10 + 4 * i); x++, vertex += squares) add(x, vertex);
+        vertex = half(runs + 0x4C);
+        for (; i < end; i++, vertex--)
+            for (s32 x = half(runs + 8 + 4 * i); x > half(runs + 10 + 4 * i); x--, vertex -= squares) add(x, vertex);
+    });
+    const int matrix = 2 * rd16(terrain + 0x47C) + 9;  // HeightMatrixId
+    const u32 pictures = state(0xA8), textures = state(0xE4), one = items + 12;
+    const auto give = [&](const Item& t) {  // as the game keeps it
+        wr8(one, t.level), wr16(one + 2, 0), wr16(one + 4, u16(t.column)), wr16(one + 6, u16(t.row)), wr16(one + 8, t.vertex), wr16(one + 10, t.stride);
+    };
+    const auto anew = [&] { wr32(kWalk + 0x200, 0x80008000u); };  // mLastPicture, mLastRow: what the chip has is not known
+    anew();
+    for (u32 b = 0; b < 384; b++) {
+        if (!sorted[b].first) continue;
+        const u32 look = rd16(buckets + 6 * b + 4), level = b >> 7;
+        give(list[sorted[b].first]);
+        call(c, 0x7FCC54E0, terrain, one, look, level == 0, level >= 1, level == 1);  // HeightSetLook
+        const bool own = (look & 3) >= 2;
+        bool lights = false;
+        for (u32 n = sorted[b].first; n; n = list[n].next) {
+            const Item& t = list[n];
+            if (blocks.isLit(t.column, t.row)) {
+                lights = true;
+                continue;
+            }
+            u32 image = 0;
+            if (own) image = rd32(textures + 32 * rd16(pictures + 4 * u32(t.column + t.row * blocks.columns)) + 12) & 0xFFFFFF;
+            s_pieces[s_pieceCount++] = {image, 0, t.vertex, t.stride, t.column, t.row, u16(cells >> t.level)};
+            if (s_pieceCount == kPieces) blocks.draw(own ? matrix : -1);
+        }
+        blocks.draw(own ? matrix : -1);
+        if (own) anew();
+        if (!lights) continue;
+        for (u32 n = sorted[b].first; n; n = list[n].next) {
+            const Item t = list[n];
+            if (!blocks.isLit(t.column, t.row)) continue;
+            give(t);
+            blocks.place();
+            call(c, 0x7FCC068C, one, look, terrain, blocks.frame + 0x20);  // HeightDrawItem
+        }
+    }
+    return true;
+}
+
+// Draws the blocks of water in sight: HeightTerrainWater (camera, terrain)
+void hle_HeightTerrainWater(Ctx& c) {
+    if (!gfx::groundReady()) return ORIG(HeightTerrainWater)(c);
+    const u32 camera = c.r[3], terrain = c.r[4], cells = rd16(terrain + 0x44);
+    Blocks blocks(c, camera, terrain);
+    for (int lights = 0; lights < 2; lights++) {
+        bool some = false;
+        eachRow([&](s32 level, u32 runs) {
+            const s32 row = half(runs + 0x48), start = half(runs + 4), end = half(runs + 6), squares = s32(cells >> level);
+            const u32 stride = rd16(runs + 0x54);
+            const auto add = [&](s32 x, s32 vertex) {
+                const bool lit = x >= 0 && row >= 0 && x < blocks.columns && row < blocks.rows && blocks.isLit(x, row);
+                some |= lit;
+                if (lit != bool(lights)) return;
+                if (lit) {
+                    blocks.place();
+                    call(c, 0x7FCC0440, terrain, level, u16(vertex), stride, x, row, blocks.frame + 0x20);  // HeightDrawWaterBlock
+                    return;
+                }
+                s_pieces[s_pieceCount++] = {0, 0, u16(vertex), u16(stride), s16(x), s16(row), u16(squares)};
+                if (s_pieceCount == kPieces) blocks.draw(-1);
+            };
+            s32 vertex = half(runs + 0x50), i = 0;
+            for (; i < start; i++, vertex++)
+                for (s32 x = half(runs + 0x28 + 4 * i); x < half(runs + 0x2A + 4 * i); x++, vertex += squares) add(x, vertex);
+            vertex = half(runs + 0x52);
+            for (; i < end; i++, vertex--)
+                for (s32 x = half(runs + 0x28 + 4 * i); x > half(runs + 0x2A + 4 * i); x--, vertex -= squares) add(x, vertex);
+        });
+        if (!lights) blocks.draw(-1);
+        if (!some) break;
+    }
+}
 
 }  // namespace rt

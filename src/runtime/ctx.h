@@ -51,6 +51,7 @@ extern volatile u32 g_irqPending;  // nonzero when an interrupt/event wants serv
 extern bool g_watch;               // R2_WATCH: report guest stores to an address range
 void watchStore(u32 a, u32 v, int size);
 #ifdef R2_XBOX
+extern u32 g_mem1Phys;  // (original Xbox) the physical address of MEM1
 extern u32 g_memGen[0x2000];  // a counter a 4 KiB page of MEM1: writes the hardware can see (gen.h cacheOp, DMA)
 void memWritten(u32 phys, u32 len);
 #endif
@@ -58,6 +59,9 @@ void watchHost(u32 phys, u32 len, const char* who);  // DMA/HLE writes (call aft
 
 // The write-gather pipe's buffer (hw/gx_fifo.cpp; gen.h gp32 ...)
 extern u8* const g_pipeBuf;
+#ifdef R2_XBOX
+extern void (*g_pipeTaker)();  // takes what is in the gather pipe instead of the chip (height_xbox.cpp)
+#endif
 extern u8* g_pipe;
 extern u8* g_pipeEnd;
 void pipeFull();
