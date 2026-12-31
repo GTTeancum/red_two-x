@@ -60,6 +60,7 @@ struct Entry {
     Kind kind = kFree;
     s16 next = -1;               // hash chain
     u32 gxFormat = 0, gxW = 0, gxH = 0;  // kCopy: what the game thinks is there
+    u32 copied = 0;                      // kCopy: the frame of the last one to its start
 };
 constexpr int kEntries = 1024, kBuckets = 1024;
 Entry s_entries[kEntries];
@@ -1116,7 +1117,8 @@ const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, bool depth, u32 gxForm
     for (u32 i = 0; i < count; i++) {
         Entry& e = s_entries[s_copies[i]];
         if (e.kind != kCopy || e.gxFormat != gxFormat || e.gxW != gxW || addr < e.addr || addr >= e.addr + e.bytes) continue;
-        if (addr == e.addr && (gxH >= e.gxH || e.lastUse != s_frame)) continue;  // (over the top of one just made: a piece as well)
+        if (s_frame - e.copied > 1) continue;  // (its memory may be something else by now)
+        if (addr == e.addr && (gxH >= e.gxH || e.copied != s_frame)) continue;  // (over the top of one just made: a piece as well)
         if ((addr - e.addr) % tileRow || e.tex.rect >> 16 != w) continue;
         row = (addr - e.addr) / tileRow * f.tileH;
         e.lastUse = s_frame, e.tick = ++s_tick;
@@ -1142,6 +1144,7 @@ const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, bool depth, u32 gxForm
     }
     e->tex.format = formatReg(depth ? 0x30 : bpp == 32 ? 0x12 : bpp == 8 ? 0x1B : 0x11, w, h, 1, true);
     e->addr = addr;
+    e->copied = s_frame;
     e->gxFormat = gxFormat, e->gxW = gxW, e->gxH = gxH;
     e->bytes = levelBytes(gxFormat & 15, gxW, gxH);
     const u8* s = physPtr(addr, e->bytes);
