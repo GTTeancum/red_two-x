@@ -1938,7 +1938,6 @@ s16 s_listBuckets[kListBuckets];
 int s_listHead = 0, s_listTail = 0;  // a ring of entries over a ring of memory: the oldest go first
 u32* s_listPool = nullptr;
 u32 s_listPoolWords = 0, s_listPoolPhys = 0, s_listNext = 0;
-u32 s_listFences[4];
 struct {
     u32 calls, made, changed, dropped, loose;
 } s_listStats;
@@ -1971,31 +1970,41 @@ void dropOldestList() {
     }
     s_listTail = (s_listTail + 1) % kLists;
 }
-bool listIdle(const List& e) {  // the GPU is done with it
-    const u32 f = u32(s_frames);
-    return f - e.lastUse >= 4 || (e.lastUse != f && r2gpu_passed(s_listFences[e.lastUse & 3]));
+// The oldest is still drawn: its place in memory stays its own, and it is the newest from here on
+void keepOldestList() {
+    List& e = s_lists[s_listTail];
+    s16* b = &s_listBuckets[(e.addr >> 5 ^ e.addr >> 15) & (kListBuckets - 1)];
+    while (*b >= 0 && *b != s_listTail) b = &s_lists[*b].next;
+    s_lists[s_listHead] = e;
+    if (*b >= 0) *b = s16(s_listHead);
+    s_listNext = e.at + e.dwords;
+    e.addr = 0;
+    s_listHead = (s_listHead + 1) % kLists, s_listTail = (s_listTail + 1) % kLists;
 }
-// Room for n dwords at the ring's head; false: it is all in use
+// Room for n dwords at the ring's head; false: what is drawn these frames leaves none
 bool listRoom(u32 n) {
-    if ((s_listHead + 1) % kLists == s_listTail) {
-        if (!listIdle(s_lists[s_listTail])) return false;
-        dropOldestList();
-    }
-    if (s_listNext + n > s_listPoolWords) {
-        // the rest of the pool's end goes, then on at the start
-        while (s_listTail != s_listHead && s_lists[s_listTail].at >= s_listNext) {
-            if (!listIdle(s_lists[s_listTail])) return false;
-            dropOldestList();
-        }
-        s_listNext = 0;
-    }
-    while (s_listTail != s_listHead) {
+    if (n > s_listPoolWords) return false;
+    for (u32 kept = 0; kept <= s_listPoolWords;) {
         const List& e = s_lists[s_listTail];
-        if (e.at >= s_listNext + n || e.at + e.dwords <= s_listNext) break;
-        if (!listIdle(e)) return false;
-        dropOldestList();
+        const u32 age = u32(s_frames) - e.lastUse;
+        const bool old = e.addr ? age >= 16 : age >= 4;
+        if ((s_listHead + 1) % kLists == s_listTail) {  // (no entry left)
+            if (!old) return false;
+            dropOldestList();
+            continue;
+        }
+        const bool wraps = s_listNext + n > s_listPoolWords;
+        if (s_listTail == s_listHead || (wraps ? e.at < s_listNext : e.at >= s_listNext + n || e.at < s_listNext)) {
+            if (!wraps) return true;
+            s_listNext = 0;  // the rest of the pool's end goes, then on at the start
+            kept++;
+            continue;
+        }
+        if (old) dropOldestList();
+        else if (e.addr) kept += e.dwords, keepOldestList();
+        else return false;  // (given up a moment ago: the GPU may still read it)
     }
-    return true;
+    return false;
 }
 
 // The bytes of the arrays the list's vertices use, and that it is only draws of one format
@@ -2162,6 +2171,7 @@ bool drawList(u32 addr, const u8* p, u32 size) {
         const u32 most = listWords(t);
         if (most > kListWords || !listRoom(most)) {
             s_listStats.loose++;
+            w = {addr, frame + 120};
             static u32 said = 0;
             if (most > kListWords && said++ < 10) logf("gfx", "a list at %08X with %u vertices of %u dwords is too long to keep", addr, t.verts, s_load->dwords);
             return false;
@@ -2297,7 +2307,6 @@ void endFrame() {
     const u32 fence = r2gpu_fence();
     r2gpu_flip();
     texFrameEnd(fence);
-    s_listFences[u32(s_frames) & 3] = fence;
     xbox::at("waiting for the GPU, frame", u32(s_frames));
     xbox::perfIdle(false);
     r2gpu_wait(s_frameFence);  // the CPU works at most a frame ahead
