@@ -67,6 +67,7 @@ s16 s_buckets[kBuckets];
 int s_entryCount = 0;
 u32 s_frame = 1;
 u32 s_tick = 0;  // counts what is asked for
+u32 s_changes = 0;  // of which entries are kCopy
 u32 s_fences[4] = {};  // of the last frames, by frame & 3
 u32 s_uploads = 0, s_uploadBytes = 0, s_evictions = 0;
 
@@ -89,6 +90,7 @@ void drop(int i) {
     unlink(i);
     for (u32 g = e.at; g < e.at + e.count; g++) s_bits[g >> 5] &= ~(1u << (g & 31));
     s_usedGranules -= e.count;
+    if (e.kind == kCopy) s_changes++;
     e.kind = kFree;
     s_entryCount--;
 }
@@ -182,6 +184,7 @@ Entry* allocate(u64 key, u32 bytes, Kind kind) {
     e.at = u32(at);
     e.count = count;
     e.kind = kind;
+    if (kind == kCopy) s_changes++;
     e.lastUse = s_frame, e.tick = ++s_tick;
     e.tex.offset = (u32(uintptr_t(s_pool)) & 0x03FFFFFF) + at * kGranule;
     s16& b = s_buckets[bucketOf(key)];
@@ -1103,7 +1106,15 @@ const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, bool depth, u32 gxForm
     // the lower part of a picture copied in pieces (a screen drawn in two passes)?
     const GxFormat& f = kGx[gxFormat & 15];
     const u32 tileRow = ((gxW + f.tileW - 1) / f.tileW) * f.tileBytes;
-    for (Entry& e : s_entries) {
+    static s16 s_copies[kEntries];  // the entries that are copies, looked up again when there have been changes
+    static u32 count = 0, of = ~0u;
+    if (of != s_changes) {
+        of = s_changes, count = 0;
+        for (Entry& e : s_entries)
+            if (e.kind == kCopy) s_copies[count++] = s16(&e - s_entries);
+    }
+    for (u32 i = 0; i < count; i++) {
+        Entry& e = s_entries[s_copies[i]];
         if (e.kind != kCopy || e.gxFormat != gxFormat || e.gxW != gxW || addr <= e.addr || addr >= e.addr + e.bytes) continue;
         if ((addr - e.addr) % tileRow || e.tex.rect >> 16 != w) continue;
         row = (addr - e.addr) / tileRow * f.tileH;

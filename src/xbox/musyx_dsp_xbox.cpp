@@ -36,6 +36,9 @@ enum { L = 0, R = 1, S = 2 };
 alignas(16) s32 s_main[3][kN], s_auxA[3][kN], s_auxB[3][kN];
 alignas(16) s32 s_out[3][kN];
 alignas(16) s16 s_poly[128][4];
+// What the voices of a list add up to, by bus, in halves; into the buses above when all are through
+alignas(16) s16 s_sum[9][kN];
+u16 s_mixes[9];  // each has lost half of the last place on average
 u64 s_lists = 0, s_voices = 0;
 
 u8* mem(u32 a, u32 len) { return physPtr(a & 0x01FFFFFF, len); }
@@ -230,6 +233,32 @@ u16 mix(s32* d, const s16* smp, s32 mv, s32 md) {
     return u16(to);
 }
 
+// The same into the sums of halves, for a volume that stays below 0x8000
+u16 mixHalf(s16* d, const s16* smp, s32 mv, s32 md) {
+    alignas(8) s16 v[4] = {s16(mv), s16(mv + md), s16(mv + 2 * md), s16(mv + 3 * md)};
+    alignas(8) s16 dv[4] = {s16(4 * md), s16(4 * md), s16(4 * md), s16(4 * md)};
+    intptr_t i = -2 * kSub;
+    __asm__("movq %[v], %%mm6\n\t"
+            "movq %[dv], %%mm7\n"
+            "1:\n\t"
+            "movq (%[s],%[i]), %%mm0\n\t"
+            "movq 8(%[s],%[i]), %%mm1\n\t"
+            "pmulhw %%mm6, %%mm0\n\t"
+            "paddw %%mm7, %%mm6\n\t"
+            "pmulhw %%mm6, %%mm1\n\t"
+            "paddw %%mm7, %%mm6\n\t"
+            "paddsw (%[d],%[i]), %%mm0\n\t"
+            "paddsw 8(%[d],%[i]), %%mm1\n\t"
+            "movq %%mm0, (%[d],%[i])\n\t"
+            "movq %%mm1, 8(%[d],%[i])\n\t"
+            "add $16, %[i]\n\t"
+            "jnz 1b"
+            : [i] "+r"(i)
+            : [d] "r"(d + kSub), [s] "r"(smp + kSub), [v] "m"(v), [dv] "m"(dv)
+            : "mm0", "mm1", "mm6", "mm7", "memory");
+    return u16(mv + md * kSub);
+}
+
 // The voice's envelope over its 32 samples; its end value
 u16 envelope(s16* smp, s32 vol, s32 change) {
     const s32 to = vol + change * kSub;
@@ -310,7 +339,10 @@ void processVoice(u32 pbAddr) {
         last = smp[kSub - 1];
         for (int b = 0; b < 9; b++) {
             const s32 mv = w[bus[b].vol], md = s16(w[bus[b].vol + 1]);
-            if (enabled[b] && (mv || md)) w[bus[b].vol] = mix(bus[b].dst + sf * kSub, smp, mv, md);
+            if (!enabled[b] || !(mv || md)) continue;
+            const s32 to = mv + md * kSub;
+            if (mv < 0x8000 && to >= 0 && to < 0x8000) w[bus[b].vol] = mixHalf(s_sum[b] + sf * kSub, smp, mv, md), s_mixes[b] += sf == 0;
+            else w[bus[b].vol] = mix(bus[b].dst + sf * kSub, smp, mv, md);
         }
     }
     // what each bus last received from this voice (the CPU fades it out when it stops)
@@ -371,6 +403,8 @@ void runList(u32 addr) {
             addr += 2 * 3;
             const u8* q = mem(addr, 2);
             if (q && be16(q) == 3) addr += 2;
+            memset(s_sum, 0, sizeof s_sum);
+            memset(s_mixes, 0, sizeof s_mixes);
             for (int n = 0; pb && n < 256; n++) {
                 const u8* h = mem(pb, 4);
                 if (!h) break;
@@ -379,6 +413,10 @@ void runList(u32 addr) {
                 pb = next;
             }
             __asm__ volatile("emms");
+            s32* const dst[9] = {s_main[L], s_main[R], s_main[S], s_auxA[L], s_auxA[R], s_auxA[S], s_auxB[L], s_auxB[R], s_auxB[S]};
+            for (int b = 0; b < 9; b++)
+                if (s_mixes[b])
+                    for (int i = 0; i < kN; i++) dst[b][i] += 2 * s_sum[b][i] + s_mixes[b];
             break;
         }
         case 3:  // PROCESS without PB_ADDR: nothing to do

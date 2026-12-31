@@ -11,6 +11,7 @@ hle     HeightRowInner
 hle     WaterRowLast
 hle     WaterRowOuter
 hle     WaterRowInner
+hle     HeightShades
 hle     HeightTerrainVertices
 hle     HeightTerrainWater
 hle     HeightTerrainSetup

@@ -398,6 +398,74 @@ void hle_WaterRowLast(Ctx& c) { s_out ? waterLast(Args(c)) : ORIG(WaterRowLast)(
 void hle_WaterRowOuter(Ctx& c) { s_out ? waterOuter(Args(c)) : ORIG(WaterRowOuter)(c); }
 void hle_WaterRowInner(Ctx& c) { s_out ? waterInner(Args(c)) : ORIG(WaterRowInner)(c); }
 
+// How light a corner of the ground is, smoothed over the eight around it, 1 2 1 each way: HeightShades. Corners where that
+// never changes have it already (as less than no times); the others have the times of day at which the sun leaves or reaches them.
+void hle_HeightShades(Ctx& c) {
+    struct Range {
+        u32 first, last;  // blocks; big-endian
+    };
+    const s32 left = s32(c.r[4]), size = s32(c.r[6]), step = s32(c.r[8]), shift = s32(c.r[9]), sp = s32(c.r[1]);
+    const s32 count = s32(rd32(u32(sp) + 8)), endZ = s32(rd32(u32(sp) + 16));
+    const Range* const ranges = reinterpret_cast<const Range*>(at(c.r[10]));
+    const s32 now = s32(rd32(kWalk + 0x1F4)), part = s32(rd32(kWalk + 0x1F8));
+    const u32 table = state(0x80);
+    const auto times = [&](s32 z) { return at(rd32(table + 4 * u32(z >> 7))); };
+    const s32 on = size * s32(kCorner), wrap = (1 - size) * on;
+    u8* out = g_base + c.r[7];
+    const u8 *one = at(c.r[3]), *two, *three;
+    s32 rows = s32(c.r[5]) - 1, z = s32(rd32(u32(sp) + 12));
+    two = one + (rows == 0 ? wrap : on), rows--;
+    three = two + (rows == 0 ? wrap : on);
+    const u8 *above, *middle = times(z - step), *below = times(z);
+    s32 before = 0, here = 0;
+    const auto light = [now, part](const u8* p, const u8* of, u32 column) -> s32 {
+        s32 l = p[4];
+        const s32 n = s8(p[5]);
+        if (n > 0) {
+            const u8* const change = of + gxBe16(of + 2 * column) + p[6];
+            for (s32 k = 0; k < n; k++) {
+                if (change[k] > now) {
+                    if (now + 1 == change[k]) l = l ? 255 - part : part;
+                    break;
+                }
+                l ^= 0xFF;
+            }
+        }
+        return l;
+    };
+    for (; z <= endZ; z += step) {
+        above = middle, middle = below, below = times(z + step);
+        intptr_t o = 0;  // from the first corner of each row
+        s32 columns = left;
+        const intptr_t to2 = two - one, to3 = three - one;
+        for (s32 i = 0; i < count; i += 2) {
+            const Range& r = ranges[i / 2];
+            const s32 first = s32(__builtin_bswap32(r.first)), last = s32(__builtin_bswap32(r.last));
+            const s32 endX = ((last + 1) << 7) + step;
+            for (s32 x = first * 128 - step; x <= endX; x += step) {
+                const u8* const p = one + o;
+                s32 sum = -s32(s16(gxBe16(p + 5)));
+                if (sum <= 0) {
+                    const u32 column = u32(x >> 7);
+                    sum = light(p, above, column) + 2 * light(p + to2, middle, column) + light(p + to3, below, column);
+                }
+                *out++ = u8((before + 2 * here + sum) >> 4);
+                before = here, here = sum;
+                o += --columns == 0 ? (1 - size) * s32(kCorner) : s32(kCorner);
+            }
+            if (i < count - 2) {
+                if (columns <= 0) columns += size;
+                s32 skip = ((s32(__builtin_bswap32(ranges[i / 2 + 1].first)) - last - 1) * 128 >> shift) - 3;
+                columns -= skip;
+                if (columns <= 0) skip -= size;
+                o += skip * s32(kCorner);
+            }
+        }
+        rows--;
+        one = two, two = three, three += rows == 0 ? wrap : on;
+    }
+}
+
 void hle_HeightTerrainSetup(Ctx& c) {
     gfx::groundRoom(0, 0);
     ORIG(HeightTerrainSetup)(c);

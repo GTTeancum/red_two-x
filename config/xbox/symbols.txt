@@ -9,6 +9,7 @@
 7FCC3BC4 WaterRowLast            # the same three for the water
 7FCC3D88 WaterRowOuter
 7FCC4748 WaterRowInner
+7FCBED90 HeightShades            # each corner's light, smoothed over 3x3 corners
 7FCC0284 HeightTerrainVertices   # (terrain) fills the frame's vertex buffer from the runs that HeightTerrainWalk noted
 7FCC1208 HeightTerrainWater      # (camera, terrain) draws the blocks of water in sight
 7FD28AB0 MeshesDraw              # (draw, items, count, color, material, boned, normals, normalStride; flags, shadow, detail, fade) meshes of one material (mesh_xbox.cpp)
