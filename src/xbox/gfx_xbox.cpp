@@ -469,7 +469,7 @@ void selectLoader(u32 vat) {
     for (u32 u = 0; u < s_rc->units; u++) {
         const u32 coord = s_rc->unit[u].coord, g = s_xr[0x40 + coord].u, type = (g >> 4) & 7, row = (g >> 7) & 31;
         if (type <= 1 && row >= 5 && row < 13) wanted |= u8(1u << (row - 5));
-        if (s_rc->unit[u].shadow) {
+        if (s_rc->unit[u].shadow && s_rc->unit[u].shadow != kFarShadow) {
             const u32 zr = bits(s_xr[0x40 + s_rc->unit[u].shadow - 1].u, 7, 5);
             if (zr >= 5 && zr < 13) wanted |= u8(1u << (zr - 5));
         }
@@ -908,7 +908,7 @@ void selectPrograms() {
             memcpy(p, r->colorOut, 4 * n), p += n;
             p = put(p, NV097_SET_COMBINER_CONTROL, n | (1u << 8) | (1u << 12) | (1u << 16));
             u32 modes = 0;
-            for (u32 u = 0; u < r->units; u++) modes |= 1u << (5 * u);  // 2D, projective
+            for (u32 u = 0; u < r->units; u++) modes |= (r->unit[u].shadow ? 2u : 1u) << (5 * u);  // 2D, projective; with a third component, for a shadow map's comparison
             p = put(p, NV097_SET_SHADER_STAGE_PROGRAM, modes);
             commit(p);
         }
@@ -985,7 +985,10 @@ void selectPrograms() {
                 }
                 if (m == 60 && !perVertex && !t.post && !t.proj && row >= 5) t.type = 4;
             }
-            if (const u32 z = s_rc->unit[u].shadow) {
+            if (s_rc->unit[u].shadow == kFarShadow) {
+                k.shadow |= u8(1u << u);
+                k.depth[u].src = kVpFar;
+            } else if (const u32 z = s_rc->unit[u].shadow) {
                 const u32 zg = s_xr[0x40 + z - 1].u, zr = bits(zg, 7, 5);
                 k.shadow |= u8(1u << u);
                 k.depth[u].src = u8(zr);
@@ -1233,9 +1236,9 @@ void flushState() {
             if (const u32 z = s_rc->unit[u].shadow) {
                 p = reserve(7);
                 p = constants(p, kCShadow + u, 1);
-                p = putf(p, float(matrixRow(z - 1)));
+                p = putf(p, z == kFarShadow ? 0.f : float(matrixRow(z - 1)));
                 p = putf(p, 65536.f);
-                p = putf(p, 0.f);
+                p = putf(p, 65279.5f);  // (kFarShadow: just before the last of 256 steps)
                 p = putf(p, 0.f);
                 commit(p);
             }
@@ -1735,7 +1738,7 @@ void traceDraw(const u8* p, u32 prim, u32 count) {
         const float w = ortho ? 1.f : -e[2], cx = pr[0] * e[0] + pr[1] * (ortho ? 1.f : e[2]), cy = pr[2] * e[1] + pr[3] * (ortho ? 1.f : e[2]), cz = pr[4] * e[2] + pr[5];
         len += snprintf(t + len, sizeof t - len, " (%.0f %.0f %.4f w%.1f)", cx / w * vp[0] + vp[3] - s_bias, cy / w * vp[1] + vp[4] - s_bias, (cz / w * vp[2] + vp[5]) / 16777216.f, w);
         for (u32 u = 0; u < s_rc->units && !v; u++)
-            if (const u32 z = s_rc->unit[u].shadow) {
+            if (const u32 z = s_rc->unit[u].shadow; z && z != kFarShadow) {
                 const auto row = [&](u32 coord, u32 r) {
                     const Word* m = &s_xf[4 * (matrixRow(coord) + r)];
                     

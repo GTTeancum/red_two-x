@@ -26,6 +26,8 @@ enum : u32 {
 };
 
 // What a program depends on. Compared bytewise: clear it before filling.
+constexpr u8 kVpFar = 31;  // VpKey::depth[].src: always the same, near the far end
+
 struct VpKey {
     u8 posShort;   // position as shorts, the matrix index in w
     u8 mtxIdx;     // a matrix index per vertex

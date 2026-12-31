@@ -258,6 +258,10 @@ void vpGenerate(VpProgram& p) {
         const VpKey::Unit& e = k.depth[u];
         const u32 q = t.post ? 11 : 10;
         a.op(MOV, W, 10, r(q, "zzzz"));
+        if (e.src == kVpFar) {
+            a.out(MUL, Z, o, c(kCShadow + u, "zzzz"), r(10, "wwww"));
+            continue;
+        }
         Src from = r(2);
         if (e.src == 1) from = v(2);
         else if (e.src >= 5) {

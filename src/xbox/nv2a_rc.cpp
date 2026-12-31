@@ -336,6 +336,9 @@ void generate(RcProgram& p, bool moveConstants) {
         colorWord[s] = (u32(c.dest) << 22) | (u32(c.clamp) << 19) | 0xF000 | (u32(c.c) << 8) | 0x80 | c.d;
         alphaWord[r] = (alphaWord[r] & 0xF) | kAlphaNothing;
     }
+    // others only ask whether anything was drawn there (255 > the depth's upper 8 bits)
+    for (int s = 0; s < k.stages; s++)
+        if (!shadow[s] && k.order[s] & 0x40 && k.depthMaps >> (k.order[s] & 7) & 1) shadow[s] = kFarShadow;
 
     // what nobody reads later
     for (int s = k.stages - 1; s >= 0; s--) {
@@ -573,6 +576,8 @@ void generate(RcProgram& p, bool moveConstants) {
                     Half h;
                     h.x[0] = a, h.x[1].kind = Arg::One;
                     h.x[2] = b, h.x[3].kind = Arg::One, h.map[2] = mHALFNEG;
+                    // (one is not more than one; what is looked up in a shadow map is 0 or 1: 1 - b)
+                    if (shadow[s] && a.kind == Arg::One) h.x[1].kind = Arg::Half;
                     g.emitNothing(false);
                     g.emit(h, true, 0, rR0);
                     p.count++;

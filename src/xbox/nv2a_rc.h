@@ -5,6 +5,8 @@
 namespace rt::nv {
 
 // The TEV registers a setup depends on. Compared bytewise: clear it before filling.
+constexpr u8 kFarShadow = 9;
+
 struct RcKey {
     u8 stages;       // 1..16
     u8 fog;
@@ -49,7 +51,7 @@ struct RcProgram {
     bool approximate;
     struct {
         u8 map, coord;
-        u8 shadow;   // 1 + the coordinate whose s is the depth to compare with; 0: a plain texture
+        u8 shadow;   // 1 + the coordinate whose s is the depth to compare with; 0: a plain texture; kFarShadow: with the far end
     } unit[4];
     u32 colorIn[8], colorOut[8], alphaIn[8], alphaOut[8];
     struct {
