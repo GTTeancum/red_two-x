@@ -1932,13 +1932,12 @@ struct List {
     } range[7];
 };
 constexpr int kLists = 2048, kListBuckets = 1024;
-constexpr u32 kListWords = 40960;   // the largest kept, dwords (the Death Star's surface is 27000)
+constexpr u32 kListWords = 65536;   // the largest kept, dwords (the Death Star's surface is 27000, one of Tatooine's 41600)
 List* s_lists = nullptr;
 s16 s_listBuckets[kListBuckets];
 int s_listHead = 0, s_listTail = 0;  // a ring of entries over a ring of memory: the oldest go first
 u32* s_listPool = nullptr;
 u32 s_listPoolWords = 0, s_listPoolPhys = 0, s_listNext = 0;
-u32* s_listScratch = nullptr;
 u32 s_listFences[4];
 struct {
     u32 calls, made, changed, dropped, loose;
@@ -2045,15 +2044,20 @@ bool listRanges(List& e, const u8* p, u32 vat) {
     return true;
 }
 
-// The list as push buffer, ending in a return; 0: too long
-u32 listConvert(const u8* p, u32 size) {
+// What listConvert needs at most
+u32 listWords(const List& e) {
+    const u32 vertices = e.verts * s_load->dwords;
+    return vertices + vertices / 1024 + 8 * e.draws + 16;
+}
+// The list as push buffer, ending in a return, straight to the pool (write-combined memory)
+u32 listConvert(const u8* p, u32 size, u32* const to) {
     static const u8 kPrim[8] = {8, 8, 5, 6, 7, 2, 4, 1}, kMin[8] = {4, 4, 3, 3, 3, 2, 2, 1};
     const u32 dw = s_load->dwords, stride = [&] {  // bytes a vertex in the list
         u32 b = s_load->mtxBytes;
         for (int i = 0; i < s_load->count; i++) b += s_load->ops[i].index ? s_load->ops[i].index : s_load->ops[i].bytes;
         return b;
     }();
-    u32 *o = s_listScratch, *const limit = s_listScratch + kListWords - 16;
+    u32* o = to;
     const u8 *s = p, *const end = p + size;
     u32 open = 0;
     while (s < end) {
@@ -2069,7 +2073,6 @@ u32 listConvert(const u8* p, u32 size) {
         else if (prim == 2) count -= count % 3;
         else if (prim == 5) count &= ~1u;
         if (count < kMin[prim]) continue;
-        if (o + count * dw + count * dw / 1024 + 16 > limit) return 0;
         const bool joins = prim <= 2 || prim == 5 || prim == 7;
         if (open && (open != nv || !joins)) o = put(o, NV097_SET_BEGIN_END, 0), open = 0;
         if (!open) o = put(o, NV097_SET_BEGIN_END, nv), open = nv;
@@ -2083,7 +2086,7 @@ u32 listConvert(const u8* p, u32 size) {
     }
     if (open) o = put(o, NV097_SET_BEGIN_END, 0);
     *o++ = 0x00020000;  // return
-    return u32(o - s_listScratch);
+    return u32(o - to);
 }
 
 bool drawList(u32 addr, const u8* p, u32 size) {
@@ -2156,17 +2159,19 @@ bool drawList(u32 addr, const u8* p, u32 size) {
         List t{};
         t.addr = addr, t.size = size, t.loader = s_load->id, t.bases = bases;
         if (!listRanges(t, p, vat)) return false;
-        const u32 n = listConvert(p, size);
-        if (!n || !listRoom(n)) {
+        const u32 most = listWords(t);
+        if (most > kListWords || !listRoom(most)) {
             s_listStats.loose++;
+            static u32 said = 0;
+            if (most > kListWords && said++ < 10) logf("gfx", "a list at %08X with %u vertices of %u dwords is too long to keep", addr, t.verts, s_load->dwords);
             return false;
         }
+        const u32 n = listConvert(p, size, s_listPool + s_listNext);
         t.at = s_listNext, t.dwords = n;
         t.normal = s_lastNormal;
         t.gens = rangeGens(t);
         t.sum = rangeSum(t);
         t.nextLook = frame + 1;
-        memcpy(s_listPool + t.at, s_listScratch, 4 * n);  // (write-combined memory)
         s_listNext += n;
         found = s_listHead;
         t.next = bucket;
@@ -2213,8 +2218,7 @@ bool drawList(u32 addr, const u8* p, u32 size) {
 bool listInit(u32 bytes) {
     s_listPool = static_cast<u32*>(MmAllocateContiguousMemoryEx(bytes, 0, 0x03FFFFFF, 0x1000, PAGE_READWRITE | PAGE_WRITECOMBINE));
     s_lists = static_cast<List*>(calloc(kLists, sizeof(List)));
-    s_listScratch = static_cast<u32*>(malloc(4 * kListWords));
-    if (!s_listPool || !s_lists || !s_listScratch) return s_listPool = nullptr, false;
+    if (!s_listPool || !s_lists) return s_listPool = nullptr, false;
     s_listPoolPhys = MmGetPhysicalAddress(s_listPool);
     s_listPoolWords = bytes / 4;
     memset(s_listBuckets, 0xFF, sizeof s_listBuckets);

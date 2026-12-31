@@ -21,8 +21,13 @@ template <class... A> u32 call(Ctx& c, u32 fn, A... args) {
     return c.r[3];
 }
 inline const u8* at(u32 a) { return g_base + a; }
-inline float rdf32(u32 a) { return bflt(rd32(a)); }
-inline void wrf32(u32 a, float v) { wr32(a, fbits(v)); }
+// (all this reads lies in plain memory: no look at what kind of address it is)
+inline u32 get32(u32 a) { return __builtin_bswap32(*reinterpret_cast<const u32*>(g_base + a)); }
+inline u32 get16(u32 a) { return __builtin_bswap16(*reinterpret_cast<const u16*>(g_base + a)); }
+inline u32 get8(u32 a) { return g_base[a]; }
+inline float getf(u32 a) { return bflt(get32(a)); }
+inline void put32(u32 a, u32 v) { *reinterpret_cast<u32*>(g_base + a) = __builtin_bswap32(v); }
+inline void putf(u32 a, float v) { put32(a, fbits(v)); }
 
 // The same as commands, for when they have to wait their turn behind others
 void sendArrays(const gfx::MeshArrays& a) {
@@ -55,14 +60,14 @@ struct Look {  // what the meshes of a call have in common
 constexpr u32 kDraw = 0x7FE05C18;  // lbl_7FE05C18, the MeshDraw all use
 
 void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
-    const u32 gx = rd32(c.r[13] - 21056);
-    const bool fog = l.flags & 0x100 && rd32(rd32(0x80096180)) == 1;
+    const u32 gx = get32(c.r[13] - 21056);
+    const bool fog = l.flags & 0x100 && get32(get32(0x80096180)) == 1;
     u32 vertexFlags = 0xFFFF, lastAlpha = ~0u, lastColors = ~0u;
     float scale = 0.f, sentScale = 0.f;
     bool settled = false, direct = false;  // (nothing of the game's is on its way; and the chip takes what comes)
     gfx::MeshArrays arrays{};
     for (const Item* const end = item + count; item < end; item++) {
-        const u32 mesh = rd32(item->ref + 4), f = rd16(mesh + 4);
+        const u32 mesh = get32(item->ref + 4), f = get16(mesh + 4);
         if (vertexFlags != f) {
             vertexFlags = f;
             settled = false;
@@ -84,25 +89,25 @@ void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
         }
         if (!settled) {
             settled = true;
-            if (l.boned && rd32(gx + 0x80) & 0x3F) call(c, 0x8003785C, 0);  // which matrix (vertices with one of their own do not ask)
-            if (rd32(gx + 0x4F0)) call(c, 0x800330A4);
+            if (l.boned && get32(gx + 0x80) & 0x3F) call(c, 0x8003785C, 0);  // which matrix (vertices with one of their own do not ask)
+            if (get32(gx + 0x4F0)) call(c, 0x800330A4);
             wr16(gx + 2, 0);
             gxFlushGatherPipe();
             direct = gxDirect();
         }
         // where the vertices are
-        const u32 list = rd32(mesh + 0x24), format = rd8(list) & 7;
-        arrays.addr[0] = rd32(mesh + 0x10), arrays.stride[0] = rd8(kDraw + format);
-        arrays.addr[1] = rd32(mesh + 0x14), arrays.stride[1] = rd8(kDraw + 8 + format);
-        arrays.addr[2] = rd32(mesh + 0x18), arrays.stride[2] = 4;
-        arrays.addr[3] = rd32(mesh + 0x1C), arrays.stride[3] = rd8(kDraw + 16 + format);
+        const u32 list = get32(mesh + 0x24), format = get8(list) & 7;
+        arrays.addr[0] = get32(mesh + 0x10), arrays.stride[0] = get8(kDraw + format);
+        arrays.addr[1] = get32(mesh + 0x14), arrays.stride[1] = get8(kDraw + 8 + format);
+        arrays.addr[2] = get32(mesh + 0x18), arrays.stride[2] = 4;
+        arrays.addr[3] = get32(mesh + 0x1C), arrays.stride[3] = get8(kDraw + 16 + format);
         direct ? gfx::meshArrays(arrays) : sendArrays(arrays);
         // the matrices
         if (l.boned) {
-            const u32 bones = rd16(mesh), table = rd32(mesh + 0x0C);
-            u32 bone = rd16(item->ref + 8);
+            const u32 bones = get16(mesh), table = get32(mesh + 0x0C);
+            u32 bone = get16(item->ref + 8);
             for (u32 k = 0; k < std::max(bones, 1u); k++) {
-                if (bones) bone = rd16(table + 2 * k);
+                if (bones) bone = get16(table + 2 * k);
                 const float* const own = reinterpret_cast<const float*>(at(l.matrices + l.size * bone));
                 if (direct) {
                     gfx::meshRows(12 * k, own, 12);
@@ -118,10 +123,10 @@ void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
         } else if (sentScale != scale) {
             sentScale = scale;
             float n[9];
-            for (u32 i = 0; i < 9; i++) n[i] = rdf32(l.normals + 4 * i);
+            for (u32 i = 0; i < 9; i++) n[i] = getf(l.normals + 4 * i);
             direct ? gfx::meshNormals(0, n, scale) : sendNormals(n, 0, scale);
         }
-        const u32 size = rd32(mesh + 0x28);
+        const u32 size = get32(mesh + 0x28);
         if (direct) gfx::meshList(list, size);
         else gp8(0x40), gp32(list), gp32(size);
     }
@@ -130,7 +135,7 @@ void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
 struct Frame {  // a stack frame of the game's for as long as it lives; 0x20 bytes at +8 are the caller's
     Ctx& c;
     u32 sp;
-    explicit Frame(Ctx& c) : c(c), sp(c.r[1]) { wr32(sp - 0x40, sp), c.r[1] = sp - 0x40; }
+    explicit Frame(Ctx& c) : c(c), sp(c.r[1]) { put32(sp - 0x40, sp), c.r[1] = sp - 0x40; }
     ~Frame() { c.r[1] = sp; }
     u32 room() const { return sp - 0x20; }
 };
@@ -155,9 +160,9 @@ struct alignas(16) Sides {
 void sidesLoad(Sides& s) {  // lbl_7FE05C54, a Frustum
     for (u32 i = 0; i < 4; i++) {
         const u32 p = 0x7FE05C54 + 16 * (2 + i);
-        s.x[i] = rdf32(p), s.y[i] = rdf32(p + 4), s.z[i] = rdf32(p + 8), s.w[i] = rdf32(p + 12);
+        s.x[i] = getf(p), s.y[i] = getf(p + 4), s.z[i] = getf(p + 8), s.w[i] = getf(p + 12);
     }
-    s.farthest = rdf32(0x7FE05C54 + 0x64);
+    s.farthest = getf(0x7FE05C54 + 0x64);
 }
 void placedSides(Placed& p, const Sides& s) {
     const __m128 x = _mm_load_ps(s.x), y = _mm_load_ps(s.y), z = _mm_load_ps(s.z);
@@ -192,7 +197,7 @@ bool sees(const Placed& p, const Sides& s, u32 bounds) {
 }
 
 // The matrices a skin's bones are drawn with (MatrixQueueSkin, MatrixQueueAdd), in this processor's order
-void bonePut(float* out, const simd::Mtx& m) {
+[[gnu::noinline]] void bonePut(float* out, const simd::Mtx& m) {
     const float scale = simd::rootEstimate(m.m[0][0] * m.m[0][0] + m.m[1][0] * m.m[1][0] + m.m[2][0] * m.m[2][0]);
     for (u32 i = 0; i < 3; i++) {
         float *const normal = out + 12 + 3 * i, *const texture = out + 21 + 4 * i;
@@ -202,10 +207,10 @@ void bonePut(float* out, const simd::Mtx& m) {
     }
 }
 void boneMatrices(u32 to, u32 size, u32 geometry, const simd::Mtx& place, u32 bones) {
-    const u32 binds = rd32(geometry);
+    const u32 binds = get32(geometry);
     simd::Mtx at0, at1, a, b, mixed;
-    for (u32 skin = geometry + 0x28; skin; skin = rd32(skin)) {
-        const u32 bone = rd16(skin + 4), bind = rd16(skin + 6), count = rd16(skin + 10);
+    for (u32 skin = geometry + 0x28; skin; skin = get32(skin)) {
+        const u32 bone = get16(skin + 4), bind = get16(skin + 6), count = get16(skin + 10);
         const simd::Mtx* own = &place;
         if (bone) {
             simd::load(a, at(bones + 48 * (bone - 1)));
@@ -226,24 +231,24 @@ void boneMatrices(u32 to, u32 size, u32 geometry, const simd::Mtx& place, u32 bo
             from = &at1;
         }
         for (u32 i = 0, one = skin + 12; i < count; i++, one += 8, to += size) {
-            const u32 weights = rd16(one + 2);
+            const u32 weights = get16(one + 2);
             float* const out = reinterpret_cast<float*>(g_base + to);
             if (!weights) {
                 bonePut(out, *own);
                 continue;
             }
-            u32 w = rd32(one + 4);
+            u32 w = get32(one + 4);
             simd::Mtx part;
             for (u32 n = 0; n < weights; n++, w += 8) {
-                simd::load(a, at(bones + 48 * (rd16(w) - 1)));
-                simd::load(b, at(binds + 48 * rd16(w + 2)));
+                simd::load(a, at(bones + 48 * (get16(w) - 1)));
+                simd::load(b, at(binds + 48 * get16(w + 2)));
                 simd::done();
                 if (weights == 1) {
                     simd::multiply(mixed, a, b);
                     break;
                 }
                 simd::multiply(part, a, b);
-                const __m128 weight = _mm_set1_ps(rdf32(w + 4));
+                const __m128 weight = _mm_set1_ps(getf(w + 4));
                 for (u32 r = 0; r < 3; r++) {
                     const __m128 v = _mm_mul_ps(_mm_load_ps(part.m[r]), weight);
                     _mm_store_ps(mixed.m[r], n ? _mm_add_ps(_mm_load_ps(mixed.m[r]), v) : v);
@@ -258,10 +263,10 @@ void boneMatrices(u32 to, u32 size, u32 geometry, const simd::Mtx& place, u32 bo
 // The two arrays of the matrices' register, for commands that come later; bit 31: they are in this processor's order
 void sendMatrixArrays(Ctx& c, u32 matrices, u32 size) {
     static const u32 kOffset[3] = {0, 0x30, 0x54};
-    const u32 gx = rd32(c.r[13] - 21056);
+    const u32 gx = get32(c.r[13] - 21056);
     for (u32 i = 0; i < 3; i++) {
         const u32 a = (matrices + kOffset[i]) & 0x3FFFFFFF;
-        wr32(gx + 0x88 + 4 * i, a), wr32(gx + 0x98 + 4 * i, size);
+        put32(gx + 0x88 + 4 * i, a), put32(gx + 0x98 + 4 * i, size);
         gp8(0x08), gp8(0xAC + i), gp32(a | 0x80000000);
         gp8(0x08), gp8(0xBC + i), gp32(size);
     }
@@ -274,8 +279,8 @@ void sendMatrixArrays(Ctx& c, u32 matrices, u32 size) {
 void hle_MeshesDraw(Ctx& c) {
     const u32 count = c.r[5], sp = c.r[1];
     if (c.r[3] != kDraw || c.r[8] & 0xFF || count > kItems) return ORIG(MeshesDraw)(c);
-    for (u32 i = 0; i < count; i++) s_items[i] = {rd32(c.r[4] + 8 * i), rd8(c.r[4] + 8 * i + 4)};
-    const Look l{c.r[6], c.r[7], rd32(sp + 8), rd32(sp + 12), rd32(sp + 16), c.f[1], false, 0, 0, kDraw + 0x18};
+    for (u32 i = 0; i < count; i++) s_items[i] = {get32(c.r[4] + 8 * i), get8(c.r[4] + 8 * i + 4)};
+    const Look l{c.r[6], c.r[7], get32(sp + 8), get32(sp + 12), get32(sp + 16), c.f[1], false, 0, 0, kDraw + 0x18};
     const Frame frame(c);
     meshesDraw(c, s_items, count, l);
 }
@@ -287,10 +292,10 @@ void hle_ModelBodyDraw(Ctx& c) {
     const bool clear = c.r[5] & 0xFF;
     const double depth = c.f[1], fade = c.f[2];
     u32 flags = c.r[6];
-    if (!rd32(body + 0x150)) return;
-    const u32 geometry = rd32(rd32(body + 0x150));
-    if (!rd16(geometry + 0x26)) return;
-    const u32 solid = rd32(geometry + 4), seeThrough = rd32(geometry + 8), alpha = rd8(body + 0x186 + 3);
+    if (!get32(body + 0x150)) return;
+    const u32 geometry = get32(get32(body + 0x150));
+    if (!get16(geometry + 0x26)) return;
+    const u32 solid = get32(geometry + 4), seeThrough = get32(geometry + 8), alpha = get8(body + 0x186 + 3);
     const Frame frame(c);
     const auto queue = [&](bool second, u32 how) {
         c.f[1] = c.ps1[1] = depth, c.f[2] = c.ps1[2] = fade;
@@ -307,37 +312,37 @@ void hle_ModelBodyDraw(Ctx& c) {
     }
     u32 batch = clear ? seeThrough : solid;
     if (!batch) return;
-    if (!rd16(geometry + 0x20) && !(flags & kX4)) flags |= kFlat;
+    if (!get16(geometry + 0x20) && !(flags & kX4)) flags |= kFlat;
     alignas(16) Placed model, part;
     simd::load(model.place, at(placeAt));
     simd::done();
     const auto moved = [](const simd::Mtx& m, u32 v, int row) {
-        return m.m[row][0] * rdf32(v) + m.m[row][1] * rdf32(v + 4) + m.m[row][2] * rdf32(v + 8) + m.m[row][3];
+        return m.m[row][0] * getf(v) + m.m[row][1] * getf(v + 4) + m.m[row][2] * getf(v + 8) + m.m[row][3];
     };
     if (!(flags & kNoMaterial)) {
         call(c, 0x7FD34A78);
         if (!(flags & kNoLights)) {
-            const u32 sphere = rd32(geometry + 0x10), center = frame.room();
-            for (int i = 0; i < 3; i++) wrf32(center + 4 * i, moved(model.place, sphere, i));
-            c.f[1] = c.ps1[1] = rdf32(sphere + 12);
+            const u32 sphere = get32(geometry + 0x10), center = frame.room();
+            for (int i = 0; i < 3; i++) putf(center + 4 * i, moved(model.place, sphere, i));
+            c.f[1] = c.ps1[1] = getf(sphere + 12);
             call(c, 0x7FD2F26C, center);
         }
     }
 
-    const u32 size = rd16(body + 0x180), bones = rd32(body + 0x14C), now = rd32(0x800960FC);
-    u32 matrices = rd32(body + 0x158 + 4 * pass);
-    if (rd32(body + 0x16C + 4 * pass) != now) {
-        matrices = call(c, 0x7FD27618, size * rd16(geometry + 0x22));  // FrameMemoryTake
-        wr32(body + 0x158 + 4 * pass, matrices);
+    const u32 size = get16(body + 0x180), bones = get32(body + 0x14C), now = get32(0x800960FC);
+    u32 matrices = get32(body + 0x158 + 4 * pass);
+    if (get32(body + 0x16C + 4 * pass) != now) {
+        matrices = call(c, 0x7FD27618, size * get16(geometry + 0x22));  // FrameMemoryTake
+        put32(body + 0x158 + 4 * pass, matrices);
         if (!matrices) return;
         boneMatrices(matrices, size, geometry, model.place, bones);
-        wr32(body + 0x16C + 4 * pass, now);
+        put32(body + 0x16C + 4 * pass, now);
     } else if (!matrices) {
         return;
     }
     sendMatrixArrays(c, matrices, size);
-    const u32 color = frame.room() + 16, materials = rd32(body + 0x144) + 8;
-    for (u32 i = 0; i < 3; i++) wr8(color + i, rd8(body + 0x186 + i));
+    const u32 color = frame.room() + 16, materials = get32(body + 0x144) + 8;
+    for (u32 i = 0; i < 3; i++) wr8(color + i, get8(body + 0x186 + i));
     Look look{color, 0, flags, shadow, detail, fade, true, matrices, size, 0};
 
     Sides sides;
@@ -358,24 +363,24 @@ void hle_ModelBodyDraw(Ctx& c) {
         }
         return part;
     };
-    const float offset = rdf32(body + 0x154);
+    const float offset = getf(body + 0x154);
     u32 lateItems = 0, numLate = 0;
     bool faded = false, queued = false;
-    for (; batch; batch = rd32(batch)) {
+    for (; batch; batch = get32(batch)) {
         bool first = true;
-        for (u32 piece = rd32(batch + 4); piece; piece = rd32(piece)) {
+        for (u32 piece = get32(batch + 4); piece; piece = get32(piece)) {
             u32 count = 0;
             if (flags & kFlat) {
-                for (u32 ref = rd32(piece + 8); ref && count < kItems; ref = rd32(ref)) s_items[count++] = {ref, alpha};
+                for (u32 ref = get32(piece + 8); ref && count < kItems; ref = get32(ref)) s_items[count++] = {ref, alpha};
                 faded = false;
             } else {
                 Late& late = s_late[numLate];
                 late = {batch, piece, s_lateItems + lateItems, 0};
-                for (u32 ref = rd32(piece + 8); ref; ref = rd32(ref)) {
-                    const u32 mesh = rd32(ref + 4), rangeNumber = rd16(mesh + 2);
+                for (u32 ref = get32(piece + 8); ref; ref = get32(ref)) {
+                    const u32 mesh = get32(ref + 4), rangeNumber = get16(mesh + 2);
                     u32 a = alpha;
                     if (rangeNumber != 0xFFFF) {
-                        const u32 range = rd32(geometry + 0x1C) + 0x14 * rangeNumber;
+                        const u32 range = get32(geometry + 0x1C) + 0x14 * rangeNumber;
                         float square;
                         if (flags & kFarthest) {
                             square = 1e15f;
@@ -384,15 +389,15 @@ void hle_ModelBodyDraw(Ctx& c) {
                         } else if (flags & kFixedDetail) {
                             square = std::min(offset * offset, 1e37f);
                         } else {
-                            const simd::Mtx& m = placed(rd16(range + 2)).place;
+                            const simd::Mtx& m = placed(get16(range + 2)).place;
                             const float x = moved(m, range + 4, 0), y = moved(m, range + 4, 1), z = moved(m, range + 4, 2);
                             square = std::clamp(offset * std::fabs(offset) + (x * x + y * y + z * z), 0.f, 1e37f);
                         }
-                        const u32 nearest = rd8(mesh + 7), farthest = rd8(mesh + 8), distances = rd32(range + 0x10);
-                        const float from = nearest ? rdf32(distances + 4 * (nearest - 1)) : 0.f, to = farthest != 0xFF ? rdf32(distances + 4 * (farthest - 1)) : 1e15f;
+                        const u32 nearest = get8(mesh + 7), farthest = get8(mesh + 8), distances = get32(range + 0x10);
+                        const float from = nearest ? getf(distances + 4 * (nearest - 1)) : 0.f, to = farthest != 0xFF ? getf(distances + 4 * (farthest - 1)) : 1e15f;
                         const float fadeFrom = 0.92f * from, fadeTo = 1.08f * to;
                         if (square < fadeFrom * fadeFrom || square > fadeTo * fadeTo) continue;
-                        if (!(flags & kAllMeshes) && !sees(placed(rd16(ref + 10)), sides, rd32(mesh + 0x20))) continue;
+                        if (!(flags & kAllMeshes) && !sees(placed(get16(ref + 10)), sides, get32(mesh + 0x20))) continue;
                         const float distance = simd::root(square);
                         if (distance < from || distance > to) {
                             if (!clear && solid && !(flags & kNow) && pass == 0) {
@@ -408,7 +413,7 @@ void hle_ModelBodyDraw(Ctx& c) {
                         }
                     } else {
                         if (flags & kOnlyFading) continue;
-                        if (!(flags & kAllMeshes) && !sees(placed(rd16(ref + 10)), sides, rd32(mesh + 0x20))) continue;
+                        if (!(flags & kAllMeshes) && !sees(placed(get16(ref + 10)), sides, get32(mesh + 0x20))) continue;
                     }
                     if (a != 255) {
                         if (lateItems < 512) s_lateItems[lateItems++] = {ref, a}, late.count++;
@@ -421,18 +426,18 @@ void hle_ModelBodyDraw(Ctx& c) {
             if (!count) continue;
             if (first) call(c, 0x7FD28640, kDraw, batch);  // MeshSetFormats
             first = false;
-            look.material = materials + 0x110 * rd16(piece + 4);
+            look.material = materials + 0x110 * get16(piece + 4);
             meshesDraw(c, s_items, count, look);
         }
     }
     if (!numLate) return;
-    const u32 state = rd32(0x80096200);
+    const u32 state = get32(0x80096200);
     if (faded && alpha == 255) call(c, 0x7FD34414, state, 1), call(c, 0x7FD33D10, state, 1);
     batch = 0;
     for (u32 i = 0; i < numLate; i++) {
         const Late& late = s_late[i];
         if (batch != late.batch) call(c, 0x7FD28640, kDraw, batch = late.batch);
-        look.material = materials + 0x110 * rd16(late.piece + 4);
+        look.material = materials + 0x110 * get16(late.piece + 4);
         meshesDraw(c, late.items, late.count, look);
     }
     if (faded && alpha == 255) call(c, 0x7FD34414, state, 0), call(c, 0x7FD33D10, state, 3);

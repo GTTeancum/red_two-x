@@ -25,12 +25,12 @@ namespace rt::simd {
 struct alignas(16) Mtx {  // three rows of four
     float m[3][4];
 };
-inline void load(Mtx& to, const void* from) {
+[[gnu::noinline]] inline void load(Mtx& to, const void* from) {
     const u8* const f = static_cast<const u8*>(from);
     for (int i = 0; i < 3; i++) turn16(to.m[i], f + 16 * i);
 }
 // The last row, (0, 0, 0, 1), is understood
-inline void multiply(Mtx& out, const Mtx& a, const Mtx& b) {
+[[gnu::noinline]] inline void multiply(Mtx& out, const Mtx& a, const Mtx& b) {
     alignas(16) static const u32 kLast[4] = {0, 0, 0, ~0u};
     const __m128 last = _mm_load_ps(reinterpret_cast<const float*>(kLast));
     const __m128 b0 = _mm_load_ps(b.m[0]), b1 = _mm_load_ps(b.m[1]), b2 = _mm_load_ps(b.m[2]);
