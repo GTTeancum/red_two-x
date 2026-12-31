@@ -164,7 +164,148 @@ void rowInner(Args a) {
     a.keep(0, above), a.keep(2, below), a.keep(3, own);
 }
 
-// What the game itself still makes of vertices (the water's, 11 bytes each to the gather pipe) is taken from there
+constexpr u32 kTerrains = 0x7FDF5E60u, kWalk = 0x7FDF5FD4u;  // gHeightTerrains, gHeightWalk (HeightTerrain.hpp)
+
+// The water's rows are the same, only that its height at a corner is that of its waves there (s16, 128ths), its normal the
+// way between two corners and how far the waves fall in x and z over it, and its alpha how deep the ground lies below.
+struct Water {  // or two of them added up
+    s32 height, shade, depth, nx, ny, nz;
+    Water operator+(const Water& b) const { return {height + b.height, shade + b.shade, depth + b.depth, nx + b.nx, ny + b.ny, nz + b.nz}; }
+};
+struct Waves {
+    const u8* waves;
+    const u16 *places, *blocks;
+    float perDepth;
+    s32 deep, scale;
+    Waves() {
+        waves = at(rd32(kTerrains + 0x74) + 2 * rd32(kWalk + 0x1FC));
+        places = reinterpret_cast<const u16*>(at(rd32(kTerrains + 0x78)));
+        blocks = reinterpret_cast<const u16*>(at(rd32(kTerrains + 0x7C)));
+        perDepth = bflt(rd32(kWalk + 0x204)) / 128.f;
+        const bool some = perDepth > 1.f / 128;
+        deep = some ? s32(255.f / perDepth) + 1 : 0x7FFFFFFF;
+        scale = some ? s32(perDepth * 65536.f) : 0;
+    }
+    struct Row {  // of the corners at a z
+        const u16 *places, *blocks;
+    };
+    Row row(u32 z) const { return {places + (z & 0xF0), blocks + (z >> 4 & 0xF0)}; }
+    const u8* place(Row r, u32 x) const {
+        const u32 i = u32(r.places[x >> 4 & 15] ^ r.blocks[x >> 8 & 15]);
+        return waves + (i >> 8 | (i & 0xFF) << 8);
+    }
+    s32 slope(Row r, u32 x) const { return *reinterpret_cast<const s8*>(place(r, x) + 0x400); }
+    Water corner(Row own, Row above, Row below, u32 x, u32 way, s32 nx, const s8* c, u32 shade) const {
+        const s32 h = s16(gxBe16(place(own, x)));
+        return {h, s32(shade), h - c[0] * 128, nx, slope(own, x - way) - slope(own, x + way), slope(above, x) - slope(below, x)};
+    }
+    void put(u32 x, u32 z, s32 height, s32 shade, s32 depth, s32 nx, s32 ny, s32 nz) const {
+        const auto byte = [](s32 n) { return n < -128 ? -128 : n > 127 ? 127 : n; };
+        putVertex((x & 0xFFFF) | u32(height) << 16, z, u32(shade), depth <= 0 ? 0 : depth >= deep ? 255 : u32(depth * scale) >> 16, byte(nx), byte(ny), byte(nz));
+    }
+    void put(u32 x, u32 z, const Water& w) const { put(x, z, w.height, w.shade, w.depth, w.nx, w.ny, w.nz); }
+    void putHalf(u32 x, u32 z, const Water& w) const {
+        put(x, z, down(w.height, 1), w.shade >> 1, down(w.depth, 1), down(w.nx, 1), down(w.ny, 1), down(w.nz, 1));
+    }
+    // on its way to half of what two add up to
+    void putMix(u32 x, u32 z, const Water& w, const Water& two, s32 morph) const {
+        const s32 m = morph >> 16;  // of 2048
+        const auto mix = [m](s32 own, s32 two) { return down(own * 4096 + (two - 2 * own) * m, 12); };
+        put(x, z, mix(w.height, two.height), mix(w.shade, two.shade), mix(w.depth, two.depth), mix(w.nx, two.nx), mix(w.ny, two.ny), mix(w.nz, two.nz));
+    }
+};
+
+void waterLast(Args a) {
+    const Waves w;
+    const Waves::Row r = w.row(a.z), up = w.row(a.z - a.step), dn = w.row(a.z + a.step);
+    const s32 nx = s8(-s32(a.step));
+    Place own = a.place(3, 3);
+    s32 n = a.count;
+    do {
+        Water c = w.corner(r, up, dn, a.x, a.step, nx, own.corner, *own.shade);
+        if (a.morph > 0) {  // down to -256, by the square of the part
+            const u32 m = u32(a.morph) >> 11 & 0xFFFF, part = m * m >> 16;
+            c.height = std::max(c.height + down(-256 * 128 - c.height, 1) * s32(part >> 2) / 8192, -32768);
+        }
+        w.put(a.x, a.z, c);
+        a.go();
+        own.nextAround();
+    } while (--n);
+    a.keep(3, own);
+}
+
+void waterOuter(Args a) {
+    const Waves w;
+    const u32 step = a.step, wide = 2 * step;
+    const Waves::Row r = w.row(a.z), up = w.row(a.z - step), dn = w.row(a.z + step), up2 = w.row(a.z - wide), dn2 = w.row(a.z + wide);
+    const s32 nx = s8(-s32(step));
+    Place own = a.place(3, 3), next = a.place(1, 1), to = a.place(0, 0);
+    const auto ownCorner = [&] { return w.corner(r, up, dn, a.x, step, nx, own.corner, *own.shade); };
+    const auto far = [&](const Place& p, u32 x) { return w.corner(r, up2, dn2, x, wide, 2 * nx, p.corner, *p.shade); };
+    for (s32 n = a.count >> 1;; n--) {
+        if (a.morph >= kMorphed) {
+            w.put(a.x, a.z, far(to, a.x));
+        } else if (a.morph > 0) {
+            const Water t = far(to, a.x);
+            w.putMix(a.x, a.z, ownCorner(), t + t, a.morph);
+        } else {
+            w.put(a.x, a.z, ownCorner());
+        }
+        own.next();
+        if (!n) break;
+        a.go();
+        if (a.morph >= kMorphed) {
+            if (!a.way) w.putHalf(a.x, a.z, far(to, a.x - step) + far(next, a.x + step));
+            else if (a.way > 0) w.put(a.x + u32(a.way), a.z, far(next, a.x + step));
+            else w.put(a.x + u32(a.way), a.z, far(to, a.x - step));
+        } else if (a.morph > 0) {
+            w.putMix(a.x, a.z, ownCorner(), far(to, a.x - step) + far(next, a.x + step), a.morph);
+        } else {
+            w.put(a.x, a.z, ownCorner());
+        }
+        a.go();
+        to.corner = next.corner, to.shade++;
+        next.nextAround();
+        own.nextAround();
+    }
+    a.keep(0, to, false), a.keep(1, next), a.keep(3, own);
+}
+
+void waterInner(Args a) {
+    const Waves w;
+    const u32 step = a.step, wide = 2 * step;
+    const Waves::Row r = w.row(a.z), up = w.row(a.z - step), dn = w.row(a.z + step), up3 = w.row(a.z - 3 * step), dn3 = w.row(a.z + 3 * step);
+    const s32 nx = s8(-s32(step));
+    Place own = a.place(3, 3), above = a.place(0, 0), below = a.place(2, 0);
+    const s32 last = a.count >> 1;
+    const auto farAbove = [&](u32 x) { return w.corner(up, up3, dn, x, wide, 2 * nx, above.corner, *above.shade); };
+    const auto farBelow = [&](u32 x) { return w.corner(dn, up, dn3, x, wide, 2 * nx, below.corner, *below.shade); };
+    const auto put = [&](u32 off) {
+        if (a.morph >= kMorphed) {
+            w.putHalf(a.x, a.z, farAbove(a.x + off) + farBelow(a.x - off));
+            return;
+        }
+        const Water c = w.corner(r, up, dn, a.x, step, nx, own.corner, *own.shade);
+        if (a.morph > 0) w.putMix(a.x, a.z, c, farAbove(a.x + off) + farBelow(a.x - off), a.morph);
+        else w.put(a.x, a.z, c);
+    };
+    for (s32 i = 0;; i++) {
+        if (a.morph >= kMorphed && !i) w.put(a.x, a.z - u32(a.way), farAbove(a.x));
+        else if (a.morph >= kMorphed && i == last) w.put(a.x, a.z + u32(a.way), farBelow(a.x));
+        else put(0);
+        own.next();
+        if (i == last) break;
+        a.go();
+        above.nextAround();
+        put(step);
+        a.go();
+        below.nextAround();
+        own.nextAround();
+    }
+    a.keep(0, above), a.keep(2, below), a.keep(3, own);
+}
+
+// What the game itself still makes of vertices (11 bytes each to the gather pipe) is taken from there
 void takeVertices() {
     const u8* p = g_pipeBuf;
     for (; p + kVertex <= g_pipe; p += kVertex) {
@@ -176,7 +317,6 @@ void takeVertices() {
     g_pipe = g_pipeBuf + left;
 }
 
-constexpr u32 kTerrains = 0x7FDF5E60u, kWalk = 0x7FDF5FD4u;  // gHeightTerrains, gHeightWalk (HeightTerrain.hpp)
 constexpr u32 kRuns = 0x56;                                  // sizeof(HeightWalk::Runs)
 inline u32 state(u32 at) { return rd32(kTerrains + at); }
 inline s32 half(u32 a) { return s16(rd16(a)); }
@@ -253,6 +393,10 @@ struct Blocks {  // what the blocks of a terrain are drawn with
 void hle_HeightRowLast(Ctx& c) { s_out ? rowLast(Args(c)) : ORIG(HeightRowLast)(c); }
 void hle_HeightRowOuter(Ctx& c) { s_out ? rowOuter(Args(c)) : ORIG(HeightRowOuter)(c); }
 void hle_HeightRowInner(Ctx& c) { s_out ? rowInner(Args(c)) : ORIG(HeightRowInner)(c); }
+
+void hle_WaterRowLast(Ctx& c) { s_out ? waterLast(Args(c)) : ORIG(WaterRowLast)(c); }
+void hle_WaterRowOuter(Ctx& c) { s_out ? waterOuter(Args(c)) : ORIG(WaterRowOuter)(c); }
+void hle_WaterRowInner(Ctx& c) { s_out ? waterInner(Args(c)) : ORIG(WaterRowInner)(c); }
 
 void hle_HeightTerrainSetup(Ctx& c) {
     gfx::groundRoom(0, 0);

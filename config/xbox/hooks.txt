@@ -8,6 +8,9 @@ hle     ReverbHiCrosstalk
 hle     HeightRowLast
 hle     HeightRowOuter
 hle     HeightRowInner
+hle     WaterRowLast
+hle     WaterRowOuter
+hle     WaterRowInner
 hle     HeightTerrainVertices
 hle     HeightTerrainWater
 hle     HeightTerrainSetup

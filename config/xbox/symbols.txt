@@ -6,6 +6,9 @@
 7FCC33C4 HeightRowLast           # a row of the ground's last level (height_xbox.cpp)
 7FCC3494 HeightRowOuter          # a row that the next level has as well
 7FCC37DC HeightRowInner          # a row between two of the next level's
+7FCC3BC4 WaterRowLast            # the same three for the water
+7FCC3D88 WaterRowOuter
+7FCC4748 WaterRowInner
 7FCC0284 HeightTerrainVertices   # (terrain) fills the frame's vertex buffer from the runs that HeightTerrainWalk noted
 7FCC1208 HeightTerrainWater      # (camera, terrain) draws the blocks of water in sight
 7FD28AB0 MeshesDraw              # (draw, items, count, color, material, boned, normals, normalStride; flags, shadow, detail, fade) meshes of one material (mesh_xbox.cpp)
