@@ -39,6 +39,8 @@ void r2gpu_flip(void);               // the back buffer is complete: shown at th
 extern volatile uint32_t r2gpu_vblanks;     // vertical blanks since the start
 extern volatile uint64_t r2gpu_vblankTsc;   // the time stamp counter at the last one
 extern volatile uint32_t r2gpu_drawTsc;     // cycles the GPU took from the start to the end of the last frame it finished
+extern volatile uint32_t r2gpu_drawnShown;  // frames the GPU started in the buffer on the screen (none, if it waits as it should)
+extern uint32_t r2gpu_nudges;               // times it had to be told of a flip a second time (none, too)
 extern volatile uint32_t r2gpu_samples, r2gpu_busySamples;  // times a timer looked at the GPU (1 kHz), and found it working
 typedef struct {
     uint32_t source, cls, method, data;

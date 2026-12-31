@@ -221,7 +221,7 @@ void stalled(u32 seconds) {
         const Step& s = s_steps[i % 16];
         logf("stall", "  %u ms ago: %s %X", now - s.tick, s.what, s.value);
     }
-    char gpu[200];
+    static char gpu[700];
     r2gpu_state(gpu, sizeof gpu);
     logf("stall", "GPU: %s", gpu);
     if (s_gameThread) logf("stall", "guest: in %s, called from %08X; stack %08X", describeAddr(curCtx().curFn).c_str(), curCtx().lr, curCtx().r[1]);
