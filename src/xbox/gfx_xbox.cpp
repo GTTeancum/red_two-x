@@ -354,6 +354,7 @@ struct Loader {
     bool posShort = false;
     u32 dwords = 0;        // written a vertex
     u32 fmt[16];
+    u8 slotAt[16];         // where in a vertex, dwords; 0xFF: not in it
     float posScale = 1.f, texScale[4] = {1.f, 1.f, 1.f, 1.f};
     bool normal = false;
     bool ground = false;   // the chip reads the vertices itself (groundRoom)
@@ -405,7 +406,9 @@ void compileLoader(Loader& L, u8* at);
 void buildLoader(Loader& L, u32 lo, u32 hi, u32 A, u32 B, u32 C, u8 wanted, const u8* texIdx) {
     L = Loader{};
     for (u32& f : L.fmt) f = NV097_SET_VERTEX_DATA_ARRAY_FORMAT_TYPE_F;
+    memset(L.slotAt, 0xFF, sizeof L.slotAt);
     const auto attr = [&](int slot, u32 type, u32 size, u32 dwords) {
+        L.slotAt[slot] = u8(L.dwords);
         L.fmt[slot] = type | (size << 4);
         L.dwords += dwords;
     };
@@ -1859,6 +1862,11 @@ u32* putElements(u32* p, u32 nv, u32 count) {
     if (s_load->ground) {
         endBatch();
         count = groundElements(p, len, n, count);
+        if (s_running && !s_ground.bound) {
+            runEnd();
+            toPass(0);
+            flushState();
+        }
         if (!s_running) groundBind();
     }
     if (again && count * (s_load->ground ? 1 : s_load->dwords) < kRunDraw - 8 && (s_running || runStart())) {
@@ -1922,17 +1930,19 @@ u32* putElements(u32* p, u32 nv, u32 count) {
 struct List {
     u32 addr, size, loader, bases;  // what it is
     u32 at = 0, dwords = 0;         // in the pool
+    u32 start = 0;                  // the first command, dwords after that
     u32 gens, sum;
     u32 lastUse, nextLook, looks;   // frames
     u32 draws, verts, normal;       // (normal: s_lastNormal after it)
     s16 next = -1;
     u8 ranges = 0;
+    bool numbered = false;          // each vertex is in it once, and the draws have their numbers
     struct {
         u32 at, bytes;              // MEM1 it was made from: itself, then what it uses of the arrays
     } range[7];
 };
 constexpr int kLists = 2048, kListBuckets = 1024;
-constexpr u32 kListWords = 65536;   // the largest kept, dwords (the Death Star's surface is 27000, one of Tatooine's 41600)
+constexpr u32 kListWords = 200000;   // the largest kept, dwords (the Death Star's surface is 27000, one of Tatooine's 41600)
 List* s_lists = nullptr;
 s16 s_listBuckets[kListBuckets];
 int s_listHead = 0, s_listTail = 0;  // a ring of entries over a ring of memory: the oldest go first
@@ -2098,6 +2108,107 @@ u32 listConvert(const u8* p, u32 size, u32* const to) {
     return u32(o - to);
 }
 
+// The same with each vertex in the pool once and the draws as numbers of them: strips share many, so it is shorter, and
+// the chip takes a vertex it has just worked out from its cache. First which vertices are the same: those with the
+// same numbers and bytes in the list.
+struct Numbers {
+    u32* first = nullptr;   // where in the list each comes for the first time
+    u16* number = nullptr;  // of each vertex drawn
+    u32 count = 0, words = 0;
+    ~Numbers() { free(first); }
+    bool find(const List& t, const u8* p, u32 stride) {
+        const u32 most = std::min(t.verts, 0xFFFFu);
+        u32 slots = 64;
+        while (slots < 2 * most) slots *= 2;
+        first = static_cast<u32*>(malloc(4 * most + 2 * t.verts + 2 * slots));
+        if (!first) return false;
+        number = reinterpret_cast<u16*>(first + most);
+        u16* const table = number + t.verts;
+        memset(table, 0xFF, 2 * slots);
+        u32 v = 0;
+        for (const u8 *s = p, *const end = p + t.size; s < end;) {
+            if (!*s) {
+                s++;
+                continue;
+            }
+            u32 n = gxBe16(s + 1);
+            words += n / 2 + n % 2 * 2 + 5 + n / 2000;
+            for (s += 3; n; n--, s += stride) {
+                u32 h = 0;
+                for (u32 i = 0; i < stride; i++) h = (h ^ s[i]) * 0x01000193u;
+                for (h ^= h >> 15;; h++) {
+                    u16& e = table[h & (slots - 1)];
+                    if (e == 0xFFFF) {
+                        if (count >= most) return false;
+                        first[count] = u32(s - p);
+                        e = u16(count++);
+                    } else if (memcmp(p + first[e], s, stride)) {
+                        continue;
+                    }
+                    number[v++] = e;
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+};
+u32 listStride() {  // bytes a vertex in the list
+    u32 b = s_load->mtxBytes;
+    for (int i = 0; i < s_load->count; i++) b += s_load->ops[i].index ? s_load->ops[i].index : s_load->ops[i].bytes;
+    return b;
+}
+constexpr u32 kNumberedExtra = 16 * 4 + 8;
+u32 listConvertNumbered(const u8* p, u32 size, const Numbers& all, u32 pool) {
+    static const u8 kPrim[8] = {8, 8, 5, 6, 7, 2, 4, 1}, kMin[8] = {4, 4, 3, 3, 3, 2, 2, 1};
+    const u32 dw = s_load->dwords, stride = listStride();
+    u32* o = s_listPool + pool;
+    const u32 at = s_listPoolPhys + 4 * pool;
+    for (u32 i = 0; i < all.count; i++) convert(p + all.first[i], 1, o);
+    const u32 start = u32(o - (s_listPool + pool));
+    for (u32 i = 0; i < 16; i++)
+        if (s_load->slotAt[i] != 0xFF) {
+            o = put(o, NV097_SET_VERTEX_DATA_ARRAY_FORMAT + 4 * i, s_load->fmt[i] | dw * 4 << 8);
+            o = put(o, NV097_SET_VERTEX_DATA_ARRAY_OFFSET + 4 * i, at + 4 * s_load->slotAt[i]);
+        }
+    const u16* v = all.number;
+    const u8* last = nullptr;
+    for (const u8 *s = p, *const end = p + size; s < end;) {
+        if (!*s) {
+            s++;
+            continue;
+        }
+        const u32 prim = (*s >> 3) & 7, n = gxBe16(s + 1);
+        const u16* x = v;
+        v += n;
+        s += 3 + n * stride;
+        if (n) last = s - stride;
+        u32 count = n;
+        if (prim < 2) count &= ~3u;
+        else if (prim == 2) count -= count % 3;
+        else if (prim == 5) count &= ~1u;
+        if (count < kMin[prim]) continue;
+        o = put(o, NV097_SET_BEGIN_END, kPrim[prim]);
+        for (u32 left = count / 2; left;) {
+            const u32 k = std::min(left, 2000u);
+            *o++ = R2_MN(kArrayElement16, k);
+            for (u32 i = 0; i < k; i++, x += 2) *o++ = x[0] | u32(x[1]) << 16;
+            left -= k;
+        }
+        if (count & 1) o = put(o, kArrayElement32, *x);
+        o = put(o, NV097_SET_BEGIN_END, 0);
+    }
+    for (u32 i = 0; i < 16; i++)  // (vertices in the stream follow each other as they are)
+        if (s_load->slotAt[i] != 0xFF) o = put(o, NV097_SET_VERTEX_DATA_ARRAY_FORMAT + 4 * i, s_load->fmt[i]);
+    *o++ = 0x00020000;  // return
+    if (s_load->normal && last) {  // (s_lastNormal is that of the last one)
+        u32 none[64], *to = none;
+        convert(last, 1, to);
+    }
+    return start;
+}
+bool s_listFresh = false;  // the chip may still hold vertices that lay where new ones do
+
 bool drawList(u32 addr, const u8* p, u32 size) {
     if (s_skipDraws || s_tracing || !s_listPool) return false;
     const u8* s = p;
@@ -2168,7 +2279,13 @@ bool drawList(u32 addr, const u8* p, u32 size) {
         List t{};
         t.addr = addr, t.size = size, t.loader = s_load->id, t.bases = bases;
         if (!listRanges(t, p, vat)) return false;
-        const u32 most = listWords(t);
+        Numbers numbers;
+        const u32 plain = listWords(t);
+        u32 most = plain;
+        if (t.verts >= 32 && s_load->dwords <= 32 && numbers.find(t, p, listStride())) {
+            const u32 n = numbers.count * s_load->dwords + numbers.words + kNumberedExtra;
+            if (n < plain - plain / 5) most = n, t.numbered = true;
+        }
         if (most > kListWords || !listRoom(most)) {
             s_listStats.loose++;
             w = {addr, frame + 120};
@@ -2176,13 +2293,18 @@ bool drawList(u32 addr, const u8* p, u32 size) {
             if (most > kListWords && said++ < 10) logf("gfx", "a list at %08X with %u vertices of %u dwords is too long to keep", addr, t.verts, s_load->dwords);
             return false;
         }
-        const u32 n = listConvert(p, size, s_listPool + s_listNext);
-        t.at = s_listNext, t.dwords = n;
+        t.at = s_listNext;
+        if (t.numbered) {
+            t.start = listConvertNumbered(p, size, numbers, s_listNext), t.dwords = most;
+            s_listFresh = true;
+        } else {
+            t.dwords = listConvert(p, size, s_listPool + s_listNext);
+        }
         t.normal = s_lastNormal;
         t.gens = rangeGens(t);
         t.sum = rangeSum(t);
         t.nextLook = frame + 1;
-        s_listNext += n;
+        s_listNext += t.dwords;
         found = s_listHead;
         t.next = bucket;
         bucket = s16(found);
@@ -2197,8 +2319,18 @@ bool drawList(u32 addr, const u8* p, u32 size) {
     s_drawnBottom = std::max(s_drawnBottom, s_clipBottom);
     s_draws += e.draws, s_verts += e.verts;
     s_listStats.calls++;
+    const u32 call = (s_listPoolPhys + 4 * (e.at + e.start)) | 2;
+    if (e.numbered) s_ground.bound = 0;  // (it says itself where its vertices are)
+    if (s_listFresh) {
+        s_listFresh = false;
+        if (s_running) {
+            runEnd();
+            toPass(0);
+            flushState();
+        }
+        commit(put(reserve(2), kBreakVertexCache, 0));
+    }
     if (again && (s_running || runStart())) {
-        const u32 call = (s_listPoolPhys + 4 * e.at) | 2;
         if (runDraw(&call, 1, e.verts)) {
             s_batches++;
             for (int i = 0; i < s_runPasses; i++) s_listWork += e.verts * s_run[i].vp->length;
@@ -2211,7 +2343,7 @@ bool drawList(u32 addr, const u8* p, u32 size) {
         s_vertWork += e.verts * s_vp->length, s_listWork += e.verts * s_vp->length;
         s_batches++;
         u32* o = reserve(1);
-        *o++ = (s_listPoolPhys + 4 * e.at) | 2;  // call
+        *o++ = call;
         commit(o);
         if (++pass >= s_passes) break;
         toPass(pass);
