@@ -230,6 +230,42 @@ u16 mix(s32* d, const s16* smp, s32 mv, s32 md) {
     return u16(to);
 }
 
+// The voice's envelope over its 32 samples; its end value
+u16 envelope(s16* smp, s32 vol, s32 change) {
+    const s32 to = vol + change * kSub;
+    if (to < 0 || to > 0xFFFF) {  // it runs into a limit on the way
+        for (int i = 0; i < kSub; i++) {
+            smp[i] = s16(clamp16((smp[i] * vol) >> 15));
+            vol = std::clamp(vol + change, 0, 0xFFFF);
+        }
+        return u16(vol);
+    }
+    alignas(8) s16 v[4] = {s16(vol >> 1), s16((vol + change) >> 1), s16((vol + 2 * change) >> 1), s16((vol + 3 * change) >> 1)};
+    alignas(8) s16 dv[4] = {s16(2 * change), s16(2 * change), s16(2 * change), s16(2 * change)};
+    intptr_t i = -kSub;
+    __asm__("movq %[v], %%mm6\n\t"
+            "movq %[dv], %%mm7\n"
+            "1:\n\t"
+            "movq (%[s],%[i],2), %%mm0\n\t"
+            "movq %%mm0, %%mm1\n\t"
+            "pmullw %%mm6, %%mm0\n\t"
+            "pmulhw %%mm6, %%mm1\n\t"
+            "movq %%mm0, %%mm2\n\t"
+            "punpcklwd %%mm1, %%mm0\n\t"
+            "punpckhwd %%mm1, %%mm2\n\t"
+            "psrad $14, %%mm0\n\t"
+            "psrad $14, %%mm2\n\t"
+            "paddw %%mm7, %%mm6\n\t"
+            "packssdw %%mm2, %%mm0\n\t"
+            "movq %%mm0, (%[s],%[i],2)\n\t"
+            "add $4, %[i]\n\t"
+            "jnz 1b"
+            : [i] "+r"(i)
+            : [s] "r"(smp + kSub), [v] "m"(v), [dv] "m"(dv)
+            : "mm0", "mm1", "mm2", "mm6", "mm7", "memory");
+    return u16(to);
+}
+
 void processVoice(u32 pbAddr) {
     u8* const p = mem(pbAddr, PB_WORDS * 2);
     if (!p) return;
@@ -267,13 +303,9 @@ void processVoice(u32 pbAddr) {
         if (w[PB_STATE] != 1) continue;
         alignas(8) s16 smp[kSub];
         resample(w, smp);
-        s32 vol = w[PB_VE_VOL];
+        s32 vol = w[PB_VE_VOL];  // (0x8000: as it is)
         const s32 change = s16(w[PB_VE_DELTA]);
-        if (vol != 0x8000 || change)
-            for (int i = 0; i < kSub; i++) {
-                smp[i] = s16(clamp16((smp[i] * vol) >> 15));
-                vol = std::clamp(vol + change, 0, 0xFFFF);
-            }
+        if (vol != 0x8000 || change) vol = envelope(smp, vol, change);
         w[PB_VE_VOL] = u16(vol);
         last = smp[kSub - 1];
         for (int b = 0; b < 9; b++) {

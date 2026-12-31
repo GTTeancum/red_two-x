@@ -71,6 +71,7 @@ namespace {
 // --- the registers -----------------------------------------------------------------------------
 u32 s_bp[256];
 u32 s_bpMask = 0xFFFFFF;
+u32 s_bpLast[256];       // the last whole write of a register: the same again does nothing
 u32 s_cp[256];
 u32 s_tevReg[4][2], s_konst[4][2];  // BP 0xE0..0xE7: registers and constants (bit 23)
 union Word {
@@ -146,6 +147,7 @@ int s_doneTop = 0, s_doneBottom = 0;   // screen rows a finished pass of this fr
 int s_drawnTop = 0x7FFF, s_drawnBottom = -1;  // rows drawn to since they were cleared
 int s_clipTop = 0, s_clipBottom = 0;   // rows the current scissor lets through (back buffer pixels)
 u32 s_draws = 0, s_batches = 0, s_verts = 0;
+u64 s_vertWork = 0, s_listWork = 0;  // vertices times the length of their programs: all, those of display lists
 
 // Where commands go: to the GPU's push buffer, or while something is prepared to be sent more than once into memory
 u32* s_capture = nullptr;
@@ -194,6 +196,7 @@ template <class T> inline bool sameWords(const T& a, const T& b) {
 template <class T, int Max> struct Programs {
     T* list[Max];
     int count = 0;
+    u32 generation = 0;  // (changes whenever one is made: another may have gone for it)
 
     // the program for the key (hash: of it); null: to be generated, made says where
     template <class K> T* find(const K& k, u32 hash, T*& made) {
@@ -213,6 +216,7 @@ template <class T, int Max> struct Programs {
                     }
             *list[i] = T{};
         }
+        generation++;
         hashes[i] = hash;
         next[i] = *p;
         *p = s16(i + 1);
@@ -755,6 +759,7 @@ u32 matrixRow(u32 coord) {  // the texture matrix row of a coordinate (0x3C: ide
 }
 
 bool bindTextures(VpKey& k, bool look = false);
+void unbind();
 
 // Where depth was copied to lately (shadow maps): textures there are compared with, not read
 u32 s_depthCopies[64];
@@ -810,10 +815,18 @@ bool drawsByAlpha() {
 void selectPrograms() {
     // the combiners first: they say which textures and coordinates are used
     static RcKey k;
+    static struct {
+        RcProgram* r;
+        u16 part;
+    } known[4];  // the passes' programs for this key
+    static u32 knownIn = ~0u;
     static u16 parts[4];
     static bool masks, cuts, stacks, unfit;
     static int splits = 0;
     if (s_dirty & (kDTev | kDFog)) {
+        static RcKey k0;  // (often what it was: the game sets a default, then what it wants)
+        RcKey& last = k;
+        RcKey& k = k0;
         memset(&k, 0, sizeof k);
         k.stages = u8(std::min(16u, bits(s_bp[0], 10, 4) + 1));
         k.fog = bits(s_bp[0xF1], 21, 3) != 0;
@@ -834,12 +847,16 @@ void selectPrograms() {
             const u32 rg = s_bp[0xF6 + 2 * t], ba = s_bp[0xF7 + 2 * t];
             k.swap[t][0] = rg & 3, k.swap[t][1] = (rg >> 2) & 3, k.swap[t][2] = ba & 3, k.swap[t][3] = (ba >> 2) & 3;
         }
-        const RcProgram* r = findRc(k);
-        splits = r->passes, masks = r->masks, cuts = r->cuts, stacks = r->stacks, unfit = r->approximate;
-        memcpy(parts, r->parts, sizeof parts);
-        s_setupCoords = 0;
-        for (u32 i = 0; i < k.stages; i++)
-            if (k.order[i] & 0x40) s_setupCoords |= u16(1u << (k.order[i] >> 3 & 7));
+        if (knownIn == ~0u || !sameWords(last, k)) {
+            last = k;
+            knownIn = ~0u;
+            const RcProgram* r = findRc(k);
+            splits = r->passes, masks = r->masks, cuts = r->cuts, stacks = r->stacks, unfit = r->approximate;
+            memcpy(parts, r->parts, sizeof parts);
+            s_setupCoords = 0;
+            for (u32 i = 0; i < k.stages; i++)
+                if (k.order[i] & 0x40) s_setupCoords |= u16(1u << (k.order[i] >> 3 & 7));
+        }
     }
     if (s_dirty & (kDTev | kDFog | kDPixel | kDFormat | kDPass)) {
         const bool cut = drawsCut(), plain = splits && (!cut || cuts) && drawsPlain(), masked = masks && !plain && drawsByAlpha();
@@ -860,9 +877,19 @@ void selectPrograms() {
         const u16 part = plain || added ? u16(parts[s_pass] | (cut && !s_pass ? kCut : 0)) : masked ? (s_pass ? parts[s_pass - 1] : u16(kMask)) : stacked ? u16(s_pass ? kOver : kUnder) : 0;
         if (part != s_part || passes != s_passes) s_dirty |= kDPixel | kDFormat;
         s_part = part, s_passes = passes;
-        k.part = part;
-        RcProgram* r = findRc(k);
-        k.part = 0;
+        if (knownIn != s_rcs.generation)
+            for (auto& e : known) e = {nullptr, 0};
+        RcProgram* r = nullptr;
+        for (auto& e : known)
+            if (e.r && e.part == part) r = e.r;
+        if (!r) {
+            k.part = part;
+            r = findRc(k);
+            k.part = 0;
+            for (int i = 3; i; i--) known[i] = known[i - 1];
+            known[0] = {r, part};
+        }
+        knownIn = s_rcs.generation;
         if (r != s_rc) {
             s_rc = r;
             s_dirty |= kDVp | kDFormat | kDTex | kDTevConst;
@@ -888,11 +915,9 @@ void selectPrograms() {
         s_dirty &= ~(kDTev | kDPass);
     }
     if (s_dirty & kDFormat) {
-        const bool n = s_load->normal, sh = s_load->posShort, pn = s_load->pn, ti = s_load->texIdxUsed;
-        const u8 c = s_load->colors;
+        const u32 was = s_load->id;
         selectLoader(s_vatIndex);
-        if (n != s_load->normal || sh != s_load->posShort || pn != s_load->pn || c != s_load->colors || ti != s_load->texIdxUsed) s_dirty |= kDVp;
-        s_dirty |= kDMisc | kDVp;
+        if (s_load->id != was) s_dirty |= kDMisc | kDVp;
         if (!sameWords(s_lastFormat, s_load->fmt)) {
             memcpy(s_lastFormat, s_load->fmt, sizeof s_lastFormat);
             u32* p = reserve(17);
@@ -901,6 +926,10 @@ void selectPrograms() {
             commit(p + 16);
         }
         s_dirty &= ~kDFormat;
+    }
+    if ((s_dirty & (kDVp | kDTex)) == kDTex && s_vp && s_vp->at >= 0) {
+        if (bindTextures(s_vp->key, true)) s_dirty &= ~kDTex;
+        else unbind();  // (for another program: again)
     }
     if (s_dirty & (kDVp | kDTex)) {
         static VpKey k;
@@ -1023,6 +1052,7 @@ bool bindTextures(VpKey& k, bool look) {
             commit(p);
             continue;
         }
+        if (t->su != s_boundCopy[u].su || t->sv != s_boundCopy[u].sv) s_dirty |= kDMisc;
         s_boundCopy[u] = *t;
         if (t->hole && t->hole != s_hole[u]) s_hole[u] = t->hole, s_dirty |= kDTevConst;
         scaled(u, t->scaled);
@@ -1511,7 +1541,7 @@ again:
 
 // Adds a draw (the commands for it, the same in every pass) with the state changed since the last
 // one. false: it has to be drawn the other way, the run is over.
-bool runDraw(const u32* words, u32 count) {
+bool runDraw(const u32* words, u32 count, u32 verts) {
     static u32 shared[3 * 96 + 4 * 96], own[4][128];
     u32 sharedCount = 0, ownCount[4] = {};
     const u32 d = s_dirty;
@@ -1560,6 +1590,7 @@ bool runDraw(const u32* words, u32 count) {
         return p + count;
     };
     r2gpu_commit(add(r2gpu_reserve(sharedCount + ownCount[0] + count), 0));
+    for (int i = 0; i < s_runPasses; i++) s_vertWork += verts * s_run[i].vp->length;
     bool full = false;
     for (int i = 1; i < s_runPasses; i++) {
         RunPass& r = s_run[i];
@@ -1720,7 +1751,7 @@ void traceDraw(const u8* p, u32 prim, u32 count) {
 }
 
 // --- drawing -----------------------------------------------------------------------------------------
-void draw(const u8* p, u32 len) {
+[[gnu::noinline]] void draw(const u8* p, u32 len) {
     const u32 vat = p[0] & 7, prim = (p[0] >> 3) & 7, n = gxBe16(p + 1);
     if (!n || !(s_sizer.vcdLo >> 9 & 3)) return;
     if (bits(s_bp[0], 14, 2) == 3 && prim < 5) {  // everything culled
@@ -1767,7 +1798,7 @@ void draw(const u8* p, u32 len) {
         *o++ = R2_MN(NV097_INLINE_ARRAY, count * s_load->dwords);
         convert(p + 3, count, o);
         o = put(o, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_END);
-        if (runDraw(words, u32(o - words))) {
+        if (runDraw(words, u32(o - words), count)) {
             s_batches++;
             return;
         }
@@ -1775,6 +1806,7 @@ void draw(const u8* p, u32 len) {
         flushState();
     }
     for (int pass = 0;;) {
+        s_vertWork += count * s_vp->length;
         const u8* s = p + 3;
         const u32 dw = s_load->dwords;
         if (!s_open) {
@@ -2070,14 +2102,16 @@ bool drawList(u32 addr, const u8* p, u32 size) {
     s_listStats.calls++;
     if (again && (s_running || runStart())) {
         const u32 call = (s_listPoolPhys + 4 * e.at) | 2;
-        if (runDraw(&call, 1)) {
+        if (runDraw(&call, 1, e.verts)) {
             s_batches++;
+            for (int i = 0; i < s_runPasses; i++) s_listWork += e.verts * s_run[i].vp->length;
             return true;
         }
         toPass(0);
         flushState();
     }
     for (int pass = 0;;) {
+        s_vertWork += e.verts * s_vp->length, s_listWork += e.verts * s_vp->length;
         s_batches++;
         u32* o = reserve(1);
         *o++ = (s_listPoolPhys + 4 * e.at) | 2;  // call
@@ -2460,7 +2494,10 @@ void bp(u32 raw) {
     }
 }
 
-void cp(u32 reg, u32 v) {
+const u8* s_xfArray[4];  // the arrays that XF is loaded from (CP arrays 12..15)
+u32 s_xfStride[4] = {4, 4, 4, 4};
+
+[[gnu::noinline]] void cp(u32 reg, u32 v) {
     s_sizer.cp(u8(reg), v);
     if (!set(s_cp[reg], v)) return;
     switch (reg >> 4) {
@@ -2470,9 +2507,11 @@ void cp(u32 reg, u32 v) {
         break;
     case 0xA:
         if (reg < 0xAC) s_array[reg - 0xA0] = physPtr(v & 0x03FFFFFF, 1);
+        else s_xfArray[reg - 0xAC] = physPtr(v & 0x03FFFFFF, 1);
         break;
     case 0xB:
         if (reg < 0xBC) s_arrayStride[reg - 0xB0] = v & 0xFF;
+        else s_xfStride[reg - 0xBC] = v & 0xFF ? v & 0xFF : 4;
         break;
     }
 }
@@ -2482,7 +2521,13 @@ void xf(u32 at, const u8* d, u32 n) {
         const u32 rows = ((2u << ((at + n - 1) >> 2 & 31)) - 1) & ~((1u << (at >> 2 & 31)) - 1);
         if (!((at ^ (at + n - 1)) & 0x80)) {
             u32 change = 0;
-            for (Word* w = &s_xf[at]; n; n--, w++, d += 4) {
+            Word* w = &s_xf[at];
+            for (; n >= 4; n -= 4, w += 4, d += 16) {
+                const u32 a = gxBe32(d), b = gxBe32(d + 4), c = gxBe32(d + 8), e = gxBe32(d + 12);
+                change |= (w[0].u ^ a) | (w[1].u ^ b) | (w[2].u ^ c) | (w[3].u ^ e);
+                w[0].u = a, w[1].u = b, w[2].u = c, w[3].u = e;
+            }
+            for (; n; n--, w++, d += 4) {
                 const u32 v = gxBe32(d);
                 change |= w->u ^ v;
                 w->u = v;
@@ -2512,16 +2557,26 @@ void xf(u32 at, const u8* d, u32 n) {
     }
 }
 
-// The command stream (GxRunner)
+// Whether a write of a BP register does something even when it changes nothing
+bool bpActs(u32 reg) { return reg == 0x52 || reg == 0x65 || reg == 0xFE || gxSyncReg(u8(reg)); }
+
+[[gnu::noinline]] void bpCommand(const u8* p, u32 raw, bool inList) {
+    const u32 reg = raw >> 24;
+    s_bpLast[reg] = s_bpMask == 0xFFFFFF && !bpActs(reg) ? raw : ~raw;
+    if (gxSyncReg(u8(reg))) [[unlikely]] gxRunnerCommand(p, inList);
+    bp(raw);
+}
+
+// The command stream (GxRunner). Tens of thousands a frame, half of them for nothing: those are out first.
 size_t run(const u8* const from, size_t size, bool inList) {
     const u8 *p = from, *const end = from + size;
     while (p < end) {
-        const u8 op = *p;
+        const u32 op = *p;
         const size_t left = size_t(end - p);
         if (op == 0x61) {
             if (left < 5) break;
-            if (gxSyncReg(p[1])) [[unlikely]] gxRunnerCommand(p, inList);
-            bp(gxBe32(p + 1));
+            const u32 raw = gxBe32(p + 1);
+            if (raw != s_bpLast[raw >> 24] || s_bpMask != 0xFFFFFF) bpCommand(p, raw, inList);
             p += 5;
         } else if (op >= 0x80) {
             if (op >= 0xC0) {
@@ -2540,17 +2595,17 @@ size_t run(const u8* const from, size_t size, bool inList) {
             p += 5 + 4 * n;
         } else if (op == 0x08) {
             if (left < 6) break;
-            cp(p[1], gxBe32(p + 2));
+            const u32 v = gxBe32(p + 2);
+            if (s_cp[p[1]] != v) cp(p[1], v);
             p += 6;
         } else if (op == 0x40) {
             if (left < 9) break;
             gxRunnerCommand(p, inList);
             p += 9;
-        } else if (op == 0x20 || op == 0x28 || op == 0x30 || op == 0x38) {  // XF from arrays 12..15
+        } else if ((op & 0xE7) == 0x20) {  // XF from arrays 12..15
             if (left < 5) break;
-            const u32 a = 12 + (op - 0x20) / 8, w = gxBe16(p + 3), cnt = (w >> 12) + 1;
-            const u32 stride = s_cp[0xB0 + a] & 0xFF;
-            if (const u8* d = physPtr((s_cp[0xA0 + a] & 0x03FFFFFF) + gxBe16(p + 1) * (stride ? stride : 4), cnt * 4)) xf(w & 0xFFF, d, cnt);
+            const u32 a = (op - 0x20) >> 3, w = gxBe16(p + 3);
+            if (const u8* base = s_xfArray[a]) xf(w & 0xFFF, base + gxBe16(p + 1) * s_xfStride[a], (w >> 12) + 1);
             p += 5;
         } else {
             p++;  // NOP, or nothing we know
@@ -2603,6 +2658,7 @@ bool init(int, char**, std::string&, const std::string&) {
     }
     if (!listInit(2 * 1024 * 1024)) logf("gfx", "no memory to keep display lists");
     memset(s_lastFormat, 0xFF, sizeof s_lastFormat);
+    for (u32 i = 0; i < 256; i++) s_bpLast[i] = ~(i << 24);
     s_bp[0x20] = (340 << 12) | 340, s_bp[0x21] = ((340 + 639) << 12) | (340 + 479);
     s_bp[0x41] = 0x18;
     s_wide = xbox::video().widescreen;
@@ -2627,9 +2683,10 @@ void vblank() {
         logf("gfx", "display lists a frame: %u called, %u made, %u changed, %u dropped, %u not kept; pool %u of %u KiB", u32(s_listStats.calls / f), u32(s_listStats.made / f),
              u32(s_listStats.changed / f), u32(s_listStats.dropped / f), u32(s_listStats.loose / f), s_listNext / 256, s_listPoolWords / 256);
         s_listStats = {};
-        logf("gfx", "%u frames in 300 vblanks; a frame: %u draws, %u batches, %u vertices; textures %u of %u KiB, %u entries, %u uploads (%u KiB), %u evicted, %u in place (%u KiB); %u programs, %u combiner setups",
+        logf("gfx", "%u frames in 300 vblanks; a frame: %u draws, %u batches, %u vertices; textures %u of %u KiB, %u entries, %u uploads (%u KiB), %u evicted, %u in place (%u KiB); %u programs, %u combiner setups; vertex programs: %u thousand steps, %u%% for lists",
              u32(s_frames - frames), u32(s_draws / f), u32(s_batches / f), u32(s_verts / f), t.used >> 10, t.pool >> 10, t.entries, t.uploads,
-             t.uploadBytes >> 10, t.evictions, t.inPlace, t.inPlaceBytes >> 10, s_vps.count, s_rcs.count);
+             t.uploadBytes >> 10, t.evictions, t.inPlace, t.inPlaceBytes >> 10, s_vps.count, s_rcs.count, u32(s_vertWork / f / 1000), u32(100 * s_listWork / (s_vertWork + 1)));
+        s_vertWork = s_listWork = 0;
         if (const u32 k = s_time.frames) {
             const u32* n = s_time.length;
             logf("time", "%u frames in 5 s; a frame: CPU %u us (worst %u), waiting for the GPU %u us, idle %u us; GPU %u us (worst %u), busy %u%%; long: 1:%u 2:%u 3:%u 4:%u 5:%u more:%u",
