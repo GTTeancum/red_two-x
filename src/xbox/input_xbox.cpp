@@ -209,7 +209,7 @@ u8 trigger(int v, bool& click) {
 }  // namespace
 
 void init(bool) {
-    HANDLE h = CreateThread(nullptr, 16 * 1024, usbThread, nullptr, 0, nullptr);
+    HANDLE h = CreateThread(nullptr, 32 * 1024, usbThread, nullptr, 0, nullptr);
     if (h) CloseHandle(h);
 #ifdef R2_XBOX_SERIAL
     loadScript();

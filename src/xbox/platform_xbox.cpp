@@ -49,14 +49,10 @@ const Video& video() {
         const DWORD enc = XVideoGetEncoderSettings();
         r.widescreen = (enc & VIDEO_WIDESCREEN) != 0;
         r.pal = (enc & VIDEO_50Hz) != 0;
-        // 720p only when the dashboard allows it (component cables and the setting); 480p likewise
-        if (enc & VIDEO_MODE_720P) {
-            r.hd720 = r.progressive = true;
-        } else if (enc & VIDEO_MODE_480P) {
-            r.progressive = true;
-        }
+        // 480p (or 720p) only when the dashboard allows it (component cables and the setting)
+        r.progressive = (enc & VIDEO_MODE_480P) != 0;
 #ifdef R2_XBOX_720P
-        if (r.hd720) r.width = 1280, r.height = 720;
+        if (enc & VIDEO_MODE_720P) r.hd720 = r.progressive = true, r.width = 1280, r.height = 720;
 #endif
         return r;
     }();
@@ -130,18 +126,12 @@ void fatal(const char* fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
+    xbox::stopped(buf, nullptr);
     logf("fatal", "%s", buf);
     const std::string trace = guestBacktrace();
     logf("fatal", "%s", trace.c_str());
     xbox::logFlush();
-    // then on the screen: once the renderer has the picture, nxdk's own frame buffer is gone
-    if (!xbox::screenLogs()) {
-        const xbox::Video& v = xbox::video();
-        XVideoSetMode(v.width, v.height, 32, REFRESH_DEFAULT);
-        debugClearScreen();
-        debugPrint("%s\n%s\n", buf, trace.c_str());
-    }
-    for (;;) Sleep(1000);
+    for (;; Sleep(1000)) xbox::stopped(buf, trace.c_str());  // (again: the GPU may still change the picture shown)
 }
 
 void quit(int code) {
@@ -316,10 +306,12 @@ static u32 bootDisc() {
     for (int i = 0; i < 18; i++) {
         const u32 off = be32(dh + 4 * i), addr = be32(dh + 0x48 + 4 * i), size = be32(dh + 0x90 + 4 * i);
         if (!size) continue;
+        logf("boot", "reading %08X, %u KiB", addr, size >> 10);
         if (!discRead(dolOff + off, hp(addr), size)) fatal("cannot read DOL section %d", i);
     }
     const u32 entry = be32(dh + 0xE0);
     const u32 fstAddr = (0x81800000u - fstMax) & ~0x1Fu;
+    logf("boot", "reading the file table to %08X, %u KiB", fstAddr, fstSize >> 10);
     if (!discRead(fstOff, hp(fstAddr), fstSize)) fatal("cannot read the FST");
     const u32 bi2Addr = (fstAddr - 0x2000) & ~0x1Fu;
     discRead(0x440, hp(bi2Addr), 0x2000);
@@ -429,12 +421,15 @@ int main(int argc, char** argv) {
     }
     loadFst();
     loadLevelDirs();
+    xbox::step("the first thread's stack");
     Ctx* boot = nullptr;
     threadsInit(boot);
     Ctx& c = *boot;
+    xbox::step("the game's program");
     const u32 entry = bootDisc();
     xbox::step("starting sound");
     audio::init();
+    xbox::step("the GameCube's hardware");
     hwInit();
     clockInit();
     c.msr = 0x2032;

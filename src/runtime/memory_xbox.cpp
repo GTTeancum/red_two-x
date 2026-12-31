@@ -30,6 +30,7 @@
 #include "gen.h"
 #include "runtime.h"
 #include "savestate.h"
+#include "../xbox/platform_xbox.h"
 
 namespace rt {
 
@@ -94,7 +95,6 @@ bool memInit() {
     s_lockedPhys = MmGetPhysicalAddress(locked);
     s_zeroPhys = MmGetPhysicalAddress(s_scratch);
     u32 cr0, cr4;
-    __asm__ volatile("movl %%cr0, %0" : "=r"(cr0));
     __asm__ volatile("movl %%cr4, %0" : "=r"(cr4));
     // the addresses are ours, should the kernel think of using them
     void* at = reinterpret_cast<void*>(0x2E000000u);
@@ -121,11 +121,10 @@ bool memInit() {
     if (!newTable(kXboxGuest + kLockedCache)) return false;
     for (u32 off = 0; off < 0x10000; off += 0x1000) pte(kXboxGuest + kLockedCache + off) = (s_lockedPhys + off) | kPage, invlpg(kXboxGuest + kLockedCache + off);
     s_block = g_base + 0x80000000u;  // (the large pages from here on)
-    if (!(cr0 & 0x10000)) {  // read-only pages (vm.cpp: until the game has written to them) hold in ring 0 too
-        cr0 |= 0x10000;
-        __asm__ volatile("movl %0, %%cr0" : : "r"(cr0));
-    }
     installHandlers();
+    // read-only pages (vm.cpp: until the game has written to them) hold in ring 0 too (in one go: the
+    // kernel changes other bits here when it switches threads)
+    __asm__ volatile("pushfl\n\tcli\n\tmovl %%cr0, %0\n\torl $0x10000, %0\n\tmovl %0, %%cr0\n\tpopfl" : "=&r"(cr0));
     logf("mem", "guest memory: %u KiB at %p, physical %08X; CR0 %08X, CR4 %08X", kXboxLinear >> 10, s_block, g_mem1Phys, cr0, cr4);
     return true;
 }
@@ -154,6 +153,7 @@ struct TrapFrame {
     u32 r[8];  // edi esi ebp esp ebx edx ecx eax (pushal)
     u32 error, eip, cs, eflags;
 };
+u32 g_kernelWrites = 0, g_kernelWroteAt = 0, g_kernelWroteTo = 0;  // (diag_xbox.cpp tells)
 extern "C" u32 r2_oldPageFault;
 u32 r2_oldPageFault = 0;
 
@@ -212,16 +212,22 @@ static bool emulateIo(TrapFrame& f, u32 guest) {
 
 [[noreturn]] static void crashed(const char* what, u32 address, const TrapFrame& f) {
     static bool again = false;
-    if (again)
-        for (;;) Sleep(1000);
+    if (again)  // (a fault in here)
+        for (;;) KeGetCurrentIrql() < DISPATCH_LEVEL ? Sleep(1000) : (void)0;
     again = true;
-    char stack[400];
+    char stack[400], line[200];
     int n = 0;
     // (return addresses are likely among the words above the frame)
     const u32* sp = reinterpret_cast<const u32*>(&f + 1);
     const u32 lo = 0x00011000, hi = 0x01000000;  // (where an XBE's code is)
     for (int i = 0; i < 256 && n < 360; i++)
-        if (sp[i] >= lo && sp[i] < hi) n += snprintf(stack + n, sizeof stack - size_t(n), " %08X", sp[i]);
+        if (!(uintptr_t(sp + i) & 0xFFF) && !MmIsAddressValid(const_cast<u32*>(sp + i))) break;  // (the end of the stack)
+        else if ((sp[i] >= lo && sp[i] < hi) || sp[i] - 0x80010000u < 0x40000u) n += snprintf(stack + n, sizeof stack - size_t(n), " %08X", sp[i]);
+    // on the screen first: the fault may have come in the middle of a disk write or an interrupt, where the log would wait for ever
+    snprintf(line, sizeof line, "%s at %08X, address %08X, level %u", what, f.eip, address, unsigned(KeGetCurrentIrql()));
+    xbox::stopped(line, stack);
+    if (KeGetCurrentIrql() >= DISPATCH_LEVEL)
+        for (;;) __asm__ volatile("pause");
     logf("crash", "eax %08X ebx %08X ecx %08X edx %08X esi %08X edi %08X ebp %08X esp %08X eflags %08X error %X", f.r[7], f.r[4], f.r[6], f.r[5], f.r[1],
          f.r[0], f.r[2], u32(uintptr_t(sp)), f.eflags, f.error);
     logf("crash", "stack:%s", stack);
@@ -246,9 +252,23 @@ extern "C" int r2_onPageFault(TrapFrame* f, u32 cr2) {
         invlpg(cr2);
         return 1;
     }
+    // The kernel's own code writing to a page that is read-only: with CR0.WP clear, as the kernel has it,
+    // that goes through. (Not one of 4 MiB: none of those is read-only.)
+    if ((f->error & 3) == 3 && f->eip >= 0x80000000u && (pde(cr2) & (kPresent | kLargePage)) == kPresent) {
+        pte(cr2) = pte(cr2) | kWritable;
+        invlpg(cr2);
+        g_kernelWrites++, g_kernelWroteAt = f->eip, g_kernelWroteTo = cr2;
+        return 1;
+    }
     crashed(f->error & 2 ? "write fault" : "read fault", guest, *f);
 }
 extern "C" void r2_onTrap(TrapFrame* f, u32 vector) {
+    if (vector == 1) {  // the kernel gives up: KeBugCheck(code), KeBugCheckEx(code, 1, 2, 3, 4)
+        const u32* a = reinterpret_cast<const u32*>(f + 1);  // the return address, the arguments
+        char why[128];
+        snprintf(why, sizeof why, "the kernel stopped with code %X (%X %X %X %X), called from %08X", a[1], a[2], a[3], a[4], a[5], a[0]);
+        crashed(why, a[1], *f);
+    }
     crashed(vector == 0 ? "division error" : vector == 6 ? "invalid instruction" : "protection fault", vector, *f);
 }
 
@@ -286,6 +306,13 @@ _r2_trap0:
     pushal
     movl $0, %eax
     jmp 2f
+_r2_trap1:
+    pushl $0
+    pushal
+    xorl %eax, %eax
+    movl %eax, %dr7
+    movl $1, %eax
+    jmp 2f
 _r2_trap6:
     pushl $0
     pushal
@@ -307,6 +334,7 @@ _r2_trap13:
 )");
 extern "C" void r2_pageFault();
 extern "C" void r2_trap0();
+extern "C" void r2_trap1();
 extern "C" void r2_trap6();
 extern "C" void r2_trap13();
 
@@ -332,6 +360,9 @@ static void installHandlers() {
     setVector(14, r2_pageFault);
     setVector(0, r2_trap0);
     setVector(6, r2_trap6);
+    // The processor's breakpoints on the kernel's last words: it would only halt, and the screen stay black
+    setVector(1, r2_trap1);
+    __asm__ volatile("movl %0, %%dr0\n\tmovl %1, %%dr1\n\tmovl %2, %%dr7" : : "r"(&KeBugCheck), "r"(&KeBugCheckEx), "r"(0x40A));
     setVector(13, r2_trap13);
 }
 

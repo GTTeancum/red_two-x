@@ -157,6 +157,10 @@ static VOID __stdcall sample(PKDPC dpc, PVOID ctx, PVOID a, PVOID b) {
 }
 
 void r2gpu_state(char* text, int size) {
+    if (!s_mark || !pb_DmaUserAddr) {
+        snprintf(text, size, "not started");
+        return;
+    }
     snprintf(text, size, "marks %X of %X, reads at %08X, told to go to %08X (ring from %08X), graphics %08X, interrupts %08X source %08X, fifo %08X, %u errors, drawing %d",
              (unsigned)*s_mark, (unsigned)s_fence, (unsigned)*(pb_DmaUserAddr + 0x44 / 4), (unsigned)*(pb_DmaUserAddr + 0x40 / 4), (unsigned)s_head & 0x03FFFFFF,
              (unsigned)VIDEOREG(NV_PGRAPH_STATUS), (unsigned)VIDEOREG(NV_PGRAPH_INTR), (unsigned)VIDEOREG(NV_PGRAPH_NSOURCE), (unsigned)VIDEOREG(NV_PFIFO_INTR_0),

@@ -28,6 +28,9 @@ void logAtOnce(bool on);                      // each line on the disk before th
 void logFlush();
 void screenLog(bool on);                      // (until the renderer takes the picture)
 bool screenLogs();
+constexpr int kScreenRows = 26;
+void screenText(int row, const char* text, u32 color = 0xFFFFFFFF);  // onto the picture being shown, from anywhere (screen_xbox.cpp)
+void stopped(const char* why, const char* where);  // a fatal error: on the screen before anything that may wait
 void step(const char* what, u32 value = 0);   // what the program is about to do: a line in the log while booting, told if it gets stuck (what: a constant)
 void at(const char* what, u32 value = 0);     // the same for things done many times a frame: only the last is kept
 // The processor's own counters (a real one's: XEMU has none), the waits left out

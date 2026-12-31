@@ -38,7 +38,9 @@ The picture follows the dashboard's video settings: 480i, or 480p with component
 `red_two.log` next to `default.xbe` tells how a run went (the run before it: `red_two_last.log`): each
 step of the start, written to the disk before the next one begins, commands the graphics chip
 refused, every five seconds the frames' times on the processor and the graphics chip, free memory and where the
-processor's cycles go, and after a crash or a hang what the program was doing.
+processor's cycles go, and after a crash or a hang what the program was doing. The start's steps also
+show on the screen until the first picture, and so does whatever stopped the program, even where no log
+can be written: a hang of the whole console, an error inside an interrupt, the kernel giving up.
 
 For XEMU, set the system memory to 64 MB. `--serial` builds also write the log to XEMU's serial
 port: add `-device lpc47m157 -serial file:serial.log` to XEMU's command line.

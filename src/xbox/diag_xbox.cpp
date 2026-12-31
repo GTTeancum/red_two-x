@@ -3,7 +3,8 @@
 // the program does, and it goes on without one where D: cannot be written (a real disc). Lines go to a buffer; a thread of its own writes them out
 // and has the file system put them on the disk twice a second, while booting at once. The same
 // thread watches the frames: when none comes for a while it writes down what the program was doing
-// (step), what the GPU was doing and where the game thread stood.
+// (step), what the GPU was doing and where the game thread stood. Where a log can't tell (the console
+// hangs as a whole), the text goes onto the picture instead.
 #include <windows.h>
 #include <hal/debug.h>
 #include <nxdk/mount.h>
@@ -20,6 +21,7 @@
 
 namespace rt {
 void dumpThreads();
+extern u32 g_kernelWrites, g_kernelWroteAt, g_kernelWroteTo;  // memory_xbox.cpp
 namespace gfx {
 u64 frames();
 }
@@ -27,7 +29,7 @@ namespace xbox {
 namespace {
 
 HANDLE s_file = INVALID_HANDLE_VALUE;
-bool s_serial = false, s_screen = false, s_atOnce = true;
+bool s_serial = false, s_screen = false, s_gpuUp = false, s_atOnce = true;
 char s_where[96] = "no log";
 char s_ring[32 * 1024];
 u32 s_in = 0, s_out = 0;  // running counts
@@ -48,7 +50,7 @@ struct Step {
 Step s_steps[16];
 u32 s_stepCount = 0;
 volatile Step s_now;
-PKTHREAD s_gameThread = nullptr;
+PKTHREAD s_gameThread = nullptr, s_mainThread = nullptr, s_diagThread = nullptr;
 
 void writeOut(bool toDisk) {
     take(s_fileLock);
@@ -72,8 +74,148 @@ void writeOut(bool toDisk) {
     s_fileLock = 0;
 }
 
+// --- the screen, for a console that has got stuck -------------------------------------------------
+// Each function below writes with screenText alone, so none of them can wait for anything.
+char s_stopWhy[256], s_stopWhere[512];
+volatile bool s_stop = false;
+
+int screenWrapped(int row, const char* text, u32 color) {
+    size_t n = strlen(text);
+    for (const char* p = text; row < kScreenRows; p += 70, n -= 70) {
+        screenText(row++, p, color);
+        if (n <= 70) break;
+    }
+    return row;
+}
+void screenStopped() {
+    int row = 0;
+    screenText(row++, "Red Two has stopped. A photo of this screen helps.", 0xFFFFFF00);
+    row = screenWrapped(row, s_stopWhy, 0xFFFFFFFF);
+    char line[80];
+    snprintf(line, sizeof line, "last step: %s %X", s_now.what ? s_now.what : "-", unsigned(s_now.value));
+    screenText(row++, line);
+    if (s_stopWhere[0]) row = screenWrapped(row, s_stopWhere, 0xFFC0C0C0);
+    screenText(row, "");
+}
+
+// The clock interrupt comes a thousand times a second whatever the threads do. Ours counts, and once a
+// second looks whether the watching thread (s_beat) still runs. If neither that nor a new picture has come for
+// a while, the console hangs in the kernel, in an interrupt or in a disk access, and no log can
+// tell: the screen does, with where the processor was interrupted.
+volatile u32 s_beat = 0;
+struct Interrupted {
+    u32 r[8], eip, cs, eflags;  // pushal's; the frame of the interrupt
+};
+extern "C" void r2_onSecond(const Interrupted* f) {
+    static u32 beat = 0, quiet = 0;
+    static u64 frames = 0;
+    if (beat != s_beat || frames != gfx::frames()) {
+        beat = s_beat, frames = gfx::frames(), quiet = 0;
+        return;
+    }
+    if (s_stop) {
+        if (++quiet > 1) screenStopped();
+        return;
+    }
+    if (++quiet < 8) return;
+    static char line[80];
+    int row = 0;
+    snprintf(line, sizeof line, "The console hangs (%u s). A photo of this screen helps.", unsigned(quiet));
+    screenText(row++, line, 0xFFFFFF00);
+    snprintf(line, sizeof line, "last step: %s %X", s_now.what ? s_now.what : "-", unsigned(s_now.value));
+    screenText(row++, line);
+    snprintf(line, sizeof line, "at %08X flags %08X level %u  log lock %d %d", unsigned(f->eip), unsigned(f->eflags), unsigned(KeGetCurrentIrql()),
+             int(s_ringLock), int(s_fileLock));
+    screenText(row++, line);
+    snprintf(line, sizeof line, "eax %08X ebx %08X ecx %08X edx %08X", unsigned(f->r[7]), unsigned(f->r[4]), unsigned(f->r[6]), unsigned(f->r[5]));
+    screenText(row++, line);
+    snprintf(line, sizeof line, "esi %08X edi %08X ebp %08X esp %08X", unsigned(f->r[1]), unsigned(f->r[0]), unsigned(f->r[2]), unsigned(uintptr_t(f + 1)));
+    screenText(row++, line);
+    const auto reg = [](u32 a) { return unsigned(*reinterpret_cast<volatile u32*>(0xFD000000u + a)); };
+    snprintf(line, sizeof line, "GPU: %08X %08X %08X %08X %08X errors %u", reg(0x100), reg(0x2100), reg(0x400100), reg(0x400108), reg(0x400700), unsigned(r2gpu_errorCount));
+    screenText(row++, line);
+    snprintf(line, sizeof line, "kernel writes %u at %08X to %08X", unsigned(g_kernelWrites), unsigned(g_kernelWroteAt), unsigned(g_kernelWroteTo));
+    screenText(row++, line);
+    // likely return addresses: the program's code and the kernel's
+    const auto stack = [&](const u32* sp, const char* name) {
+        int n = snprintf(line, sizeof line, "%s", name), rows = 0;
+        for (int i = 0; i < 400 && rows < 4; i++) {
+            if (!(uintptr_t(sp + i) & 0xFFF) && !MmIsAddressValid(const_cast<u32*>(sp + i))) break;
+            if ((sp[i] < 0x11000 || sp[i] >= 0x00600000) && sp[i] - 0x80010000u >= 0x40000u) continue;
+            n += snprintf(line + n, sizeof line - size_t(n), " %X", unsigned(sp[i]));
+            if (n > 60) screenText(row++, line), n = snprintf(line, sizeof line, " "), rows++;
+        }
+        if (n > 1) screenText(row++, line);
+    };
+    stack(reinterpret_cast<const u32*>(f + 1), "stack:");
+    if (s_mainThread && s_mainThread != KeGetCurrentThread() && s_mainThread->KernelStack) stack(static_cast<const u32*>(s_mainThread->KernelStack), "main:");
+    if (s_diagThread && s_diagThread != KeGetCurrentThread() && s_diagThread->KernelStack) stack(static_cast<const u32*>(s_diagThread->KernelStack), "log:");
+    screenText(row, "");
+}
+
+extern "C" u32 r2_oldClock, r2_clockLeft;
+u32 r2_oldClock = 0, r2_clockLeft = 1000;
+extern "C" void r2_clock();
+// (the floating-point state may be another thread's, with CR0.TS set: kept as it is)
+__asm__(R"(
+    .text
+    .p2align 4
+_r2_clock:
+    decl _r2_clockLeft
+    jz 1f
+    jmp *_r2_oldClock
+1:  movl $1000, _r2_clockLeft
+    pushal
+    cld
+    movl %esp, %esi
+    movl %cr0, %ebx
+    clts
+    subl $512, %esp
+    andl $-16, %esp
+    fxsave (%esp)
+    fninit
+    movl %esp, %edi
+    subl $12, %esp
+    pushl %esi
+    call _r2_onSecond
+    fxrstor (%edi)
+    movl %ebx, %cr0
+    movl %esi, %esp
+    popal
+    jmp *_r2_oldClock
+)");
+void clockWatch() {
+#pragma pack(push, 1)
+    struct {
+        u16 limit;
+        u32 base;
+    } idtr;
+#pragma pack(pop)
+    KIRQL level;
+    const u32 vector = HalGetInterruptVector(0, &level);  // the timer
+    __asm__ volatile("sidt %0" : "=m"(idtr));
+    if (vector < 0x20 || vector * 8 + 7 > idtr.limit) return;
+    volatile u32* e = reinterpret_cast<volatile u32*>(idtr.base + 8 * vector);
+    const u32 old = (e[0] & 0xFFFF) | (e[1] & 0xFFFF0000u);
+    if (old < 0x80000000u) return;  // (not the kernel's: leave it)
+    r2_oldClock = old;
+    const u32 a = u32(uintptr_t(&r2_clock));
+    __asm__ volatile("pushfl\n\tcli" : : : "memory");
+    e[0] = (e[0] & 0xFFFF0000u) | (a & 0xFFFF);
+    e[1] = (a & 0xFFFF0000u) | (e[1] & 0xFFFF);
+    __asm__ volatile("popfl" : : : "memory");
+}
+
 void stalled(u32 seconds) {
     const u32 now = GetTickCount();
+    // on the screen before the log: the disk may be what hangs
+    {
+        char line[80];
+        snprintf(line, sizeof line, "No new picture for %u s. The log has more: red_two.log", unsigned(seconds));
+        screenText(0, line, 0xFFFFFF00);
+        snprintf(line, sizeof line, "last step: %s %X, %u ms ago", s_now.what ? s_now.what : "-", unsigned(s_now.value), unsigned(now - s_now.tick));
+        screenText(1, line);
+    }
     logf("stall", "no new picture for %u s; last: %s %X, %u ms ago", seconds, s_now.what ? s_now.what : "-", s_now.value, now - s_now.tick);
     for (u32 i = s_stepCount > 12 ? s_stepCount - 12 : 0; i < s_stepCount; i++) {
         const Step& s = s_steps[i % 16];
@@ -108,12 +250,19 @@ void tellErrors() {
 }
 
 DWORD __stdcall diagThread(void*) {
+    s_diagThread = KeGetCurrentThread();
     u64 frames = 0;
     u32 since = GetTickCount();
     int told = 0;
     for (;;) {
         Sleep(500);
+        s_beat = s_beat + 1;
         tellErrors();
+        static u32 kernelWrites = 0;
+        if (kernelWrites != g_kernelWrites && kernelWrites < 20) {
+            kernelWrites = g_kernelWrites;
+            logf("mem", "the kernel wrote to %u read-only pages, last at %08X to %08X", kernelWrites, g_kernelWroteAt, g_kernelWroteTo);
+        }
         const u32 now = GetTickCount();
         if (const u64 f = gfx::frames(); f != frames) {
             if (told) logf("stall", "going on after %u ms", now - since);
@@ -247,10 +396,19 @@ void logWatch(bool game) {
         s_gameThread = KeGetCurrentThread();
         return;
     }
-    if (HANDLE h = CreateThread(nullptr, 24 * 1024, diagThread, nullptr, 0, nullptr)) {
+    s_mainThread = KeGetCurrentThread();
+    if (HANDLE h = CreateThread(nullptr, 32 * 1024, diagThread, nullptr, 0, nullptr)) {
         SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);  // (it hardly ever runs, but the game may leave no idle time)
         CloseHandle(h);
+        clockWatch();
     }
+}
+
+void stopped(const char* why, const char* where) {
+    snprintf(s_stopWhy, sizeof s_stopWhy, "%s", why);
+    if (where) snprintf(s_stopWhere, sizeof s_stopWhere, "%s", where);
+    s_stop = true;
+    screenStopped();
 }
 
 void logWrite(const char* text, size_t len) {
@@ -265,11 +423,22 @@ void logWrite(const char* text, size_t len) {
     }
     s_ringLock = 0;
     if (s_screen) debugPrint("%.*s", int(len), text);
-    if (s_atOnce) writeOut(true);
+    // (180 lines about first uses of the GameCube's registers wait for the next line: at 16 ms each they held the start up by 3 s)
+    const bool minor = len > 12 && !memcmp(text + 10, "io ", 3);
+    if (!s_screen && !minor && s_gpuUp && !s_stop && !gfx::frames() && len < 200) {  // the renderer has the screen and no picture yet
+        static int row = 0;
+        char line[201];
+        memcpy(line, text, len), line[len] = 0;
+        screenText(row, line), row = (row + 1) % kScreenRows, screenText(row, "");
+    }
+    if (s_atOnce && !minor) writeOut(true);
 }
 void logAtOnce(bool on) { s_atOnce = on; }
 void logFlush() { writeOut(true); }
-void screenLog(bool on) { s_screen = on; }
+void screenLog(bool on) {
+    if (s_screen && !on) s_gpuUp = true;
+    s_screen = on;
+}
 bool screenLogs() { return s_screen; }
 
 }  // namespace xbox

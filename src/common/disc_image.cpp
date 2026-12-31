@@ -54,9 +54,15 @@ bool seekRead(FILE* f, uint64_t off, void* dst, size_t len) {
     at.QuadPart = LONGLONG(off);
     if (!SetFilePointerEx(f->h, at, nullptr, FILE_BEGIN)) return false;
     auto* p = static_cast<uint8_t*>(dst);
+    // The game's memory is mapped by page tables of our own, partly with 4 MiB pages (memory_xbox.cpp).
+    // The kernel's disk driver never gets such an address: it looks a buffer's pages up itself, and not
+    // every kernel is prepared for those. (Only the program and its file table are read there directly.)
+    const bool ours = uintptr_t(dst) - 0x2E000000u < 0x62010000u;
+    alignas(4096) static uint8_t s_between[64 * 1024];
     while (len) {
         DWORD got = 0;
-        if (!ReadFile(f->h, p, DWORD(len), &got, nullptr) || got == 0) return false;
+        if (!ReadFile(f->h, ours ? s_between : p, DWORD(ours ? std::min(len, sizeof s_between) : len), &got, nullptr) || got == 0) return false;
+        if (ours) memcpy(p, s_between, got);
         p += got, len -= got;
     }
     return true;
