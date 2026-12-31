@@ -8,3 +8,6 @@
 7FCC37DC HeightRowInner          # a row between two of the next level's
 7FCC0284 HeightTerrainVertices   # (terrain) fills the frame's vertex buffer from the runs that HeightTerrainWalk noted
 7FCC1208 HeightTerrainWater      # (camera, terrain) draws the blocks of water in sight
+7FD28AB0 MeshesDraw              # (draw, items, count, color, material, boned, normals, normalStride; flags, shadow, detail, fade) meshes of one material (mesh_xbox.cpp)
+7FD25E08 ModelBodyDraw           # fn_7FD25E08 (body, place, clear, flags, shadow, detail, pass; depth, fade) a model with bones (mesh_xbox.cpp)
+80035A40 GXSendTexSizes          # BP 0x30..0x3F from the textures in use

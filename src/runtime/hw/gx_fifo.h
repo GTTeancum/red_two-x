@@ -41,6 +41,7 @@ u32 gxPiRead(u32 off);
 void gxPiWrite(u32 off, u32 v);
 void gxResetGatherPipe();  // WPAR write
 void gxFlushGatherPipe();  // PPCSync: drain a partly filled gather buffer
+bool gxDirect();  // whether the GP has run all but what is in the gather buffer, and would run more at once
 std::string gxFifoText();  // the FIFOs' pointers and breakpoint, for stall reports
 
 // PE events raised by the stream

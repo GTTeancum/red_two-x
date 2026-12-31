@@ -26,6 +26,7 @@
 #include "nv2a_rc.h"
 #include "nv2a_tex.h"
 #include "ground_xbox.h"
+#include "mesh_xbox.h"
 #include "x86_emit.h"
 #include "nv2a_vp.h"
 #include "platform_xbox.h"
@@ -2689,7 +2690,16 @@ size_t run(const u8* const from, size_t size, bool inList) {
         } else if ((op & 0xE7) == 0x20) {  // XF from arrays 12..15
             if (left < 5) break;
             const u32 a = (op - 0x20) >> 3, w = gxBe16(p + 3);
-            if (const u8* base = s_xfArray[a]) xf(w & 0xFFF, base + gxBe16(p + 1) * s_xfStride[a], (w >> 12) + 1);
+            if (const u8* base = s_xfArray[a]) {
+                const u8* from = base + gxBe16(p + 1) * s_xfStride[a];
+                const u32 n = (w >> 12) + 1;
+                u32 turned[16];
+                if (s_cp[0xAC + a] >> 31) {  // (mesh_xbox.cpp: they are in this processor's order)
+                    for (u32 i = 0; i < n; i++) turned[i] = gxBe32(from + 4 * i);
+                    from = reinterpret_cast<const u8*>(turned);
+                }
+                xf(w & 0xFFF, from, n);
+            }
             p += 5;
         } else {
             p++;  // NOP, or nothing we know
@@ -2755,6 +2765,45 @@ struct PieceUnits {
 };
 
 }  // namespace
+
+// --- meshes without the command stream (mesh_xbox.h) ---------------------------------------------------
+void meshArrays(const MeshArrays& a) {
+    static const u8 kArray[4] = {0, 1, 2, 4};
+    for (u32 i = 0; i < 4; i++) {
+        if (!a.addr[i]) continue;
+        const u32 n = kArray[i], at = a.addr[i] & 0x3FFFFFFF;
+        if (s_cp[0xA0 | n] != at) cp(0xA0 | n, at);
+        if (s_cp[0xB0 | n] != a.stride[i]) cp(0xB0 | n, a.stride[i]);
+    }
+}
+void meshRows(u32 at, const float* from, u32 n) {
+    const Word* d = reinterpret_cast<const Word*>(from);
+    Word* w = &s_xf[at];
+    u32 rows = 0;
+    for (u32 r = at >> 2; n; n -= 4, w += 4, d += 4, r++) {
+        const u32 a = d[0].u, b = d[1].u, c = d[2].u, e = d[3].u;
+        if (!((w[0].u ^ a) | (w[1].u ^ b) | (w[2].u ^ c) | (w[3].u ^ e))) continue;
+        w[0].u = a, w[1].u = b, w[2].u = c, w[3].u = e;
+        rows = 1u << (r & 31);
+        s_mtxDirty[r >> 5] |= rows;
+    }
+    if (rows) s_dirty |= kDMtx;
+}
+void meshNormals(u32 row, const float* from, float scale) {
+    if (row > 29) return;
+    Word* w = &s_xf[0x400 + 3 * row];
+    for (u32 r = 0; r < 3; r++, w += 3, from += 3) {
+        Word a, b, c;
+        a.f = from[0] * scale, b.f = from[1] * scale, c.f = from[2] * scale;
+        if (!((w[0].u ^ a.u) | (w[1].u ^ b.u) | (w[2].u ^ c.u))) continue;
+        w[0] = a, w[1] = b, w[2] = c;
+        s_nrmDirty |= 1u << (row + r), s_dirty |= kDMtx;
+    }
+}
+void meshList(u32 addr, u32 size) {
+    const u8* const p = physPtr(addr, size);
+    if (p && size && !drawList(addr, p, size)) run(p, size, true);
+}
 
 void groundRoom(u32 guest, u32 vertices) {
     if (s_ground.mapped) {

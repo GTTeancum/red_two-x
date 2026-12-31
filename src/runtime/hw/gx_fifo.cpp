@@ -320,6 +320,12 @@ void pipeSync() {
     }
 }
 void pipeFull() { pipeSync(); }
+bool gxDirect() {
+#ifdef R2_XBOX
+    if (g_pipeTaker) return false;
+#endif
+    return s_runner && (s_cpCr & CR_LINK) && (s_cpCr & CR_READ) && !s_bpHit && s_cmd.empty() && s_piEnd == s_cpEnd && s_piBase == s_cpBase && s_cpRp == s_cpWp && s_piEnd;
+}
 
 void gxFifoWrite(u32 v, int size) {
     u8* d = g_pipe;

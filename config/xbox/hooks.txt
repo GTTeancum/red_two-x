@@ -11,3 +11,7 @@ hle     HeightRowInner
 hle     HeightTerrainVertices
 hle     HeightTerrainWater
 hle     HeightTerrainSetup
+# (mesh_xbox.cpp)
+hle     MeshesDraw
+hle     ModelBodyDraw
+hle     GXSendTexSizes

@@ -1,0 +1,444 @@
+// Handing the meshes of models to the graphics chip: decomp/src/Engine/MeshDraw.cpp. A frame has up to
+// a thousand of them, most with the material of the one before; the game writes some forty commands for
+// each. Here what stays the same is left out, and the rest goes to the renderer without the command stream.
+#include "gen.h"
+#include "hw/gx_fifo.h"
+#include "mesh_xbox.h"
+#include "runtime.h"
+#include "simd_xbox.h"
+#include "table.h"
+#include <algorithm>
+#include <cmath>
+
+namespace rt {
+namespace {
+
+void call(Ctx& c, u32 fn) { lookupFn(fn)(c); }
+template <class... A> u32 call(Ctx& c, u32 fn, A... args) {
+    u32 r = 3;
+    ((c.r[r++] = u32(args)), ...);
+    call(c, fn);
+    return c.r[3];
+}
+inline const u8* at(u32 a) { return g_base + a; }
+inline float rdf32(u32 a) { return bflt(rd32(a)); }
+inline void wrf32(u32 a, float v) { wr32(a, fbits(v)); }
+
+// The same as commands, for when they have to wait their turn behind others
+void sendArrays(const gfx::MeshArrays& a) {
+    static const u8 kArray[4] = {0, 1, 2, 4};
+    for (u32 i = 0; i < 4; i++) {
+        if (!a.addr[i]) continue;
+        gp8(0x08), gp8(0xA0 | kArray[i]), gp32(a.addr[i] & 0x3FFFFFFF);
+        gp8(0x08), gp8(0xB0 | kArray[i]), gp32(a.stride[i]);
+    }
+}
+void sendIndexed(u32 command, u32 index, u32 place, u32 words) { gp8(command), gp32(index << 16 | (words - 1) << 12 | place); }
+void sendNormals(const float* from, u32 row, float scale) {
+    gp8(0x10), gp32((0x400 + 3 * row) | 8 << 16);
+    for (u32 i = 0; i < 9; i++) gp32(fbits(from[i] * scale));
+}
+
+enum : u32 { kPos16 = 1, kNormal16 = 2, kColor16 = 4, kTex16 = 8, kTangents = 0x1000, kMatrices = 0x2000, kColors = 0x4000, kTexCoords = 0x8000 };  // ModelMesh::mFlags
+
+struct Item {  // MeshItem
+    u32 ref, alpha;
+};
+struct Look {  // what the meshes of a call have in common
+    u32 color, material, flags, shadow, detail;  // color: where it is, for the material
+    double fade;
+    bool boned;
+    u32 matrices, size;  // boned: BoneMatrices in this processor's order, and how far apart
+    u32 normals;         // otherwise the model's normals, in the game's order
+};
+
+constexpr u32 kDraw = 0x7FE05C18;  // lbl_7FE05C18, the MeshDraw all use
+
+void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
+    const u32 gx = rd32(c.r[13] - 21056);
+    const bool fog = l.flags & 0x100 && rd32(rd32(0x80096180)) == 1;
+    u32 vertexFlags = 0xFFFF, lastAlpha = ~0u, lastColors = ~0u;
+    float scale = 0.f, sentScale = 0.f;
+    bool settled = false, direct = false;  // (nothing of the game's is on its way; and the chip takes what comes)
+    gfx::MeshArrays arrays{};
+    for (const Item* const end = item + count; item < end; item++) {
+        const u32 mesh = rd32(item->ref + 4), f = rd16(mesh + 4);
+        if (vertexFlags != f) {
+            vertexFlags = f;
+            settled = false;
+            call(c, 0x800322F4);
+            if (f & kMatrices) call(c, 0x80031E54, 0, 1);
+            call(c, 0x80031E54, 9, f & kPos16 ? 3 : 2);
+            call(c, 0x80031E54, f & kTangents ? 25 : 10, f & kNormal16 ? 3 : 2);
+            if (f & kColors) call(c, 0x80031E54, 11, f & kColor16 ? 3 : 2);
+            if (f & kTexCoords) call(c, 0x80031E54, 13, f & kTex16 ? 3 : 2);
+        }
+        const u32 colors = f & kColors ? 1 : 0;
+        if (!(l.flags & 8) && (item->alpha != lastAlpha || colors != lastColors)) {  // (kMeshNoMaterial: it is set already)
+            lastAlpha = item->alpha, lastColors = colors;
+            settled = false;
+            wr8(l.color + 3, item->alpha);
+            c.f[1] = l.fade, c.ps1[1] = l.fade;
+            call(c, 0x7FD34F94, l.material, l.color, colors, l.shadow, l.detail, fog);
+            scale = float(c.f[1]);
+        }
+        if (!settled) {
+            settled = true;
+            if (l.boned && rd32(gx + 0x80) & 0x3F) call(c, 0x8003785C, 0);  // which matrix (vertices with one of their own do not ask)
+            if (rd32(gx + 0x4F0)) call(c, 0x800330A4);
+            wr16(gx + 2, 0);
+            gxFlushGatherPipe();
+            direct = gxDirect();
+        }
+        // where the vertices are
+        const u32 list = rd32(mesh + 0x24), format = rd8(list) & 7;
+        arrays.addr[0] = rd32(mesh + 0x10), arrays.stride[0] = rd8(kDraw + format);
+        arrays.addr[1] = rd32(mesh + 0x14), arrays.stride[1] = rd8(kDraw + 8 + format);
+        arrays.addr[2] = rd32(mesh + 0x18), arrays.stride[2] = 4;
+        arrays.addr[3] = rd32(mesh + 0x1C), arrays.stride[3] = rd8(kDraw + 16 + format);
+        direct ? gfx::meshArrays(arrays) : sendArrays(arrays);
+        // the matrices
+        if (l.boned) {
+            const u32 bones = rd16(mesh), table = rd32(mesh + 0x0C);
+            u32 bone = rd16(item->ref + 8);
+            for (u32 k = 0; k < std::max(bones, 1u); k++) {
+                if (bones) bone = rd16(table + 2 * k);
+                const float* const own = reinterpret_cast<const float*>(at(l.matrices + l.size * bone));
+                if (direct) {
+                    gfx::meshRows(12 * k, own, 12);
+                    gfx::meshNormals(3 * k, own + 12, scale != 0.f ? scale : 1.f);
+                } else {
+                    sendIndexed(0x20, bone, 12 * k, 12);
+                    if (scale != 0.f) sendNormals(own + 12, 3 * k, scale);
+                    else sendIndexed(0x28, bone, 0x400 + 9 * k, 9);
+                }
+            }
+            if (direct) gfx::meshRows(120, reinterpret_cast<const float*>(at(l.matrices + l.size * bone)) + 21, 12);
+            else sendIndexed(0x30, bone, 120, 12);
+        } else if (sentScale != scale) {
+            sentScale = scale;
+            float n[9];
+            for (u32 i = 0; i < 9; i++) n[i] = rdf32(l.normals + 4 * i);
+            direct ? gfx::meshNormals(0, n, scale) : sendNormals(n, 0, scale);
+        }
+        const u32 size = rd32(mesh + 0x28);
+        if (direct) gfx::meshList(list, size);
+        else gp8(0x40), gp32(list), gp32(size);
+    }
+}
+
+struct Frame {  // a stack frame of the game's for as long as it lives; 0x20 bytes at +8 are the caller's
+    Ctx& c;
+    u32 sp;
+    explicit Frame(Ctx& c) : c(c), sp(c.r[1]) { wr32(sp - 0x40, sp), c.r[1] = sp - 0x40; }
+    ~Frame() { c.r[1] = sp; }
+    u32 room() const { return sp - 0x20; }
+};
+
+constexpr u32 kItems = 1024;
+Item s_items[kItems], s_lateItems[512];
+struct Late {  // LatePiece
+    u32 batch, piece;
+    const Item* items;
+    u32 count;
+} s_late[129];
+
+// A model's place, or that of a bone in it, and the planes at the sides of the picture as they lie there
+struct alignas(16) Placed {
+    simd::Mtx place;
+    float x[4], y[4], z[4], w[4];  // of the four planes; w: less their distance
+};
+struct alignas(16) Sides {
+    float x[4], y[4], z[4], w[4];
+    float farthest;
+};
+void sidesLoad(Sides& s) {  // lbl_7FE05C54, a Frustum
+    for (u32 i = 0; i < 4; i++) {
+        const u32 p = 0x7FE05C54 + 16 * (2 + i);
+        s.x[i] = rdf32(p), s.y[i] = rdf32(p + 4), s.z[i] = rdf32(p + 8), s.w[i] = rdf32(p + 12);
+    }
+    s.farthest = rdf32(0x7FE05C54 + 0x64);
+}
+void placedSides(Placed& p, const Sides& s) {
+    const __m128 x = _mm_load_ps(s.x), y = _mm_load_ps(s.y), z = _mm_load_ps(s.z);
+    const auto along = [&](int k) {
+        return _mm_add_ps(_mm_add_ps(_mm_mul_ps(x, _mm_set1_ps(p.place.m[0][k])), _mm_mul_ps(y, _mm_set1_ps(p.place.m[1][k]))),
+                          _mm_mul_ps(z, _mm_set1_ps(p.place.m[2][k])));
+    };
+    _mm_store_ps(p.x, along(0)), _mm_store_ps(p.y, along(1)), _mm_store_ps(p.z, along(2));
+    _mm_store_ps(p.w, _mm_sub_ps(along(3), _mm_load_ps(s.w)));
+}
+// FrustumSeesMesh: the sphere around it and its box, both against the sides and the far end
+bool sees(const Placed& p, const Sides& s, u32 bounds) {
+    if (!bounds) return true;
+    alignas(16) float b[16];
+    for (u32 i = 0; i < 4; i++) simd::turn16(b + 4 * i, at(bounds) + 16 * i);
+    simd::done();
+    const auto& m = p.place.m;
+    const float rx = b[3] * m[0][0], ry = b[3] * m[1][0], rz = b[3] * m[2][0];
+    const __m128 px = _mm_load_ps(p.x), py = _mm_load_ps(p.y), pz = _mm_load_ps(p.z), pw = _mm_load_ps(p.w);
+    const auto along = [&](const float* v) {
+        return _mm_add_ps(_mm_add_ps(_mm_mul_ps(px, _mm_set1_ps(v[0])), _mm_mul_ps(py, _mm_set1_ps(v[1]))), _mm_mul_ps(pz, _mm_set1_ps(v[2])));
+    };
+    const auto depth = [&](const float* v) { return m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2] + m[2][3]; };
+    if (depth(b) < s.farthest) return false;
+    const float radius = 1.01f * simd::root(rx * rx + ry * ry + rz * rz);
+    if (_mm_movemask_ps(_mm_add_ps(_mm_add_ps(along(b), pw), _mm_set1_ps(radius)))) return false;
+    if (depth(b + 4) < s.farthest) return false;
+    alignas(16) static const u32 kSize[4] = {0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF};
+    const __m128 size = _mm_load_ps(reinterpret_cast<const float*>(kSize));
+    const __m128 reach = _mm_add_ps(_mm_add_ps(_mm_and_ps(along(b + 7), size), _mm_and_ps(along(b + 10), size)), _mm_and_ps(along(b + 13), size));
+    return !_mm_movemask_ps(_mm_add_ps(_mm_add_ps(along(b + 4), pw), reach));
+}
+
+// The matrices a skin's bones are drawn with (MatrixQueueSkin, MatrixQueueAdd), in this processor's order
+void bonePut(float* out, const simd::Mtx& m) {
+    const float scale = simd::rootEstimate(m.m[0][0] * m.m[0][0] + m.m[1][0] * m.m[1][0] + m.m[2][0] * m.m[2][0]);
+    for (u32 i = 0; i < 3; i++) {
+        float *const normal = out + 12 + 3 * i, *const texture = out + 21 + 4 * i;
+        _mm_storeu_ps(out + 4 * i, _mm_load_ps(m.m[i]));
+        for (u32 k = 0; k < 3; k++) normal[k] = m.m[i][k] * scale, texture[k] = m.m[i][k];
+        texture[3] = 0.f;
+    }
+}
+void boneMatrices(u32 to, u32 size, u32 geometry, const simd::Mtx& place, u32 bones) {
+    const u32 binds = rd32(geometry);
+    simd::Mtx at0, at1, a, b, mixed;
+    for (u32 skin = geometry + 0x28; skin; skin = rd32(skin)) {
+        const u32 bone = rd16(skin + 4), bind = rd16(skin + 6), count = rd16(skin + 10);
+        const simd::Mtx* own = &place;
+        if (bone) {
+            simd::load(a, at(bones + 48 * (bone - 1)));
+            simd::done();
+            simd::multiply(at0, place, a);
+            own = &at0;
+        }
+        if (!count) {
+            bonePut(reinterpret_cast<float*>(g_base + to), *own);
+            to += size;
+            continue;
+        }
+        const simd::Mtx* from = own;
+        if (bind != 0xFFFF) {
+            simd::load(b, at(binds + 48 * bind));
+            simd::done();
+            simd::multiply(at1, *own, b);
+            from = &at1;
+        }
+        for (u32 i = 0, one = skin + 12; i < count; i++, one += 8, to += size) {
+            const u32 weights = rd16(one + 2);
+            float* const out = reinterpret_cast<float*>(g_base + to);
+            if (!weights) {
+                bonePut(out, *own);
+                continue;
+            }
+            u32 w = rd32(one + 4);
+            simd::Mtx part;
+            for (u32 n = 0; n < weights; n++, w += 8) {
+                simd::load(a, at(bones + 48 * (rd16(w) - 1)));
+                simd::load(b, at(binds + 48 * rd16(w + 2)));
+                simd::done();
+                if (weights == 1) {
+                    simd::multiply(mixed, a, b);
+                    break;
+                }
+                simd::multiply(part, a, b);
+                const __m128 weight = _mm_set1_ps(rdf32(w + 4));
+                for (u32 r = 0; r < 3; r++) {
+                    const __m128 v = _mm_mul_ps(_mm_load_ps(part.m[r]), weight);
+                    _mm_store_ps(mixed.m[r], n ? _mm_add_ps(_mm_load_ps(mixed.m[r]), v) : v);
+                }
+            }
+            simd::multiply(part, *from, mixed);
+            bonePut(out, part);
+        }
+    }
+}
+
+// The two arrays of the matrices' register, for commands that come later; bit 31: they are in this processor's order
+void sendMatrixArrays(Ctx& c, u32 matrices, u32 size) {
+    static const u32 kOffset[3] = {0, 0x30, 0x54};
+    const u32 gx = rd32(c.r[13] - 21056);
+    for (u32 i = 0; i < 3; i++) {
+        const u32 a = (matrices + kOffset[i]) & 0x3FFFFFFF;
+        wr32(gx + 0x88 + 4 * i, a), wr32(gx + 0x98 + 4 * i, size);
+        gp8(0x08), gp8(0xAC + i), gp32(a | 0x80000000);
+        gp8(0x08), gp8(0xBC + i), gp32(size);
+    }
+}
+
+}  // namespace
+
+// MeshesDraw (draw, items, count, color, material, boned, normals, normalStride; flags, shadow, detail, fade):
+// what still calls it for models without bones (boned ones come from ModelBodyDraw below alone)
+void hle_MeshesDraw(Ctx& c) {
+    const u32 count = c.r[5], sp = c.r[1];
+    if (c.r[3] != kDraw || c.r[8] & 0xFF || count > kItems) return ORIG(MeshesDraw)(c);
+    for (u32 i = 0; i < count; i++) s_items[i] = {rd32(c.r[4] + 8 * i), rd8(c.r[4] + 8 * i + 4)};
+    const Look l{c.r[6], c.r[7], rd32(sp + 8), rd32(sp + 12), rd32(sp + 16), c.f[1], false, 0, 0, kDraw + 0x18};
+    const Frame frame(c);
+    meshesDraw(c, s_items, count, l);
+}
+
+// fn_7FD25E08 (body, place, clear, flags, shadow, detail, pass; depth, fade): decomp/src/Engine/ModelBody.cpp
+void hle_ModelBodyDraw(Ctx& c) {
+    enum : u32 { kFlat = 1, kNoLights = 2, kX4 = 4, kNoMaterial = 8, kFarthest = 0x10, kNearest = 0x20, kAllMeshes = 0x40, kNow = 0x80, kFixedDetail = 0x200, kOnlyFading = 0x400 };
+    const u32 body = c.r[3], placeAt = c.r[4], shadow = c.r[7], detail = c.r[8], pass = c.r[9];
+    const bool clear = c.r[5] & 0xFF;
+    const double depth = c.f[1], fade = c.f[2];
+    u32 flags = c.r[6];
+    if (!rd32(body + 0x150)) return;
+    const u32 geometry = rd32(rd32(body + 0x150));
+    if (!rd16(geometry + 0x26)) return;
+    const u32 solid = rd32(geometry + 4), seeThrough = rd32(geometry + 8), alpha = rd8(body + 0x186 + 3);
+    const Frame frame(c);
+    const auto queue = [&](bool second, u32 how) {
+        c.f[1] = c.ps1[1] = depth, c.f[2] = c.ps1[2] = fade;
+        call(c, 0x7FD24484, body, placeAt, second, how, detail, shadow);
+    };
+    if (!(flags & kNow) && pass == 0) {
+        if (clear) return queue(true, flags);
+        if (alpha < 255) {
+            if (solid) queue(false, flags);
+            if (seeThrough) queue(true, flags);
+            return;
+        }
+        if (seeThrough) queue(true, flags);
+    }
+    u32 batch = clear ? seeThrough : solid;
+    if (!batch) return;
+    if (!rd16(geometry + 0x20) && !(flags & kX4)) flags |= kFlat;
+    alignas(16) Placed model, part;
+    simd::load(model.place, at(placeAt));
+    simd::done();
+    const auto moved = [](const simd::Mtx& m, u32 v, int row) {
+        return m.m[row][0] * rdf32(v) + m.m[row][1] * rdf32(v + 4) + m.m[row][2] * rdf32(v + 8) + m.m[row][3];
+    };
+    if (!(flags & kNoMaterial)) {
+        call(c, 0x7FD34A78);
+        if (!(flags & kNoLights)) {
+            const u32 sphere = rd32(geometry + 0x10), center = frame.room();
+            for (int i = 0; i < 3; i++) wrf32(center + 4 * i, moved(model.place, sphere, i));
+            c.f[1] = c.ps1[1] = rdf32(sphere + 12);
+            call(c, 0x7FD2F26C, center);
+        }
+    }
+
+    const u32 size = rd16(body + 0x180), bones = rd32(body + 0x14C), now = rd32(0x800960FC);
+    u32 matrices = rd32(body + 0x158 + 4 * pass);
+    if (rd32(body + 0x16C + 4 * pass) != now) {
+        matrices = call(c, 0x7FD27618, size * rd16(geometry + 0x22));  // FrameMemoryTake
+        wr32(body + 0x158 + 4 * pass, matrices);
+        if (!matrices) return;
+        boneMatrices(matrices, size, geometry, model.place, bones);
+        wr32(body + 0x16C + 4 * pass, now);
+    } else if (!matrices) {
+        return;
+    }
+    sendMatrixArrays(c, matrices, size);
+    const u32 color = frame.room() + 16, materials = rd32(body + 0x144) + 8;
+    for (u32 i = 0; i < 3; i++) wr8(color + i, rd8(body + 0x186 + i));
+    Look look{color, 0, flags, shadow, detail, fade, true, matrices, size, 0};
+
+    Sides sides;
+    u32 partBone = 0;  // what part is of
+    if (!(flags & kFlat)) {
+        sidesLoad(sides);
+        placedSides(model, sides);
+    }
+    const auto placed = [&](u32 bone) -> const Placed& {
+        if (!bone) return model;
+        if (bone != partBone) {
+            simd::Mtx b;
+            simd::load(b, at(bones + 48 * (bone - 1)));
+            simd::done();
+            simd::multiply(part.place, model.place, b);
+            placedSides(part, sides);
+            partBone = bone;
+        }
+        return part;
+    };
+    const float offset = rdf32(body + 0x154);
+    u32 lateItems = 0, numLate = 0;
+    bool faded = false, queued = false;
+    for (; batch; batch = rd32(batch)) {
+        bool first = true;
+        for (u32 piece = rd32(batch + 4); piece; piece = rd32(piece)) {
+            u32 count = 0;
+            if (flags & kFlat) {
+                for (u32 ref = rd32(piece + 8); ref && count < kItems; ref = rd32(ref)) s_items[count++] = {ref, alpha};
+                faded = false;
+            } else {
+                Late& late = s_late[numLate];
+                late = {batch, piece, s_lateItems + lateItems, 0};
+                for (u32 ref = rd32(piece + 8); ref; ref = rd32(ref)) {
+                    const u32 mesh = rd32(ref + 4), rangeNumber = rd16(mesh + 2);
+                    u32 a = alpha;
+                    if (rangeNumber != 0xFFFF) {
+                        const u32 range = rd32(geometry + 0x1C) + 0x14 * rangeNumber;
+                        float square;
+                        if (flags & kFarthest) {
+                            square = 1e15f;
+                        } else if (flags & kNearest) {
+                            square = 0.f;
+                        } else if (flags & kFixedDetail) {
+                            square = std::min(offset * offset, 1e37f);
+                        } else {
+                            const simd::Mtx& m = placed(rd16(range + 2)).place;
+                            const float x = moved(m, range + 4, 0), y = moved(m, range + 4, 1), z = moved(m, range + 4, 2);
+                            square = std::clamp(offset * std::fabs(offset) + (x * x + y * y + z * z), 0.f, 1e37f);
+                        }
+                        const u32 nearest = rd8(mesh + 7), farthest = rd8(mesh + 8), distances = rd32(range + 0x10);
+                        const float from = nearest ? rdf32(distances + 4 * (nearest - 1)) : 0.f, to = farthest != 0xFF ? rdf32(distances + 4 * (farthest - 1)) : 1e15f;
+                        const float fadeFrom = 0.92f * from, fadeTo = 1.08f * to;
+                        if (square < fadeFrom * fadeFrom || square > fadeTo * fadeTo) continue;
+                        if (!(flags & kAllMeshes) && !sees(placed(rd16(ref + 10)), sides, rd32(mesh + 0x20))) continue;
+                        const float distance = simd::root(square);
+                        if (distance < from || distance > to) {
+                            if (!clear && solid && !(flags & kNow) && pass == 0) {
+                                if (!queued) queue(false, flags | kOnlyFading);
+                                queued = true;
+                                continue;
+                            }
+                            const float part = distance < from ? (distance - fadeFrom) / (from - fadeFrom) : (fadeTo - distance) / (fadeTo - to);
+                            faded = true;
+                            a = u32(float(alpha) * std::clamp(part, 0.f, 1.f));
+                        } else if (flags & kOnlyFading) {
+                            continue;
+                        }
+                    } else {
+                        if (flags & kOnlyFading) continue;
+                        if (!(flags & kAllMeshes) && !sees(placed(rd16(ref + 10)), sides, rd32(mesh + 0x20))) continue;
+                    }
+                    if (a != 255) {
+                        if (lateItems < 512) s_lateItems[lateItems++] = {ref, a}, late.count++;
+                    } else if (count < kItems) {
+                        s_items[count++] = {ref, 255};
+                    }
+                }
+                if (late.count && numLate < 128) numLate++;
+            }
+            if (!count) continue;
+            if (first) call(c, 0x7FD28640, kDraw, batch);  // MeshSetFormats
+            first = false;
+            look.material = materials + 0x110 * rd16(piece + 4);
+            meshesDraw(c, s_items, count, look);
+        }
+    }
+    if (!numLate) return;
+    const u32 state = rd32(0x80096200);
+    if (faded && alpha == 255) call(c, 0x7FD34414, state, 1), call(c, 0x7FD33D10, state, 1);
+    batch = 0;
+    for (u32 i = 0; i < numLate; i++) {
+        const Late& late = s_late[i];
+        if (batch != late.batch) call(c, 0x7FD28640, kDraw, batch = late.batch);
+        look.material = materials + 0x110 * rd16(late.piece + 4);
+        meshesDraw(c, late.items, late.count, look);
+    }
+    if (faded && alpha == 255) call(c, 0x7FD34414, state, 0), call(c, 0x7FD33D10, state, 3);
+}
+
+// GXSendTexSizes: the sizes of textures for the GameCube's coordinates in texels; the renderer here does not ask
+void hle_GXSendTexSizes(Ctx&) {}
+
+}  // namespace rt
