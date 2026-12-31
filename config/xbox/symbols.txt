@@ -3,3 +3,6 @@
 7FC00830 FrontEnd                # the menus, mode 6 of the top-level loop (0x7FDE8254, see MissionStart); returns when the mode changed
 8002759C ReverbHiChannel         # MusyX's reverb, a channel's block: samples r3, state r4, channel r5
 8002740C ReverbHiCrosstalk       # left r3, right r4, the other side's share f1, its own f2
+7FCC33C4 HeightRowLast           # a row of the ground's last level, straight to the chip's pipe (height_xbox.cpp)
+7FCC3494 HeightRowOuter          # a row that the next level has as well
+7FCC37DC HeightRowInner          # a row between two of the next level's

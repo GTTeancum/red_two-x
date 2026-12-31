@@ -180,6 +180,15 @@ void endBatch() {
     s_open = 0;
 }
 
+// Whether two of the same are the same: a few words, most of the time different in one of the first
+template <class T> inline bool sameWords(const T& a, const T& b) {
+    static_assert(sizeof(T) % 4 == 0 && alignof(T) <= 4);
+    const u32 *p = reinterpret_cast<const u32*>(&a), *q = reinterpret_cast<const u32*>(&b);
+    for (u32 i = 0; i < sizeof(T) / 4; i++)
+        if (p[i] != q[i]) return false;
+    return true;
+}
+
 // --- vertex programs ----------------------------------------------------------------------------
 // What was generated, by key. A frame of Hoth changes it thousands of times.
 template <class T, int Max> struct Programs {
@@ -470,9 +479,11 @@ void selectLoader(u32 vat) {
         }
     u32 key[8] = {lo, s_sizer.vcdHi, s_sizer.vatA[vat], s_sizer.vatB[vat], s_sizer.vatC[vat], wanted, 0, 1};
     memcpy(&key[6], texIdx, 4);
-    if (!memcmp(s_load->key, key, sizeof key)) return;
+    if (sameWords(s_load->key, key)) return;
+    const u32 hash = (key[0] ^ key[1] * 5 ^ key[2] * 9 ^ key[3] * 17 ^ key[4] * 33 ^ key[5] << 24 ^ key[6]) * 0x9E3779B1u;
+    static u32 hashes[64];
     for (int i = 0; i < s_loaderCount; i++)
-        if (!memcmp(s_loaders[i].key, key, sizeof key)) {
+        if (hashes[i] == hash && sameWords(s_loaders[i].key, key)) {
             s_load = &s_loaders[i];
             return;
         }
@@ -481,6 +492,7 @@ void selectLoader(u32 vat) {
     buildLoader(L, lo, key[1], key[2], key[3], key[4], wanted, texIdx);
     compileLoader(L, s_loaderCode[&L - s_loaders]);
     memcpy(L.key, key, sizeof key);
+    hashes[&L - s_loaders] = hash;
     L.id = ++made;
     s_load = &L;
 }
@@ -742,7 +754,7 @@ u32 matrixRow(u32 coord) {  // the texture matrix row of a coordinate (0x3C: ide
     return coord < 4 ? bits(s_xr[0x18].u, 6 + 6 * coord, 6) : bits(s_xr[0x19].u, 6 * (coord - 4), 6);
 }
 
-void bindTextures(VpKey& k);
+bool bindTextures(VpKey& k, bool look = false);
 
 // Where depth was copied to lately (shadow maps): textures there are compared with, not read
 u32 s_depthCopies[64];
@@ -881,7 +893,7 @@ void selectPrograms() {
         selectLoader(s_vatIndex);
         if (n != s_load->normal || sh != s_load->posShort || pn != s_load->pn || c != s_load->colors || ti != s_load->texIdxUsed) s_dirty |= kDVp;
         s_dirty |= kDMisc | kDVp;
-        if (memcmp(s_lastFormat, s_load->fmt, sizeof s_lastFormat)) {
+        if (!sameWords(s_lastFormat, s_load->fmt)) {
             memcpy(s_lastFormat, s_load->fmt, sizeof s_lastFormat);
             u32* p = reserve(17);
             *p++ = R2_M(NV097_SET_VERTEX_DATA_ARRAY_FORMAT, 16);
@@ -972,7 +984,7 @@ void selectPrograms() {
 Tex s_boundCopy[4];
 struct Bound {
     u32 regs[5];
-    bool operator==(const Bound& b) const { return !memcmp(regs, b.regs, sizeof regs); }
+    bool operator==(const Bound& b) const { return sameWords(regs, b.regs); }
 };
 Bound s_bound[4];  // the registers the units' textures were bound for; the first is ~0 when they have to be again
 void unbind() {
@@ -981,13 +993,20 @@ void unbind() {
 u32 s_hole[4];  // the units' Tex::hole
 
 // The textures of the units, and what of them the vertex program has to know
-void bindTextures(VpKey& k) {
+// (look: only whether that is still what k says; then it is false if not)
+bool bindTextures(VpKey& k, bool look) {
+    bool same = true;
+    const auto scaled = [&](u32 u, bool now) {
+        now |= k.unit[u].type == 4;
+        if (!look) k.unit[u].scaled = now;
+        else same &= k.unit[u].scaled == now;
+    };
     for (u32 u = 0; u < s_rc->units; u++) {
         const u32 m = s_rc->unit[u].map, base = m < 4 ? 0x80 + m : 0xA0 + m - 4;
         const u32 mode0 = s_bp[base], mode1 = s_bp[base + 4];
         const Bound now{{mode0, mode1, s_bp[base + 8], s_bp[base + 20], s_bp[base + 24]}};
         if (now == s_bound[u]) {
-            k.unit[u].scaled = s_boundCopy[u].scaled || (k.unit[u].type == 4);
+            scaled(u, s_boundCopy[u].scaled);
             continue;
         }
         s_bound[u] = now;
@@ -1006,7 +1025,7 @@ void bindTextures(VpKey& k) {
         }
         s_boundCopy[u] = *t;
         if (t->hole && t->hole != s_hole[u]) s_hole[u] = t->hole, s_dirty |= kDTevConst;
-        k.unit[u].scaled = t->scaled || (k.unit[u].type == 4);
+        scaled(u, t->scaled);
         static const u8 wrapOf[4] = {3, 1, 2, 3};
         u32 ws = wrapOf[mode0 & 3], wt = wrapOf[(mode0 >> 2) & 3];
         if (t->linear) ws = wt = 3;
@@ -1026,6 +1045,7 @@ void bindTextures(VpKey& k) {
         *p++ = t->palette;
         commit(p);
     }
+    return same;
 }
 
 void flushMatrices() {
@@ -1508,9 +1528,7 @@ bool runDraw(const u32* words, u32 count) {
             s_capture = own[i];
             s_dirty = 0;
             if (d & kDTex) {
-                VpKey k = s_vp->key;
-                bindTextures(k);
-                bool same = s_running && !memcmp(&k, &s_vp->key, sizeof k);
+                bool same = bindTextures(s_vp->key, true) && s_running;
                 for (u32 u = 0; u < s_rc->units && same; u++) same = s_boundCopy[u].su == s_run[i].copy[u].su && s_boundCopy[u].sv == s_run[i].copy[u].sv;
                 if (!same) {
                     s_capture = nullptr;
@@ -2536,6 +2554,7 @@ size_t run(const u8* const from, size_t size, bool inList) {
             p += 5;
         } else {
             p++;  // NOP, or nothing we know
+            while (end - p >= 4 && !load32(p)) p += 4;  // (the padding of a burst)
         }
     }
     return size_t(p - from);

@@ -4,3 +4,7 @@ hle     FrontEnd
 # (musyx_reverb_xbox.cpp)
 hle     ReverbHiChannel
 hle     ReverbHiCrosstalk
+# (height_xbox.cpp)
+hle     HeightRowLast
+hle     HeightRowOuter
+hle     HeightRowInner
