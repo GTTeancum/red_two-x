@@ -61,7 +61,17 @@ void presentPaced(bool on) { s_skipDraws = !on; }
 bool viLocateCopy(u32 dest, u32 strideBytes, u32& line, u32& lines);  // hw.cpp
 
 namespace pacing {
-u64 nextRetrace(u64 now, double hz) { return now + u64(double(kTbClock) / hz); }
+// The game's retraces come with the TV's. (From one retrace's late arrival to the next they came 55 times a second:
+// the timer behind them looks once a millisecond.) They stay at least half a period apart.
+u64 nextRetrace(u64 now, double hz) {
+    const u64 period = u64(double(kTbClock) / hz);
+    if (hz > 61. || !r2gpu_vblankTsc) return now + period;
+    const u64 since = __builtin_ia32_rdtsc() - r2gpu_vblankTsc;
+    if (since > 73333333u) return now + period;  // (no blanks: the picture is off)
+    u64 next = now - u64(u32(since)) * (kTbClock / 1000) / 733333u;
+    while (next < now + period / 2) next += period;
+    return next;
+}
 double frameStep(double real, double) { return real; }
 std::string perfText() { return ""; }
 }  // namespace pacing
