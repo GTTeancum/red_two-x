@@ -116,6 +116,7 @@ enum : u32 {
     kDAll = (1 << 16) - 1,
 };
 u32 s_dirty = kDAll;
+bool s_tevTex = true;  // with kDTev: the kind of a texture, or something else that is in none of the registers, has changed
 u32 s_mtxDirty[2] = {~0u, ~0u};
 u32 s_nrmDirty = ~0u;
 
@@ -535,9 +536,15 @@ void selectLoader(u32 vat) {
     if (sameWords(s_load->key, key)) return;
     const u32 hash = (key[0] ^ key[1] * 5 ^ key[2] * 9 ^ key[3] * 17 ^ key[4] * 33 ^ key[5] << 24 ^ key[6]) * 0x9E3779B1u;
     static u32 hashes[64];
+    static u8 lately[64];  // by the hash's top: where one was found
+    u8& guess = lately[hash >> 26];
+    if (hashes[guess] == hash && guess < s_loaderCount && sameWords(s_loaders[guess].key, key)) {
+        s_load = &s_loaders[guess];
+        return;
+    }
     for (int i = 0; i < s_loaderCount; i++)
         if (hashes[i] == hash && sameWords(s_loaders[i].key, key)) {
-            s_load = &s_loaders[i];
+            s_load = &s_loaders[guess = u8(i)];
             return;
         }
     static u32 made = 0;
@@ -814,6 +821,17 @@ u32 matrixRow(u32 coord) {  // the texture matrix row of a coordinate (0x3C: ide
 bool bindTextures(VpKey& k, bool look = false);
 void unbind();
 
+u8 s_lightFlags[8];  // VpKey::lightFlags of each light
+u32 s_lightNew = 255;  // a bit a light written since
+void lightsLook() {
+    for (; s_lightNew; s_lightNew &= s_lightNew - 1) {
+        const u32 l = u32(__builtin_ctz(s_lightNew));
+        const Word* w = &s_xf[0x600 + 16 * l];
+        const u8 f = u8((w[4].f == 1.f && w[5].f == 0.f && w[6].f == 0.f ? 1 : 0) | (w[7].f == 1.f && w[8].f == 0.f && w[9].f == 0.f ? 2 : 0));
+        if (f != s_lightFlags[l]) s_lightFlags[l] = f, s_dirty |= kDVp;
+    }
+}
+
 // Where depth was copied to lately (shadow maps): textures there are compared with, not read
 u32 s_depthCopies[64];
 u32 s_depthFilter[8];  // a bit a hash of the addresses
@@ -828,7 +846,7 @@ bool isDepthCopy(u32 image3) {
 }
 void noteCopy(u32 addr, bool depth) {
     if (isDepthCopy(addr >> 5) == depth) return;
-    s_dirty |= kDTev;
+    s_dirty |= kDTev, s_tevTex = true;
     if (depth) s_depthCopies[s_depthCopyNext++ & 63] = addr;
     memset(s_depthFilter, 0, sizeof s_depthFilter);
     for (u32& d : s_depthCopies) {
@@ -876,8 +894,21 @@ void selectPrograms() {
     static u16 parts[4];
     static bool masks, cuts, stacks, unfit;
     static int splits = 0;
+    if (s_lightNew) lightsLook();
+    // (often it is what it was: the game sets a default, then what it wants)
+    static u32 raw[1 + 32 + 8 + 8 + 2];
+    bool same = !s_tevTex;
     if (s_dirty & (kDTev | kDFog)) {
-        static RcKey k0;  // (often what it was: the game sets a default, then what it wants)
+        const u32 stages = bits(s_bp[0], 10, 4) + 1;
+        u32* r = raw;
+        const auto look = [&](u32 v) { same &= *r == v, *r++ = v; };
+        look(stages), look(bits(s_bp[0xF1], 21, 3) != 0), look(s_negative);
+        for (u32 i = 0; i < 8; i++) look(s_bp[0x28 + i]), look(s_bp[0xF6 + i]);
+        for (u32 i = 0; i < 2 * stages; i++) look(s_bp[0xC0 + i]);
+        s_tevTex = false;
+    }
+    if (s_dirty & (kDTev | kDFog) && !same) {
+        static RcKey k0;
         RcKey& last = k;
         RcKey& k = k0;
         memset(&k, 0, sizeof k);
@@ -1008,12 +1039,7 @@ void selectPrograms() {
                 if (c & 2) {
                     lit = true;
                     const u32 lights = ((c >> 2) & 15) | (((c >> 11) & 15) << 4);
-                    for (u32 l = 0; l < 8; l++)
-                        if (lights >> l & 1) {
-                            const Word* w = &s_xf[0x600 + 16 * l];
-                            k.lightFlags[l] = u8((w[4].f == 1.f && w[5].f == 0.f && w[6].f == 0.f ? 1 : 0) |
-                                                 (w[7].f == 1.f && w[8].f == 0.f && w[9].f == 0.f ? 2 : 0));
-                        }
+                    for (u32 m = lights; m; m &= m - 1) k.lightFlags[__builtin_ctz(m)] = s_lightFlags[__builtin_ctz(m)];
                 }
         }
         k.normal = lit;
@@ -1479,6 +1505,7 @@ void flushState() {
     }
     static u32 holeGen = 0;  // (a texture just converted: the next draw's combiners know about it)
     s_dirty = holeGen != g_texHoleGen ? kDTev : 0;
+    s_tevTex |= s_dirty != 0;
     holeGen = g_texHoleGen;
 }
 
@@ -2814,8 +2841,8 @@ void bp(u32 raw) {
         break;
     case 0x8: case 0x9: case 0xA: case 0xB:
         s_dirty |= kDTex;
-        if (((reg & 0xDC) == 0x88) && bits(was, 20, 4) != bits(v, 20, 4)) s_dirty |= kDTev;
-        if (((reg & 0xDC) == 0x94) && (isDepthCopy(was) != isDepthCopy(v) || texHoled(was) != texHoled(v))) s_dirty |= kDTev;
+        if (((reg & 0xDC) == 0x88) && bits(was, 20, 4) != bits(v, 20, 4)) s_dirty |= kDTev, s_tevTex = true;
+        if (((reg & 0xDC) == 0x94) && (isDepthCopy(was) != isDepthCopy(v) || texHoled(was) != texHoled(v))) s_dirty |= kDTev, s_tevTex = true;
         break;
     case 0xC: case 0xD: s_dirty |= kDTev; break;
     case 0xE:
@@ -2881,7 +2908,7 @@ void xf(u32 at, const u8* d, u32 n) {
             if (at < 0x100) s_mtxDirty[at >> 7] |= 1u << (at >> 2 & 31), s_dirty |= kDMtx;
             else if (at >= 0x400 && at < 0x460) s_nrmDirty |= 1u << ((at - 0x400) / 3), s_dirty |= kDMtx;
             else if (at >= 0x500 && at < 0x600) s_dirty |= kDPost;
-            else if (at >= 0x600) s_dirty |= kDLight | kDVp;
+            else if (at >= 0x600) s_dirty |= kDLight, s_lightNew |= 1u << (at >> 4 & 7);
         } else if (at >= 0x1000 && at < 0x1060) {
             const u32 r = at - 0x1000;
             if (!set(s_xr[r].u, v)) continue;
@@ -3180,7 +3207,7 @@ bool groundDraw(GroundPiece* piece, u32 count, int matrix) {
                         g.offset = t && own.take(*t) ? t->offset : 0;
                         if (g.offset) g.format = t->format;
                         if (!g.offset) {
-                            s_dirty |= kDTex | kDTev;
+                            s_dirty |= kDTex | kDTev, s_tevTex = true;
                             flushState();
                             own.find();
                         }
