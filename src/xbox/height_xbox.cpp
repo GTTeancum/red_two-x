@@ -12,6 +12,7 @@
 #include "hw/gx_fifo.h"
 #include "gen.h"
 #include "runtime.h"
+#include "simd_xbox.h"
 #include "table.h"
 
 namespace rt {
@@ -444,6 +445,7 @@ void hle_HeightShades(Ctx& c) {
             const s32 endX = ((last + 1) << 7) + step;
             for (s32 x = first * 128 - step; x <= endX; x += step) {
                 const u8* const p = one + o;
+                simd::near(p + 4 * s32(kCorner) + 5);
                 s32 sum = -s32(s16(gxBe16(p + 5)));
                 if (sum <= 0) {
                     const u32 column = u32(x >> 7);

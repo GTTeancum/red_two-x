@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <xmmintrin.h>
 
 #include "hw/musyx_dsp.h"
 #include "runtime.h"
@@ -440,13 +441,19 @@ void processVoice(u32 pbAddr) {
 void upload(u32 addr, const s32* src, u32 n) {
     u8* p = mem(addr, n * 4);
     if (!p) return;
-    for (u32 i = 0; i < n; i++) put32(p + 4 * i, u32(src[i]));
+    for (u32 i = 0; i < n; i += 8) {  // (n: always a multiple of it)
+        _mm_prefetch(reinterpret_cast<const char*>(p + 4 * i + 128), _MM_HINT_T0);
+        for (u32 k = i; k < i + 8; k++) put32(p + 4 * k, u32(src[k]));
+    }
 }
 void addLRS(u32 addr, s32 (*dst)[kN]) {
     const u8* p = mem(addr, 3 * kN * 4);
     if (!p) return;
     s32* d = dst[0];
-    for (int i = 0; i < 3 * kN; i++) d[i] += s32(be32(p + 4 * i));
+    for (int i = 0; i < 3 * kN; i += 8) {
+        _mm_prefetch(reinterpret_cast<const char*>(p + 4 * i + 128), _MM_HINT_NTA);
+        for (int k = i; k < i + 8; k++) d[k] += s32(be32(p + 4 * k));
+    }
 }
 
 void runList(u32 addr) {
@@ -495,6 +502,8 @@ void runList(u32 addr) {
                 const u8* h = mem(pb, 4);
                 if (!h) break;
                 const u32 next = be32(h);
+                if (next)
+                    for (u32 i = 0; i < PB_WORDS * 2; i += 32) _mm_prefetch(reinterpret_cast<const char*>(mem(next, 4) + i), _MM_HINT_T0);
                 processVoice(pb);
                 pb = next;
             }

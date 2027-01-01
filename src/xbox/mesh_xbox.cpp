@@ -81,6 +81,10 @@ void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
     gfx::MeshArrays arrays{};
     for (const Item* const end = item + count; item < end; item++) {
         const u32 mesh = get32(item->ref + 4), f = get16(mesh + 4);
+        if (item + 1 < end) {
+            const u32 next = get32(item[1].ref + 4);
+            simd::ahead(at(next)), simd::ahead(at(next + 32));
+        }
         if (vertexFlags != f) {
             vertexFlags = f;
             settled = false;
@@ -215,6 +219,7 @@ void boneMatrices(u32 to, u32 geometry, const simd::Mtx& place, u32 bones) {
             from = &at1;
         }
         for (u32 i = 0, one = skin + 12; i < count; i++, one += 8, to += kBone) {
+            simd::ahead(at(to + 2 * kBone));
             const u32 weights = get16(one + 2);
             float* const out = reinterpret_cast<float*>(g_base + to);
             if (!weights) {
@@ -501,6 +506,10 @@ static void tilesDraw(Ctx& c, u32 lists, bool fading) {
         bool settled = false, direct = false;
         for (; piece; piece = get32(piece + 0x14)) {
             const u32 number = get16(piece), sphere = spheres + 16 * number;
+            if (const u32 next = get32(piece + 0x14)) {  // (they lie in any order)
+                const u32 n = get16(next);
+                simd::ahead(at(places + 48 * n)), simd::ahead(at(places + 48 * n + 32)), simd::ahead(at(spheres + 16 * n));
+            }
             const float radius = getf(sphere + 12);
             if (radius > 0.f) {
                 putArg(c, 1, radius);

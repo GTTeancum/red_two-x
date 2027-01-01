@@ -31,6 +31,7 @@
 #include "nv2a_vp.h"
 #include "platform_xbox.h"
 #include "runtime.h"
+#include "simd_xbox.h"
 #include "settings.h"
 
 extern "C" {
@@ -1504,7 +1505,7 @@ void sendList(const u32* w, u32 count) {
         if (n > 8192)
             for (n = 0; n < 4096;) n += 1 + (w[n] >> 18 & 0x7FF);
         u32* p = r2gpu_reserve(n);
-        memcpy(p, w, 4 * n);
+        simd::copyOut(p, w, n);
         r2gpu_commit(p + n);
         w += n, count -= n;
     }
@@ -2032,7 +2033,12 @@ u32 rangeSum(const List& e) {
     for (int i = 0; i < e.ranges; i++) {
         const u32* w = reinterpret_cast<const u32*>(physPtr(e.range[i].at & ~3u, e.range[i].bytes));
         if (!w) continue;
-        for (u32 n = (e.range[i].bytes + (e.range[i].at & 3) + 3) / 4; n; n--) a += *w++, b += a;
+        u32 n = (e.range[i].bytes + (e.range[i].at & 3) + 3) / 4;
+        for (; n >= 8; n -= 8) {
+            simd::near(w + 32);
+            for (int k = 0; k < 8; k++) a += *w++, b += a;
+        }
+        for (; n; n--) a += *w++, b += a;
     }
     return a ^ (b << 7 | b >> 25);
 }

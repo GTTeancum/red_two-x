@@ -6,6 +6,20 @@
 
 namespace rt::simd {
 
+// The Pentium III fetches nothing ahead by itself: a loop over much memory says what comes. (near: into the
+// first cache only, for what is read once)
+[[gnu::always_inline]] inline void ahead(const void* p) { _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0); }
+[[gnu::always_inline]] inline void near(const void* p) { _mm_prefetch(static_cast<const char*>(p), _MM_HINT_NTA); }
+// words into memory that only the chip reads
+inline void copyOut(u32* to, const u32* from, u32 words) {
+    for (; words >= 8; words -= 8, to += 8, from += 8) {
+        near(from + 32);
+        const __m128 a = _mm_loadu_ps(reinterpret_cast<const float*>(from)), b = _mm_loadu_ps(reinterpret_cast<const float*>(from + 4));
+        _mm_storeu_ps(reinterpret_cast<float*>(to), a), _mm_storeu_ps(reinterpret_cast<float*>(to + 4), b);
+    }
+    for (; words; words--) *to++ = *from++;
+}
+
 // 16 bytes, each word turned round. By MMX: four words written one by one would hold up the vector load
 // after them. Whoever calls it calls done() before the x87 is next in use, which shares the registers.
 [[gnu::always_inline]] inline void turn16(void* to, const void* from) {

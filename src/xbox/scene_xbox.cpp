@@ -6,6 +6,7 @@
 
 #include "gen.h"
 #include "guest_xbox.h"
+#include "simd_xbox.h"
 
 namespace rt {
 namespace {
@@ -106,6 +107,7 @@ void hle_DecorationTreeDraw(Ctx& c) {
     };
     for (s32 i = 0; i < count; i++) {
         const u32 item = items + 0x1C * i;
+        simd::near(at(item + 128));
         const bool seen = [&] {
             if (!get8(item + 0x17)) return false;
             const float x = getf(item), y = getf(item + 4), z = getf(item + 8);
@@ -214,6 +216,7 @@ void hle_RockFieldDraw(Ctx& c) {
     const u32 view = frame.room();
     for (s32 i = 0; i < count; i++) {
         const u32 rock = rocks + 0x14 * i;
+        simd::near(at(rock + 128));
         const u32 what = get32(rock + 0x10);  // state, kind, in view, alpha
         if (!(what >> 24)) continue;
         const float x = getf(rock), y = getf(rock + 4), z = getf(rock + 8);
