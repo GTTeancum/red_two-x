@@ -130,6 +130,8 @@ namespace {
 struct RockRay {
     float radius;
     float at[3], line[3], by[3];  // where it begins, all of its way, and 1 / that
+    float square;                 // the way's length, squared
+    u32 own;                      // the rock whose own way it is
     float radii[32];
 
     bool clip(int i, float middle, float half, float& first, float& last) const {  // as TreeRay's
@@ -139,9 +141,12 @@ struct RockRay {
         first = std::max(first, std::min(a, b)), last = std::min(last, std::max(a, b));
         return first <= last;
     }
-    bool near(float x, float y, float z, float half) const {
-        float first = 0.f, last = 1.f;
-        return clip(0, x, half, first, last) && clip(1, y, half, first, last) && clip(2, z, half, first, last);
+    bool touches(u32 rock, float reach) const {  // the ball around it: by where on the line it is nearest
+        float to[3], along = 0.f, far = 0.f;
+        for (int i = 0; i < 3; i++) to[i] = getf(rock + 4 * i) - at[i], along += to[i] * line[i];
+        const float t = along <= 0.f ? 0.f : along >= square ? 1.f : along / square;
+        for (int i = 0; i < 3; i++) to[i] -= t * line[i], far += to[i] * to[i];
+        return far <= reach * reach;
     }
     // whether it comes near any rock
     bool node(u32 n, float x, float y, float z, float size) {
@@ -167,7 +172,7 @@ struct RockRay {
         const u32 count = get16(n + 0x18), numbers = get32(n + 4), rocks = get32(get32(0x80095F48));
         for (u32 i = 0; i < count; i++) {
             const u32 number = get32(numbers + 4 * i), rock = rocks + 0x14 * number;
-            if (near(getf(rock), getf(rock + 4), getf(rock + 8), .801f * getf(rock + 12) * radii[get8(rock + 0x11) & 31] + radius + .2f)) return true;
+            if (number != own && touches(rock, .801f * getf(rock + 12) * radii[get8(rock + 0x11) & 31] + radius + .2f)) return true;
         }
         return false;
     }
@@ -189,6 +194,8 @@ void hle_RockNodeTrace(Ctx& c) {
         ray.at[i] = getf(from + 4 * i), ray.line[i] = getf(way + 4 * i) * length;
         ray.by[i] = ray.line[i] != 0.f ? 1.f / ray.line[i] : 0.f;
     }
+    ray.square = ray.line[0] * ray.line[0] + ray.line[1] * ray.line[1] + ray.line[2] * ray.line[2];
+    ray.own = get32(c.r[3] + 0x24);
     rockRadii(c.r[3], ray.radii);
     if (ray.node(node, getf(middle), getf(middle + 4), getf(middle + 8), float(c.f[2]))) ORIG(RockNodeTrace)(c);
 }
