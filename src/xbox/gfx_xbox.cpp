@@ -3038,7 +3038,37 @@ void meshNormals(u32 row, const float* from, float scale) {
         s_nrmDirty |= 1u << (row + r), s_dirty |= kDMtx;
     }
 }
+// A list with the state of the draw before but for its place (a field's rocks, the ground's tiles, a fleet's
+// hulls). False: it is not that simple
+static bool drawAgain(u32 addr, u32 size) {
+    const u32 d = s_dirty;
+    if (d & ~(kDMtx | kDTevConst) || s_passes != 1 || s_running || s_open || s_listFresh || s_passFresh || s_skipDraws || s_tracing) return false;
+    if (s_bp[0] & 0x80000 || bits(s_bp[0], 14, 2) == 3 || s_clipBottom <= s_clipTop) return false;
+    if (d && s_wide && (s_toTexture || s_xr[0x26].u & 1 || s_widening.x != 1.f)) return false;  // (see widen)
+    u32 bases = 0;
+    for (u32 m = s_load->arrays; m; m &= m - 1) {
+        const u32 a = u32(__builtin_ctz(m));
+        bases = (bases << 5 | bases >> 27) + (s_cp[0xA0 + a] & 0x03FFFFFF) + (s_arrayStride[a] << 26);
+    }
+    for (int i = s_listBuckets[(addr >> 5 ^ addr >> 15) & (kListBuckets - 1)]; i >= 0; i = s_lists[i].next) {
+        List& e = s_lists[i];
+        if (e.addr != addr || e.size != size || e.loader != s_load->id || e.bases != bases) continue;
+        if (e.lastUse != u32(s_frames)) return false;  // (the first time in a frame its memory is looked at)
+        if (d & kDMtx) flushMatrices();
+        if (d & kDTevConst) tevConstants();
+        s_dirty = 0;
+        s_lastCulled = false;
+        if (s_load->normal) s_lastNormal = e.normal;
+        if (e.numbered) s_ground.bound = 0;
+        s_draws += e.draws, s_verts += e.verts, s_listStats.calls++, s_batches++;
+        s_vertWork += e.verts * s_vp->length, s_listWork += e.verts * s_vp->length;
+        sendList(e.cmd, e.cmdWords);
+        return true;
+    }
+    return false;
+}
 void meshList(u32 addr, u32 size) {
+    if (drawAgain(addr, size)) return;
     const u8* const p = physPtr(addr, size);
     if (p && size && !drawList(addr, p, size)) run(p, size, true);
 }
