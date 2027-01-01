@@ -964,13 +964,20 @@ static u8* aramChunkW(u32 x) {
     }
     return c;
 }
+static u32 s_aramRead[256];  // the retrace each piece was last read in
 const u8* aramChunkR(u32 x) {
     const u8* c = g_aramChunks[x >> 16];
+    s_aramRead[x >> 16] = s_viFrames + 1;
     return c ? c : s_aramZero;
 }
 u32 aramTouchedCount() {
     u32 n = 0;
     for (u8* c : g_aramChunks) n += c != nullptr;
+    return n * 64;
+}
+u32 aramReadCount(u32 retraces) {  // KiB read in the last so many
+    u32 n = 0;
+    for (u32 f : s_aramRead) n += f && s_viFrames + 1 - f < retraces;
     return n * 64;
 }
 void aramNoteWrite(u32, u32) {}
@@ -1416,6 +1423,7 @@ const u8* aramPiece(u32 x) { return aramChunkR(x); }
 #endif
 #ifdef R2_XBOX
 u32 aramTouchedKiB() { return aramTouchedCount(); }
+u32 aramReadKiB(u32 retraces) { return aramReadCount(retraces); }
 #endif
 
 // Lines in the frame buffer the VI scans out: active lines per field (VTR ACV), times two
