@@ -873,7 +873,7 @@ bool texHoled(u32 image3) {
     return false;
 }
 
-Tex s_white;
+Tex s_white, s_black;
 const Tex* texWhite() { return &s_white; }
 
 bool texInit(u32 poolBytes) {
@@ -887,6 +887,10 @@ bool texInit(u32 poolBytes) {
     s_white.offset = u32(uintptr_t(s_pool)) & 0x03FFFFFF;
     s_white.format = formatReg(0x01, 8, 8, 1, false);
     s_white.rect = 8 << 16 | 8;
+    memset(s_pool + 128, 0, 64);
+    s_black = s_white;
+    s_black.offset += 128;
+    s_black.format = formatReg(0x00, 8, 8, 1, false);  // (no alpha of its own)
     for (int r = 1; r < 16; r++)
         for (int d = 0; d <= r; d++) {
             static const u8 kIndex[4] = {0, 2, 3, 1};  // from the maximum down
@@ -920,6 +924,9 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
     const u32 addr = (image3 & 0x1FFFFF) << 5, fmt = (image0 >> 20) & 15;
     const u32 w = (image0 & 0x3FF) + 1, h = ((image0 >> 10) & 0x3FF) + 1;
     if (!addr) return nullptr;
+    // The frame buffer itself, which the front end fades out of on its way to the briefing room: what is shown never
+    // gets to the game's memory here, so that has only junk (the PC port has the black picture of the boot there)
+    if (fmt == 4 && w == 640 && viIsFramebuffer(addr)) return &s_black;
     const bool pal = fmt >= 8 && fmt <= 10;
     const bool p2 = pow2(w) && pow2(h);
     if (!p2 && fmt != 14) levels = 1;
