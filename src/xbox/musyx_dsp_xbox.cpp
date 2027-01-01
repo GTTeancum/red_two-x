@@ -76,7 +76,64 @@ void initPolyphase() {  // (as in hw/musyx_dsp.cpp)
     }
 }
 
-// The next n samples of a voice from ARAM, advancing (and looping) its address
+// n (at most 14) samples of one ADPCM frame, from nibble `first` of p on: nibble * 2^shift + the last two
+// samples by their coefficients, in 1/2048. The state (last, the one before) is kept in y
+inline void adpcm(s16* out, const u8* p, u32 first, u32 n, u32 shift, const u16* coefs, u16* y) {
+    alignas(8) s32 nib[16];
+    const s32 half[2] = {1024, 1024};
+    u32 bytes[3];
+    memcpy(bytes, p, (first + n + 1) >> 1);
+    const u32 pairs = (first + n + 3) >> 2;  // (two bytes, four nibbles, at a time)
+    __asm__("movd %[sh], %%mm7\n\t"
+            "movq %[half], %%mm6\n\t"
+            "xor %%ecx, %%ecx\n"
+            "1:\n\t"
+            "movd (%[b],%%ecx), %%mm0\n\t"
+            "punpcklbw %%mm0, %%mm0\n\t"  // each byte twice
+            "movq %%mm0, %%mm1\n\t"
+            "psraw $12, %%mm0\n\t"  // its upper nibble
+            "psllw $4, %%mm1\n\t"
+            "psraw $12, %%mm1\n\t"  // and the lower
+            "punpcklwd %%mm1, %%mm0\n\t"
+            "movq %%mm0, %%mm2\n\t"
+            "punpcklwd %%mm0, %%mm0\n\t"
+            "punpckhwd %%mm2, %%mm2\n\t"
+            "psrad $16, %%mm0\n\t"
+            "psrad $16, %%mm2\n\t"
+            "pslld %%mm7, %%mm0\n\t"
+            "pslld %%mm7, %%mm2\n\t"
+            "paddd %%mm6, %%mm0\n\t"
+            "paddd %%mm6, %%mm2\n\t"
+            "movq %%mm0, (%[n],%%ecx,8)\n\t"
+            "movq %%mm2, 8(%[n],%%ecx,8)\n\t"
+            "add $2, %%ecx\n\t"
+            "cmp %[pairs], %%ecx\n\t"
+            "jb 1b"
+            :
+            : [b] "r"(bytes), [n] "r"(nib), [sh] "m"(shift), [half] "m"(half), [pairs] "r"(2 * pairs)
+            : "ecx", "mm0", "mm1", "mm2", "mm6", "mm7", "memory", "cc");
+    intptr_t i = -intptr_t(n);
+    u32 v;
+    __asm__("movd %[y], %%mm0\n\t"
+            "movd %[c], %%mm7\n"
+            "1:\n\t"
+            "movq %%mm0, %%mm1\n\t"
+            "pmaddwd %%mm7, %%mm0\n\t"
+            "paddd (%[n],%[i],4), %%mm0\n\t"
+            "psrad $11, %%mm0\n\t"
+            "packssdw %%mm0, %%mm0\n\t"
+            "punpcklwd %%mm1, %%mm0\n\t"
+            "movd %%mm0, %[v]\n\t"
+            "movw %w[v], (%[o],%[i],2)\n\t"
+            "inc %[i]\n\t"
+            "jnz 1b"
+            : [i] "+r"(i), [v] "=&r"(v)
+            : [n] "r"(nib + first + n), [o] "r"(out + n), [y] "m"(*reinterpret_cast<const u32*>(y)), [c] "m"(*reinterpret_cast<const u32*>(coefs))
+            : "mm0", "mm1", "mm7", "memory", "cc");
+    memcpy(y, &v, 4);
+}
+
+// The next n samples of a voice from ARAM, advancing (and looping) its address. Without out they are only passed
 void decode(u16* w, s16* out, u32 n) {
     u32 a = u32(w[PB_CUR_HI]) << 16 | w[PB_CUR_LO];
     const u32 end = u32(w[PB_END_HI]) << 16 | w[PB_END_LO];
@@ -92,16 +149,7 @@ void decode(u16* w, s16* out, u32 n) {
             k = std::min(k, 16 - (a & 15));
             if (end >= a) k = std::min(k, end - a + 1);
             const u32 ps = w[PB_PS], ci = (ps >> 4) & 7;
-            const s32 scale = 2048 << (ps & 15), c1 = s16(w[PB_COEFS + ci * 2]), c2 = s16(w[PB_COEFS + ci * 2 + 1]);
-            s32 y1 = s16(w[PB_YN1]), y2 = s16(w[PB_YN2]);
-            const u8* p = &aramPiece((a >> 1) & kAramMask)[(a >> 1) & 0xFFFF];
-            for (u32 i = 0, at = a & 1; i < k; i++, at++) {
-                const s32 nib = at & 1 ? s32(u32(p[at >> 1]) << 28) >> 28 : s32(s8(p[at >> 1])) >> 4;
-                const s32 v = clamp16((nib * scale + c1 * y1 + c2 * y2 + 1024) >> 11);
-                y2 = y1, y1 = v;
-                *out++ = s16(v);
-            }
-            w[PB_YN1] = u16(y1), w[PB_YN2] = u16(y2);
+            if (out) adpcm(out, &aramPiece((a >> 1) & kAramMask)[(a >> 1) & 0xFFFF], a & 1, k, 11 + (ps & 15), &w[PB_COEFS + ci * 2], &w[PB_YN1]), out += k;
         } else if (format == 0x0A || format == 0x19) {  // PCM: sample addresses
             const u32 shift = format == 0x0A;
             const s32 gain = w[PB_GAIN];
@@ -109,14 +157,14 @@ void decode(u16* w, s16* out, u32 n) {
             k = std::min(k, (0x10000 - (at & 0xFFFF)) >> shift);
             if (end >= a) k = std::min(k, end - a + 1);
             const u8* p = &aramPiece(at)[at & 0xFFFF];
-            if (shift)
+            if (!out) {
+            } else if (shift)
                 for (u32 i = 0; i < k; i++, p += 2) *out++ = s16(clamp16((s32(s16(be16(p))) * gain) >> 11));
             else
                 for (u32 i = 0; i < k; i++) *out++ = s16(clamp16(s32(s8(p[i])) * gain));
         } else {
             if (end >= a) k = std::min(k, end - a + 1);
-            memset(out, 0, 2 * k);
-            out += k;
+            if (out) memset(out, 0, 2 * k), out += k;
         }
         last = a + k - 1;
         n -= k;
@@ -139,16 +187,16 @@ void decode(u16* w, s16* out, u32 n) {
     w[PB_CUR_HI] = u16(a >> 16), w[PB_CUR_LO] = u16(a);
 }
 
-// 32 resampled samples
-void resample(u16* w, s16* out) {
+// count (at most 160) resampled samples
+void resample(u16* w, s16* out, int count) {
     const u32 sel = w[PB_SRC_SELECT];
     const u32 ratio = sel == 2 ? 0x10000 : u32(w[PB_RATIO_HI]) << 16 | w[PB_RATIO_LO];
     alignas(8) s16 h[4 + 260];  // the last four samples, then the new ones
     memcpy(h, &w[PB_LAST], 8);
     u32 frac = w[PB_FRAC];
-    for (int left = kSub; left;) {
+    for (int left = count; left;) {
         // as many as the buffer has room for
-        const int k = ratio <= 0x80000 ? left : 1;
+        const int k = ratio <= 0x18000 ? left : std::min(left, std::max(1, int(0xFF0000 / ratio)));
         u32 need = u32((u64(frac) + u64(ratio) * u32(k)) >> 16);
         while (need > 256) {  // (a voice at more than 256 times its speed: only its last samples count)
             decode(w, h + 4, 256);
@@ -159,21 +207,31 @@ void resample(u16* w, s16* out) {
         decode(w, h + 4, need);
         u32 at = frac;
         if (sel == 0) {
-            for (int i = 0; i < k; i++) {
-                at += ratio;
-                s32 v;
-                __asm__("movq %1, %%mm0\n\t"
-                        "pmaddwd %2, %%mm0\n\t"
-                        "movq %%mm0, %%mm1\n\t"
-                        "psrlq $32, %%mm0\n\t"
-                        "paddd %%mm1, %%mm0\n\t"
+            // (two at a time)
+            int i = 0;
+            for (; i + 1 < k; i += 2, out += 2) {
+                const u32 at1 = at + ratio;
+                at = at1 + ratio;
+                __asm__("movq %[a], %%mm0\n\t"
+                        "movq %[b], %%mm1\n\t"
+                        "pmaddwd %[pa], %%mm0\n\t"
+                        "pmaddwd %[pb], %%mm1\n\t"
+                        "movq %%mm0, %%mm2\n\t"
+                        "punpckldq %%mm1, %%mm0\n\t"
+                        "punpckhdq %%mm1, %%mm2\n\t"
+                        "paddd %%mm2, %%mm0\n\t"
                         "psrad $15, %%mm0\n\t"
                         "packssdw %%mm0, %%mm0\n\t"
-                        "movd %%mm0, %0"
-                        : "=r"(v)
-                        : "m"(*reinterpret_cast<const s16(*)[4]>(h + (at >> 16))), "m"(s_poly[(at & 0xFFFF) >> 9])
-                        : "mm0", "mm1");
-                *out++ = s16(v);
+                        "movd %%mm0, %[o]"
+                        : [o] "=m"(*reinterpret_cast<u32*>(out))
+                        : [a] "m"(*reinterpret_cast<const s16(*)[4]>(h + (at1 >> 16))), [pa] "m"(s_poly[(at1 & 0xFFFF) >> 9]),
+                          [b] "m"(*reinterpret_cast<const s16(*)[4]>(h + (at >> 16))), [pb] "m"(s_poly[(at & 0xFFFF) >> 9])
+                        : "mm0", "mm1", "mm2");
+            }
+            for (; i < k; i++) {
+                at += ratio;
+                const s16 *x = h + (at >> 16), *c = s_poly[(at & 0xFFFF) >> 9];
+                *out++ = s16(clamp16((x[0] * c[0] + x[1] * c[1] + x[2] * c[2] + x[3] * c[3]) >> 15));
             }
         } else if (sel == 1) {
             for (int i = 0; i < k; i++) {
@@ -195,11 +253,26 @@ void resample(u16* w, s16* out) {
     memcpy(&w[PB_LAST], h, 8);
 }
 
-// d[i] += smp[i] * volume >> 15 for 32 samples, the volume changing by md a sample; its end value
-u16 mix(s32* d, const s16* smp, s32 mv, s32 md) {
-    const s32 to = mv + md * kSub;
+// The same number of samples passed by without being heard: the last few are decoded all the same, so that
+// the voice is (nearly) where it should be when it comes back
+void pass(u16* w, u32 count) {
+    const u32 sel = w[PB_SRC_SELECT];
+    const u64 to = u64(w[PB_FRAC]) + u64(sel == 2 ? 0x10000 : u32(w[PB_RATIO_HI]) << 16 | w[PB_RATIO_LO]) * count;
+    u32 need = u32(to >> 16);
+    w[PB_FRAC] = u16(to);
+    constexpr u32 kLast = 32;
+    if (need > kLast) decode(w, nullptr, need - kLast), need = kLast;
+    s16 h[4 + kLast];
+    memcpy(h, &w[PB_LAST], 8);
+    decode(w, h + 4, need);
+    memcpy(&w[PB_LAST], h + need, 8);
+}
+
+// d[i] += smp[i] * volume >> 15 for n samples (a multiple of 8), the volume changing by md a sample; its end value
+u16 mix(s32* d, const s16* smp, s32 mv, s32 md, int n) {
+    const s32 to = mv + md * n;
     if (to < 0 || to > 0xFFFF) {  // it runs into a limit on the way
-        for (int i = 0; i < kSub; i++) {
+        for (int i = 0; i < n; i++) {
             d[i] += (smp[i] * mv) >> 15;
             mv = std::clamp(mv + md, 0, 0xFFFF);
         }
@@ -207,7 +280,7 @@ u16 mix(s32* d, const s16* smp, s32 mv, s32 md) {
     }
     alignas(8) s16 v[4] = {s16(mv >> 1), s16((mv + md) >> 1), s16((mv + 2 * md) >> 1), s16((mv + 3 * md) >> 1)};
     alignas(8) s16 dv[4] = {s16(2 * md), s16(2 * md), s16(2 * md), s16(2 * md)};
-    intptr_t i = -kSub;
+    intptr_t i = -n;
     __asm__("movq %[v], %%mm6\n\t"
             "movq %[dv], %%mm7\n"
             "1:\n\t"
@@ -228,16 +301,16 @@ u16 mix(s32* d, const s16* smp, s32 mv, s32 md) {
             "add $4, %[i]\n\t"
             "jnz 1b"
             : [i] "+r"(i)
-            : [d] "r"(d + kSub), [s] "r"(smp + kSub), [v] "m"(v), [dv] "m"(dv)
+            : [d] "r"(d + n), [s] "r"(smp + n), [v] "m"(v), [dv] "m"(dv)
             : "mm0", "mm1", "mm2", "mm6", "mm7", "memory");
     return u16(to);
 }
 
 // The same into the sums of halves, for a volume that stays below 0x8000
-u16 mixHalf(s16* d, const s16* smp, s32 mv, s32 md) {
+u16 mixHalf(s16* d, const s16* smp, s32 mv, s32 md, int n) {
     alignas(8) s16 v[4] = {s16(mv), s16(mv + md), s16(mv + 2 * md), s16(mv + 3 * md)};
     alignas(8) s16 dv[4] = {s16(4 * md), s16(4 * md), s16(4 * md), s16(4 * md)};
-    intptr_t i = -2 * kSub;
+    intptr_t i = -2 * n;
     __asm__("movq %[v], %%mm6\n\t"
             "movq %[dv], %%mm7\n"
             "1:\n\t"
@@ -254,16 +327,16 @@ u16 mixHalf(s16* d, const s16* smp, s32 mv, s32 md) {
             "add $16, %[i]\n\t"
             "jnz 1b"
             : [i] "+r"(i)
-            : [d] "r"(d + kSub), [s] "r"(smp + kSub), [v] "m"(v), [dv] "m"(dv)
+            : [d] "r"(d + n), [s] "r"(smp + n), [v] "m"(v), [dv] "m"(dv)
             : "mm0", "mm1", "mm6", "mm7", "memory");
-    return u16(mv + md * kSub);
+    return u16(mv + md * n);
 }
 
-// The voice's envelope over its 32 samples; its end value
-u16 envelope(s16* smp, s32 vol, s32 change) {
-    const s32 to = vol + change * kSub;
+// The voice's envelope over n samples; its end value
+u16 envelope(s16* smp, s32 vol, s32 change, int n) {
+    const s32 to = vol + change * n;
     if (to < 0 || to > 0xFFFF) {  // it runs into a limit on the way
-        for (int i = 0; i < kSub; i++) {
+        for (int i = 0; i < n; i++) {
             smp[i] = s16(clamp16((smp[i] * vol) >> 15));
             vol = std::clamp(vol + change, 0, 0xFFFF);
         }
@@ -271,7 +344,7 @@ u16 envelope(s16* smp, s32 vol, s32 change) {
     }
     alignas(8) s16 v[4] = {s16(vol >> 1), s16((vol + change) >> 1), s16((vol + 2 * change) >> 1), s16((vol + 3 * change) >> 1)};
     alignas(8) s16 dv[4] = {s16(2 * change), s16(2 * change), s16(2 * change), s16(2 * change)};
-    intptr_t i = -kSub;
+    intptr_t i = -n;
     __asm__("movq %[v], %%mm6\n\t"
             "movq %[dv], %%mm7\n"
             "1:\n\t"
@@ -290,7 +363,7 @@ u16 envelope(s16* smp, s32 vol, s32 change) {
             "add $4, %[i]\n\t"
             "jnz 1b"
             : [i] "+r"(i)
-            : [s] "r"(smp + kSub), [v] "m"(v), [dv] "m"(dv)
+            : [s] "r"(smp + n), [v] "m"(v), [dv] "m"(dv)
             : "mm0", "mm1", "mm2", "mm6", "mm7", "memory");
     return u16(to);
 }
@@ -322,27 +395,40 @@ void processVoice(u32 pbAddr) {
 
     u32 upd = u32(w[PB_UPD_HI]) << 16 | w[PB_UPD_LO];
     s32 last = 0;
-    for (int sf = 0; sf < 5; sf++) {
+    for (int sf = 0, run; sf < 5; sf += run) {
         for (u32 n = w[PB_UPD_NUM + sf]; n; n--) {  // parameter changes for this subframe
             const u8* e = mem(upd, 4);
             upd += 4;
             if (!e) break;
             if (const u32 off = be16(e); off < PB_WORDS) w[off] = be16(e + 2);
         }
+        // up to the next changes in one go
+        for (run = 1; sf + run < 5 && !w[PB_UPD_NUM + sf + run];) run++;
         if (w[PB_STATE] != 1) continue;
-        alignas(8) s16 smp[kSub];
-        resample(w, smp);
+        const int n = run * kSub;
         s32 vol = w[PB_VE_VOL];  // (0x8000: as it is)
         const s32 change = s16(w[PB_VE_DELTA]);
-        if (vol != 0x8000 || change) vol = envelope(smp, vol, change);
+        bool heard = false;
+        for (int b = 0; b < 9; b++) heard |= enabled[b] && (w[bus[b].vol] || w[bus[b].vol + 1]);
+        if (!heard || (!vol && change <= 0)) {  // (half of them, in flight)
+            pass(w, n);
+            w[PB_VE_VOL] = u16(std::clamp(vol + change * n, 0, 0xFFFF));
+            for (int b = 0; b < 9; b++)
+                if (enabled[b]) w[bus[b].vol] = u16(std::clamp(w[bus[b].vol] + s16(w[bus[b].vol + 1]) * n, 0, 0xFFFF));
+            last = 0;
+            continue;
+        }
+        alignas(8) s16 smp[kN];
+        resample(w, smp, n);
+        if (vol != 0x8000 || change) vol = envelope(smp, vol, change, n);
         w[PB_VE_VOL] = u16(vol);
-        last = smp[kSub - 1];
+        last = smp[n - 1];
         for (int b = 0; b < 9; b++) {
             const s32 mv = w[bus[b].vol], md = s16(w[bus[b].vol + 1]);
             if (!enabled[b] || !(mv || md)) continue;
-            const s32 to = mv + md * kSub;
-            if (mv < 0x8000 && to >= 0 && to < 0x8000) w[bus[b].vol] = mixHalf(s_sum[b] + sf * kSub, smp, mv, md), s_mixes[b] += sf == 0;
-            else w[bus[b].vol] = mix(bus[b].dst + sf * kSub, smp, mv, md);
+            const s32 to = mv + md * n;
+            if (mv < 0x8000 && to >= 0 && to < 0x8000) w[bus[b].vol] = mixHalf(s_sum[b] + sf * kSub, smp, mv, md, n), s_mixes[b] += sf == 0;
+            else w[bus[b].vol] = mix(bus[b].dst + sf * kSub, smp, mv, md, n);
         }
     }
     // what each bus last received from this voice (the CPU fades it out when it stops)
