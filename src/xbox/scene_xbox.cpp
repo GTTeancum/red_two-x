@@ -123,6 +123,152 @@ void hle_DecorationTreeDraw(Ctx& c) {
     draw(count);
 }
 
+// --- the large asteroids (decomp/src/Game/RocksDraw.cpp) ----------------------------------------------
+namespace {
+struct RockRay {
+    float radius;
+    float at[3], line[3], by[3];  // where it begins, all of its way, and 1 / that
+    float radii[32];
+
+    bool clip(int i, float middle, float half, float& first, float& last) const {  // as TreeRay's
+        const float d = middle - at[i];
+        if (line[i] == 0.f) return std::fabs(d) <= half;
+        const float a = (d + half) * by[i], b = (d - half) * by[i];
+        first = std::max(first, std::min(a, b)), last = std::min(last, std::max(a, b));
+        return first <= last;
+    }
+    bool near(float x, float y, float z, float half) const {
+        float first = 0.f, last = 1.f;
+        return clip(0, x, half, first, last) && clip(1, y, half, first, last) && clip(2, z, half, first, last);
+    }
+    // whether it comes near any rock
+    bool node(u32 n, float x, float y, float z, float size) {
+        if (!n) return false;
+        if (get8(n)) {
+            const float half = .5f * size, reach = half + radius + .1f;
+            bool in[3][2];  // which of the two halves each way the line comes through at all
+            float first[3][2], last[3][2];
+            const float mid[3] = {x, y, z};
+            for (int i = 0; i < 3; i++)
+                for (int k = 0; k < 2; k++) {
+                    first[i][k] = 0.f, last[i][k] = 1.f;
+                    in[i][k] = clip(i, k ? mid[i] - half : mid[i] + half, reach, first[i][k], last[i][k]);
+                }
+            for (u32 i = 0; i < 8; i++) {
+                const u32 kx = i >> 2, ky = i >> 1 & 1, kz = i & 1;
+                if (!in[0][kx] || !in[1][ky] || !in[2][kz]) continue;
+                if (std::max(std::max(first[0][kx], first[1][ky]), first[2][kz]) > std::min(std::min(last[0][kx], last[1][ky]), last[2][kz])) continue;
+                if (node(get32(n + 4 + 4 * i), kx ? x - half : x + half, ky ? y - half : y + half, kz ? z - half : z + half, half)) return true;
+            }
+            return false;
+        }
+        const u32 count = get16(n + 0x18), numbers = get32(n + 4), rocks = get32(get32(0x80095F48));
+        for (u32 i = 0; i < count; i++) {
+            const u32 number = get32(numbers + 4 * i), rock = rocks + 0x14 * number;
+            if (near(getf(rock), getf(rock + 4), getf(rock + 8), .801f * getf(rock + 12) * radii[get8(rock + 0x11) & 31] + radius + .2f)) return true;
+        }
+        return false;
+    }
+};
+void rockRadii(u32 field, float* radii) {
+    const u32 kinds = get32(field + 12), count = std::min(get8(field + 0x1D), 32u);
+    for (u32 i = 0; i < 32; i++) radii[i] = i < count ? getf(kinds + 0x24 * i + 0x14) : 1e9f;
+}
+}  // namespace
+
+// RockNodeTrace (field, from, way, length, out, node, middle, found; radius, half): nearly all lines hit none
+void hle_RockNodeTrace(Ctx& c) {
+    const u32 node = c.r[8], from = c.r[4], way = c.r[5], middle = c.r[9];
+    if (!node) return;
+    RockRay ray;
+    ray.radius = float(c.f[1]);
+    const float length = getf(c.r[6]);
+    for (int i = 0; i < 3; i++) {
+        ray.at[i] = getf(from + 4 * i), ray.line[i] = getf(way + 4 * i) * length;
+        ray.by[i] = ray.line[i] != 0.f ? 1.f / ray.line[i] : 0.f;
+    }
+    rockRadii(c.r[3], ray.radii);
+    if (ray.node(node, getf(middle), getf(middle + 4), getf(middle + 8), float(c.f[2]))) ORIG(RockNodeTrace)(c);
+}
+
+// RockFieldDraw (field, camera): a level has thousands of them
+void hle_RockFieldDraw(Ctx& c) {
+    const u32 field = c.r[3], camera = c.r[4];
+    const s32 count = s32(get32(field + 0x20));
+    const u32 rocks = get32(field), motions = get32(field + 4), kinds = get32(field + 12);
+    float m[3][4], radii[32];
+    for (int i = 0; i < 12; i++) m[i / 4][i % 4] = getf(camera + 0x74 + 4 * i);
+    rockRadii(field, radii);
+    putArg(c, 1, .5f * getf(camera + 0x130)), call(c, 0x80053800);
+    const float wide = float(c.f[1]);
+    putArg(c, 1, 0.008726646f * getf(camera + 0x134)), call(c, 0x80053800);
+    const float high = float(c.f[1]), farther = getf(camera + 0x128), ahead = 64.f * getf(0x80095D78);  // (64 frames)
+    // how far any of them moves in that time: looked up anew every 32 frames, since it lies apart
+    static float s_most = 0.f;
+    static u32 s_turn = 0, s_of = 0;
+    if (!(s_turn++ & 31) || s_of != motions) {
+        s_of = motions, s_most = 0.f;
+        for (s32 i = 0; i < count; i++) s_most = std::max(s_most, getf(motions + 0x48 * i + 0x40));
+    }
+    const Frame frame(c, 0x40);
+    const u32 view = frame.room();
+    for (s32 i = 0; i < count; i++) {
+        const u32 rock = rocks + 0x14 * i;
+        const u32 what = get32(rock + 0x10);  // state, kind, in view, alpha
+        if (!(what >> 24)) continue;
+        const float x = getf(rock), y = getf(rock + 4), z = getf(rock + 8);
+        float pos[3];
+        for (int k = 0; k < 3; k++) pos[k] = m[k][0] * x + m[k][1] * y + m[k][2] * z + m[k][3];
+        if (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2] < 90100.f) {  // it may fly past with a sound: as the game does it
+            const u32 motion = motions + 0x48 * i;
+            put32(field, rock), put32(field + 4, motion), put32(field + 0x20, 1);
+            c.r[3] = field, c.r[4] = camera;
+            ORIG(RockFieldDraw)(c);
+            put32(field, rocks), put32(field + 4, motions), put32(field + 0x20, u32(count));
+            continue;
+        }
+        const u32 kind = what >> 16 & 0xFF;
+        const float scale = getf(rock + 12), own = scale * radii[kind & 31];
+        const bool inView = [&] {
+            float size = own + ahead * s_most;
+            for (int exact = 0; exact < 2; exact++) {
+                if (pos[2] >= size || pos[2] < -(farther + size)) return false;
+                const float depth = std::fabs(pos[2]);
+                if (std::max(std::fabs(pos[0]) - size, 0.f) > wide * depth || std::max(std::fabs(pos[1]) - size, 0.f) > high * depth) return false;
+                if (!exact) size = own + ahead * getf(motions + 0x48 * i + 0x40);
+            }
+            return true;
+        }();
+        if (inView != bool(what & 0xFF00)) g_base[rock + 0x12] = inView;
+        if (!inView) continue;
+        const u32 motion = motions + 0x48 * i;
+        const float end = -(farther - (own + ahead * getf(motion + 0x40)));
+        if (!(pos[2] >= end)) continue;
+        const float full = 160.f + end;
+        const float alpha = float(pos[2] < full ? u8(s32(255.f * (pos[2] - end) / (full - end))) : 255);
+        for (int k = 0; k < 3; k++) {
+            for (int a = 0; a < 3; a++) {
+                const u32 axis = motion + 12 + 12 * a;
+                putf(view + 16 * k + 4 * a, scale * (m[k][0] * getf(axis) + m[k][1] * getf(axis + 4) + m[k][2] * getf(axis + 8)));
+            }
+            putf(view + 16 * k + 12, pos[k]);
+        }
+        // a model for each 1000 units; around where one takes over from another both are drawn, each a little clear
+        const s32 models = s32(get8(kinds + 0x24 * kind + 0x1B));
+        const s32 level = std::max(std::min(s32(-.001f * pos[2]), models - 1), 0);
+        const float edge = -1000.f * float(level), clear = level && pos[2] > edge - 200.f ? (pos[2] - (edge - 200.f)) / 200.f : 0.f;
+        const float nearer = level > 0 && pos[2] > edge - 400.f ? std::min((pos[2] - (edge - 400.f)) / 200.f, 1.f) : 0.f;
+        const auto draw = [&](s32 of, float a) {
+            const u32 model = get32(kinds + 0x24 * kind + 4 * of);
+            call(c, 0x7FC10994, model, u32(s32(a)) & 0xFF);
+            call(c, 0x7FC12164, model, view, 0, 0x20080);
+        };
+        if (clear != 0.f && nearer != 0.f) draw(level - 1, alpha * nearer);
+        draw(level, alpha * (1.f - clear));
+        if (clear == 0.f && nearer != 0.f) draw(level - 1, alpha * nearer);
+    }
+}
+
 // QuadNodeHit (node, from, way; radius): whether a line, or a ball going along it, comes over a square
 void hle_QuadNodeHit(Ctx& c) {
     const u32 node = c.r[3], from = c.r[4], way = c.r[5];

@@ -25,3 +25,5 @@
 80055EC0 ThpUnpack               # (decoder, y, u, v, width)
 7FC140C8 TilesDraw               # (detail) the Death Star's tiles by material (mesh_xbox.cpp)
 7FC141D8 TilesDrawFading
+7FC9CBE4 RockFieldDraw           # (field, camera) the large asteroids (scene_xbox.cpp)
+7FC9D7F0 RockNodeTrace           # (field, from, way, length, out, node, middle, found; radius, half)
