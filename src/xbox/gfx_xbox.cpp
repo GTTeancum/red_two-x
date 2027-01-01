@@ -2032,6 +2032,7 @@ s16 s_listBuckets[kListBuckets];
 int s_listHead = 0, s_listTail = 0;  // a ring of entries over a ring of memory: the oldest go first
 u32* s_listPool = nullptr;
 u32 s_listPoolWords = 0, s_listPoolPhys = 0, s_listNext = 0;
+bool s_listShort = false;  // the second part would have been needed
 // Its second part, from here on: no list lies in both
 u32* s_listPool2 = nullptr;
 u32 s_listCut = 0, s_listPool2Phys = 0;
@@ -2113,6 +2114,7 @@ bool listRoom(u32 n) {
         const bool wraps = s_listNext + n > end;
         if (!n || way == s_listHead || (wraps ? at < s_listNext || at >= end : at >= s_listNext + n || at < s_listNext)) {
             if (!n || !wraps) return true;
+            s_listShort = true;
             s_listNext = first && end < s_listPoolWords ? end : 0;  // the rest of this part goes, then on in the other
             kept++;
             continue;
@@ -2326,24 +2328,59 @@ u32 listConvertNumbered(const u8* p, u32 size, const Numbers& all, u32 pool, u32
     return u32(o - to);
 }
 // The pool's second part is the game's own two frame buffers (it puts them there before anything
-// else, for good): what would be copied into them goes straight to the screen here.
-void listGrow() {
+// else, for good): what would be copied into them goes straight to the screen here. The front end
+// has few lists and more textures than fit: there, and in missions whose lists fit without it, the textures have it.
+enum { kListsHaveIt, kTexturesHaveIt, kNoneYet } s_secondPart = kNoneYet;
+u32 s_secondBytes = 0;
+void sharePools() {  // between two frames
     constexpr u32 kFirst = 0x25CAE0, kSecond = 0x2F8EE0, kFrom = (kFirst + 0xFFF) & ~0xFFFu, kTo = (2 * kSecond - kFirst) & ~0xFFFu;
     static bool done = false;
-    if (done || s_frames < 60) return;
-    done = true;
-    if (viKnows(kFirst) && viKnows(kSecond) && (s_listPool2 = xboxWriteCombined(kFrom, kTo - kFrom, s_listPool))) s_listPool2Phys = g_mem1Phys + kFrom;
-    else if ((s_listPool2 = static_cast<u32*>(MmAllocateContiguousMemoryEx(kTo - kFrom, 0, 0x03FFFFFF, 0x1000, PAGE_READWRITE | PAGE_WRITECOMBINE))))
-        s_listPool2Phys = MmGetPhysicalAddress(s_listPool2);
-    if (s_listPool2) s_listPoolWords += (kTo - kFrom) / 4;
-    logf("gfx", "%u KiB for display lists, the second part at %08X", s_listPoolWords / 256, s_listPool2Phys);
+    static u32 checkedAt = 0, evictions = 0, asked = 0;
+    if (!s_listPool || s_frames < 60) return;
+    if (!done) {
+        done = true;
+        if (viKnows(kFirst) && viKnows(kSecond) && (s_listPool2 = xboxWriteCombined(kFrom, kTo - kFrom, s_listPool))) s_listPool2Phys = g_mem1Phys + kFrom;
+        else if ((s_listPool2 = static_cast<u32*>(MmAllocateContiguousMemoryEx(kTo - kFrom, 0, 0x03FFFFFF, 0x1000, PAGE_READWRITE | PAGE_WRITECOMBINE))))
+            s_listPool2Phys = MmGetPhysicalAddress(s_listPool2);
+        if (!s_listPool2) return;
+        s_secondBytes = kTo - kFrom;
+        texLend(s_listPool2, s_listPool2Phys, s_secondBytes);
+        s_secondPart = kTexturesHaveIt;
+        logf("gfx", "%u KiB more for textures or display lists, at %08X", s_secondBytes >> 10, s_listPool2Phys);
+    }
+    if (s_secondPart == kNoneYet || (!s_listShort && u32(s_frames) - checkedAt < 60)) return;
+    checkedAt = s_frames;
+    u32 live = 0;
+    for (int i = s_listTail; i != s_listHead; i = (i + 1) % kLists)
+        if (s_lists[i].addr && u32(s_frames) - s_lists[i].lastUse < 60) live += s_lists[i].dwords;
+    const u32 gone = texStats().evictions - evictions;
+    evictions += gone;
+    if (s_secondPart == kTexturesHaveIt) {
+        const bool needed = s_listShort && live > s_listCut / 3;
+        s_listShort = false;
+        if (!needed) return;
+        r2gpu_wait(r2gpu_fence());
+        if (!texGiveBack(asked++ > 60)) return;
+        s_listPoolWords = s_listCut + s_secondBytes / 4;
+        s_secondPart = kListsHaveIt;
+    } else {
+        s_listShort = false;
+        if (live > s_listCut / 4 || gone < 100) return;
+        r2gpu_wait(r2gpu_fence());
+        while (s_listTail != s_listHead) dropOldestList();
+        s_listNext = 0, s_listPoolWords = s_listCut;
+        texLend(s_listPool2, s_listPool2Phys, s_secondBytes);
+        s_secondPart = kTexturesHaveIt;
+    }
+    asked = 0;
+    static u32 logs = 0;
+    if (logs++ < 40) logf("gfx", "frame %u: the %s have the second part (%u KiB of lists in use, %u textures evicted)", u32(s_frames), s_secondPart == kListsHaveIt ? "lists" : "textures", live / 256, gone);
 }
 
 bool s_listFresh = false;  // the chip may still hold vertices that lay where new ones do
 
 bool drawList(u32 addr, const u8* p, u32 size) {
     if (s_skipDraws || s_tracing || !s_listPool) return false;
-    listGrow();
     const u8* s = p;
     while (s < p + size && !*s) s++;
     if (s == p + size) return true;
@@ -2585,6 +2622,7 @@ void endFrame() {
     s_doneTop = s_doneBottom = 0;
     s_topCopied = false;
     s_shownTop = s_height, s_shownBottom = 0;
+    sharePools();
     unbind();
     s_dirty |= kDTex | kDScissor;
     s_wantShiftY = s_nextShiftY;

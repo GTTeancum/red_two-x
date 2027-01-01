@@ -41,6 +41,9 @@ namespace {
 constexpr u32 kGranule = 512;
 u8* s_pool = nullptr;
 u32 s_granules = 0;
+// More of it, lent by the display lists while they do not need it (texLend): the granules after s_more, which is never given
+u8* s_pool2 = nullptr;
+u32 s_pool2Phys = 0, s_more = ~0u;
 std::vector<u32> s_bits;  // a bit a granule: taken
 u32 s_next = 0;           // where the last search ended
 u32 s_usedGranules = 0;
@@ -130,17 +133,21 @@ int freeEntry() {
 
 // makes room by dropping the least recently used entries; false: everything is in use
 bool evictOne(bool wait) {
-    int best = -1;
-    u32 bestAge = 0;
+    int best = -1, copy = -1;  // what the game rendered cannot be made again: while it is in use, that goes last of all
+    u32 bestAge = 0, copyAge = 0;
     for (int i = 0; i < kEntries; i++) {
         const Entry& e = s_entries[i];
         if (e.kind == kFree || e.kind == kInPlace || e.lastUse == s_frame) continue;
         // the draw being set up may have asked for up to four, and their palettes, already
         const u32 age = s_tick - e.tick;
         if (age < 10) continue;
-        // (what the game rendered cannot be made again: those go last)
-        const u32 a = e.kind == kCopy ? age / 64 : age;
-        if (best < 0 || a > bestAge) best = i, bestAge = a;
+        if (e.kind == kCopy && s_frame - e.lastUse < 16) {
+            if (copy < 0 || age > copyAge) copy = i, copyAge = age;
+        } else if (const u32 a = e.kind == kCopy ? age / 64 : age; best < 0 || a > bestAge) best = i, bestAge = a;
+    }
+    if (best < 0 && (best = copy) >= 0) {
+        static u32 logs = 0;
+        if (logs++ < 20) logf("tex", "a rendered picture at %08X, %u bytes, has to go", s_entries[best].addr, s_entries[best].count * kGranule);
     }
     if (best < 0) return false;
     if (!idle(s_entries[best])) {
@@ -187,14 +194,14 @@ Entry* allocate(u64 key, u32 bytes, Kind kind) {
     e.kind = kind;
     if (kind == kCopy) s_changes++;
     e.lastUse = s_frame, e.tick = ++s_tick;
-    e.tex.offset = (u32(uintptr_t(s_pool)) & 0x03FFFFFF) + at * kGranule;
+    e.tex.offset = u32(at) > s_more ? s_pool2Phys + (at - s_more - 1) * kGranule : (u32(uintptr_t(s_pool)) & 0x03FFFFFF) + at * kGranule;
     s16& b = s_buckets[bucketOf(key)];
     e.next = b;
     b = s16(slot);
     s_entryCount++;
     return &e;
 }
-u8* memoryOf(const Entry& e) { return s_pool + e.at * kGranule; }
+u8* memoryOf(const Entry& e) { return e.at > s_more ? s_pool2 + (e.at - s_more - 1) * kGranule : s_pool + e.at * kGranule; }
 
 Entry* find(u64 key) {
     for (int i = s_buckets[bucketOf(key)]; i >= 0; i = s_entries[i].next)
@@ -919,6 +926,30 @@ void texFrameEnd(u32 fence) {
     s_frame++;
 }
 void texInvalidate() {}
+
+void texLend(void* memory, u32 phys, u32 bytes) {
+    s_more = s_granules;
+    s_pool2 = static_cast<u8*>(memory), s_pool2Phys = phys;
+    s_granules += 1 + bytes / kGranule;
+    s_bits.resize((s_granules + 31) / 32, 0);
+    s_bits[s_more >> 5] |= 1u << (s_more & 31);
+    s_usedGranules++;
+}
+bool texGiveBack(bool anyway) {
+    if (s_more == ~0u) return true;
+    const auto there = [](const Entry& e) { return e.kind != kFree && e.kind != kInPlace && e.at > s_more; };
+    if (!anyway)
+        for (const Entry& e : s_entries)
+            if (there(e) && e.kind == kCopy && s_frame - e.lastUse < 16) return false;
+    for (int i = 0; i < kEntries; i++)
+        if (there(s_entries[i])) drop(i);
+    s_bits[s_more >> 5] &= ~(1u << (s_more & 31));
+    s_usedGranules--;
+    s_granules = s_more, s_more = ~0u;
+    s_bits.resize((s_granules + 31) / 32);
+    s_next = 1;
+    return true;
+}
 
 const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
     const u32 addr = (image3 & 0x1FFFFF) << 5, fmt = (image0 >> 20) & 15;

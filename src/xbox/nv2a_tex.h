@@ -35,6 +35,10 @@ void texInvalidate();              // BP 0x66: the game says textures in memory 
 // An EFB copy to addr: the linear target to render it into (w x h, bpp 32 or 16), from row on
 const Tex* texCopyTarget(u32 addr, u32 w, u32 h, u32 bpp, bool depth, u32 gxFormat, u32 gxW, u32 gxH, u32& row);
 
+// More memory for them, and back: false if a picture the game rendered is in use there (unless anyway). The GPU must be idle
+void texLend(void* memory, u32 phys, u32 bytes);
+bool texGiveBack(bool anyway);
+
 struct TexStats {
     u32 used, pool, entries, uploads, uploadBytes, evictions, inPlace, inPlaceBytes;
 };
