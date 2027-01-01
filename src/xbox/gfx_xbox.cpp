@@ -2363,6 +2363,7 @@ void sharePools() {  // between two frames
         if (!texGiveBack(asked++ > 60)) return;
         s_listPoolWords = s_listCut + s_secondBytes / 4;
         s_secondPart = kListsHaveIt;
+        for (Restless& w : s_restless) w = {};  // (those there was no room for are asked about again)
     } else {
         s_listShort = false;
         if (live > s_listCut / 4 || gone < 100) return;
