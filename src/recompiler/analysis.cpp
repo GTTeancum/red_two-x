@@ -110,6 +110,10 @@ bool Config::load(const std::string& dir, const std::string& extraDir) {
                         region == "GSWE64" ? "" : (" (or no " + region + " address for it in addrmap.txt)").c_str());
                 return false;
             }
+            if (l[0] == "word" && l.size() == 3) {  // word <addr> <instruction>
+                words[a] = uint32_t(std::stoul(l[2], nullptr, 16));
+                continue;
+            }
             if (l[0] == "hle") hooks[a] = names.count(a) ? names[a] : l[1];
             else if (l[0] == "savectx") saveCtx.insert(a);
             else if (l[0] == "entry") extraEntries.insert(a);

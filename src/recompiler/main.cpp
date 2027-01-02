@@ -65,6 +65,11 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    for (auto& [a, v] : cfg.words)
+        if (!img.setWord(a, v)) {
+            fprintf(stderr, "hooks.txt: no word at %08X\n", a);
+            return 1;
+        }
     for (auto& s : img.sections)
         printf("  %-4s %08X-%08X %s\n", s.name.c_str(), s.addr, s.end(), s.text ? "text" : "data");
     Analysis an(img, cfg);

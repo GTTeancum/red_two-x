@@ -111,4 +111,11 @@ struct Image {
         const uint8_t* p = &file[s->fileOff + (a - s->addr)];
         return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
     }
+    bool setWord(uint32_t a, uint32_t v) {
+        auto* s = find(a);
+        if (!s || a + 4 > s->end()) return false;
+        uint8_t* p = &file[s->fileOff + (a - s->addr)];
+        p[0] = uint8_t(v >> 24), p[1] = uint8_t(v >> 16), p[2] = uint8_t(v >> 8), p[3] = uint8_t(v);
+        return true;
+    }
 };
