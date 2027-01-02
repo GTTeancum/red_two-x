@@ -46,6 +46,15 @@ hle     GXBegin
 hle     GXLoadTexObj
 # (synth_xbox.cpp)
 hle     MidiControl
+# (geometry_xbox.cpp)
+hle     MatrixMultiply
+hle     MatrixPoint
+hle     MatrixTurn
+hle     PlacementMatrix
+hle     VecLength
+hle     VecNormalize
+hle     ModelSphereAt
+hle     RayThroughNode
 # (pose_xbox.cpp)
 hle     PoseCodeRun
 # The title and the scenes of its level (the dancing troopers) are drawn whole instead of twice, an upper and a

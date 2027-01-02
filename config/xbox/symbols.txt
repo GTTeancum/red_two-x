@@ -38,3 +38,11 @@
 7FCC163C HeightGroundDraw        # (camera) the ground of heights (height_xbox.cpp)
 7FC13E18 ModelDetailBits         # (depth, radius) a bit for each kind of part too small to see (mesh_xbox.cpp)
 80023524 MidiControl             # (control, midi, song, value) (synth_xbox.cpp)
+7FC90610 MatrixMultiply          # (out, a, b) (geometry_xbox.cpp)
+7FC8F9F0 MatrixPoint             # (out, m, v)
+7FC8FBEC MatrixTurn
+7FC0A8B4 PlacementMatrix         # (place, m)
+7FC90A9C VecLength
+7FC90D50 VecNormalize            # -> the length it had
+7FC12848 ModelSphereAt           # (place, handle, out)
+7FCACB4C RayThroughNode          # (node, from, way, flags, hit, kinds, number of kinds; length, radius)
