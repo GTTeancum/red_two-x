@@ -41,3 +41,5 @@ hle     ObjBlokeDraw
 hle     BlokePicturesDraw
 hle     GXBegin
 hle     GXLoadTexObj
+# (pose_xbox.cpp)
+hle     PoseCodeRun
