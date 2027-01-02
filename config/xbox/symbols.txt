@@ -46,3 +46,6 @@
 7FC90D50 VecNormalize            # -> the length it had
 7FC12848 ModelSphereAt           # (place, handle, out)
 7FCACB4C RayThroughNode          # (node, from, way, flags, hit, kinds, number of kinds; length, radius)
+7FCAD488 HeightRayCell           # (terrain, ray, way, column, row, side in, side out, hit; part, height out, height in) heightray_xbox.cpp
+7FCB0E40 HeightSphereRayBlock    # (terrain, block, from, way, hit; size of a cell, length, radius)
+7FCB34EC HeightGround            # (height, normal; x, z)

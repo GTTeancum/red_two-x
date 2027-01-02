@@ -3461,7 +3461,7 @@ namespace {
 struct Square {
     u32 image, like, offset, format, until, drops;  // like: size and palette
 };
-Square s_squares[512];
+Square s_squares[1024];
 }  // namespace
 
 bool groundDraw(GroundPiece* piece, u32 count, int matrix) {
@@ -3524,7 +3524,7 @@ bool groundDraw(GroundPiece* piece, u32 count, int matrix) {
                     s_bp[0x94] = image = g.image;
                     if (!(alike && g.offset)) {
                         const u32 like = s_bp[0x88] ^ s_bp[0x98] << 7 ^ levels << 28;
-                        Square& q = s_squares[(image ^ image >> 9) & 511];
+                        Square& q = s_squares[(image ^ image >> 10) & 1023];
                         if (q.image == image && q.like == like && q.drops == g_texDrops && q.until > u32(s_frames)) {
                             g.offset = q.offset, g.format = q.format;
                         } else {
