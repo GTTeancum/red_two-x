@@ -5,6 +5,7 @@
 // thread watches the frames: when none comes for a while it writes down what the program was doing
 // (step), what the GPU was doing and where the game thread stood. Where a log can't tell (the console
 // hangs as a whole), the text goes onto the picture instead.
+#include <algorithm>
 #include <windows.h>
 #include <hal/debug.h>
 #include <nxdk/mount.h>
@@ -153,6 +154,27 @@ extern "C" void r2_onSecond(const Interrupted* f) {
     screenText(row, "");
 }
 
+// Where the processor is, every sixth millisecond: the log gets it twice a minute (tools/xbox_prof.py with the
+// build's map tells the functions)
+constexpr u32 kSamples = 5000;
+extern "C" u32 r2_samples[kSamples], r2_sampleCount, r2_sampleWait;
+u32 r2_samples[kSamples], r2_sampleCount = 0, r2_sampleWait = 6;
+void tellSamples() {
+    if (r2_sampleCount < kSamples) return;
+    for (u32& a : r2_samples) a >>= 7;  // pieces of 128 bytes
+    std::sort(r2_samples, r2_samples + kSamples);
+    char line[200];
+    int n = 0;
+    for (u32 i = 0; i < kSamples;) {
+        u32 k = i;
+        while (k < kSamples && r2_samples[k] == r2_samples[i]) k++;
+        n += snprintf(line + n, sizeof line - size_t(n), k - i > 1 ? " %X*%u" : " %X", unsigned(r2_samples[i]), unsigned(k - i));
+        i = k;
+        if (n > 180 || i == kSamples) logf("prof", "%s", line), n = 0, writeOut(true);
+    }
+    r2_sampleCount = 0;
+}
+
 extern "C" u32 r2_oldClock, r2_clockLeft;
 u32 r2_oldClock = 0, r2_clockLeft = 1000;
 extern "C" void r2_clock();
@@ -161,7 +183,20 @@ __asm__(R"(
     .text
     .p2align 4
 _r2_clock:
-    decl _r2_clockLeft
+    decl _r2_sampleWait
+    jnz 2f
+    movl $6, _r2_sampleWait
+    cmpl $5000, _r2_sampleCount
+    jae 2f
+    pushl %eax
+    pushl %ecx
+    movl 8(%esp), %eax
+    movl _r2_sampleCount, %ecx
+    movl %eax, _r2_samples(,%ecx,4)
+    incl _r2_sampleCount
+    popl %ecx
+    popl %eax
+2:  decl _r2_clockLeft
     jz 1f
     jmp *_r2_oldClock
 1:  movl $1000, _r2_clockLeft
@@ -258,6 +293,7 @@ DWORD __stdcall diagThread(void*) {
         Sleep(500);
         s_beat = s_beat + 1;
         tellErrors();
+        tellSamples();
         static u32 kernelWrites = 0;
         if (kernelWrites != g_kernelWrites && kernelWrites < 20) {
             kernelWrites = g_kernelWrites;
