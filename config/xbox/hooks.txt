@@ -33,3 +33,5 @@ hle     RockNodeTrace
 hle     ThpUnpack512
 hle     ThpUnpack640
 hle     ThpUnpack
+# (buttons_xbox.cpp)
+hle     TextLoaded

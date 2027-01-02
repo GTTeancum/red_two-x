@@ -38,6 +38,7 @@ Settings& get() {
             d.skipLogos = d.skipCutscenes = true;
             char text[16] = {};
             if (fread(text, 1, sizeof text - 1, f) && text[0] >= '0' && text[0] <= '9') xbox::g_testMission = atoi(text);
+            if (text[0] == 'n') d.skipLogos = d.skipCutscenes = false;  // (no: everything from the start)
             fclose(f);
         }
 #endif

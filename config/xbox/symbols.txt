@@ -27,3 +27,4 @@
 7FC141D8 TilesDrawFading
 7FC9CBE4 RockFieldDraw           # (field, camera) the large asteroids (scene_xbox.cpp)
 7FC9D7F0 RockNodeTrace           # (field, from, way, length, out, node, middle, found; radius, half)
+7FD58AC8 TextLoaded              # callback of TextLoad: the game's texts are there (buttons_xbox.cpp)

@@ -22,6 +22,7 @@
 #include <cstring>
 #include <vector>
 
+#include "buttons_xbox.h"
 #include "nv2a_kit.h"
 #include "../runtime/runtime.h"
 
@@ -1021,6 +1022,7 @@ const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
 
     const u8* src = physPtr(addr, bytes);
     if (!src) return nullptr;
+    if (levels == 1) src = buttonsPicture(fmt, w, h, src);
     Conv c;
     u32 color, bpp;
     bool linear = !p2;
