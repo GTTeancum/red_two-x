@@ -95,6 +95,15 @@ void init() {
     logf("audio", "AC97 output: 48000 Hz, codec status %08X", reg32(0x130));
 }
 
+// for good: the console is about to start again
+void stop() {
+    s_shared = nullptr;
+    for (const u32 at : {0x11Bu, 0x17Bu}) {
+        reg8(at) = 0x02;
+        for (int i = 0; i < 20 && (reg8(at) & 2); i++) Sleep(1);
+    }
+}
+
 void push(const u8* data, u32 frames, u32 rate) {
     if (!s_shared) return;
     s_blocks++;

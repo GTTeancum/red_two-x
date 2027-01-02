@@ -11,6 +11,8 @@
 #include <hub.h>
 #include <windows.h>
 #include <xid_driver.h>
+#include <xboxkrnl/xboxkrnl.h>
+#include <nxdk/xbe.h>
 
 #include <algorithm>
 #include <cmath>
@@ -22,6 +24,13 @@
 #include "hw/gx_fifo.h"
 #include "platform_xbox.h"
 #include "runtime.h"
+
+namespace rt {
+extern volatile u64 g_cardWrittenTb;  // hw.cpp
+namespace audio {
+void stop();  // audio_xbox.cpp
+}
+}  // namespace rt
 
 namespace rt::input {
 namespace {
@@ -93,12 +102,41 @@ void onDisconnect(xid_dev_t* dev, int) {
         }
 }
 
+// In-Game Reset: both triggers, Back and Black, on any controller, go back to the dashboard from anywhere (the same buttons
+// and the same way as in Perfect-Dark-X: softmods watch for them in Microsoft's controller library, which is not in here).
+// This runs in the controllers' own thread, so it works when the game itself is stuck.
+volatile bool s_resetTest = false;  // (test builds: RESET in input.txt)
+bool resetAsked() {
+    for (const Slot& s : s_slots)
+        if (s.dev && s.fresh && s.raw[10] >= 0x80 && s.raw[11] >= 0x80 && (s.raw[2] & 0x20) && s.raw[8] > 0x20) return true;
+    return s_resetTest;
+}
+void toDashboard() {
+    logf("input", "In-Game Reset: back to the dashboard");
+    // a save that is being written gets its time
+    for (int i = 0; i < 150 && g_cardWrittenTb && tbNow() - g_cardWrittenTb < kTbClock / 2; i++) Sleep(20);
+    for (Slot& s : s_slots)
+        if (xid_dev_t* dev = s.dev; dev && s.rumbleSet) usbh_xid_rumble(dev, 0, 0);
+    audio::stop();
+    xbox::logFlush();
+    constexpr u32 kPage = 0x1000;
+    if (!LaunchDataPage) LaunchDataPage = static_cast<PLAUNCH_DATA_PAGE>(MmAllocateContiguousMemory(kPage));
+    if (!LaunchDataPage) HalReturnToFirmware(HalRebootRoutine);
+    MmPersistContiguousMemory(LaunchDataPage, kPage, TRUE);
+    memset(LaunchDataPage, 0, kPage);
+    LaunchDataPage->Header.dwLaunchDataType = LDT_LAUNCH_DASHBOARD;
+    LaunchDataPage->Header.dwTitleId = CURRENT_XBE_HEADER->CertificateHeader->TitleID;
+    asm volatile("sfence; wbinvd" ::: "memory");  // (the page has to be in memory, not in the cache, when the console starts again)
+    HalReturnToFirmware(HalQuickRebootRoutine);
+}
+
 DWORD __stdcall usbThread(void*) {
     usbh_core_init();
     usbh_xid_init();
     usbh_install_xid_conn_callback(onConnect, onDisconnect);
     for (;;) {
         usbh_pooling_hubs();
+        if (resetAsked()) toDashboard();
         for (Slot& s : s_slots) {
             const u32 want = s.rumbleWant;
             xid_dev_t* dev = s.dev;
@@ -153,6 +191,7 @@ void loadScript() {
         if (name[0] == 'W' && name.size() > 10) {
             s_pokes.push_back({start, frames, u32(strtoul(name.c_str() + 1, nullptr, 16)), u32(strtoul(name.c_str() + 10, nullptr, 16))});
         }
+        if (name == "RESET") s_pokes.push_back({start, 1, 1, 0});
         if (name == "T") s_pokes.push_back({start, 1, 0, 0});
         for (auto& n : names)
             if (name == n.name) s_script.push_back({start, frames, n.bit});
@@ -165,7 +204,8 @@ void applyScript(PadState& p) {
     s_tick++;
     for (const Poke& e : s_pokes)
         if (s_tick >= e.start && s_tick < e.start + e.frames) {
-            if (e.addr) wr32(e.addr, e.value);
+            if (e.addr == 1) s_resetTest = true;
+            else if (e.addr) wr32(e.addr, e.value);
             else xbox::g_traceFrame = true;
         }
     u32 down = 0;

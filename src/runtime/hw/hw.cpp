@@ -601,6 +601,11 @@ void cardMarkDirty(MemCard& m, u32 lo, u32 hi) {
 // Changes reach the image file once a frame (cardFlushAll from the retrace) through a handle
 // kept open: opening the file for every 128-byte page program cost several milliseconds each
 // on Windows (file-open scanning), so saving stalled the game for seconds.
+#ifdef R2_XBOX
+}  // namespace
+volatile u64 g_cardWrittenTb = 0;  // when something was last saved (input_xbox.cpp: the In-Game Reset waits for it)
+namespace {
+#endif
 void cardFlush(MemCard& m) {
     if (m.dirtyLo >= m.dirtyHi || m.path.empty() || m.detached) return;
     if (!m.file) m.file = fopen(m.path.c_str(), "r+b");
@@ -609,6 +614,9 @@ void cardFlush(MemCard& m) {
                          fwrite(m.data.data() + m.dirtyLo, 1, m.dirtyHi - m.dirtyLo, m.file) == m.dirtyHi - m.dirtyLo &&
                          fflush(m.file) == 0;
     savesync::cardWriteEnd();
+#ifdef R2_XBOX
+    g_cardWrittenTb = tbNow();
+#endif
     if (written) {
         m.dirtyLo = ~0u;
         m.dirtyHi = 0;
