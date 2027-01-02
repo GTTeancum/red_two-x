@@ -181,7 +181,7 @@ void hle_DecorationTreeDraw(Ctx& c) {
         for (int r = 0; r < 3; r++)
             for (int a = 0; a < 3; a++) view.m[r][a] = w[r][0] * axes[a][0] + w[r][1] * axes[a][1] + w[r][2] * axes[a][2];
         view.m[0][3] = px, view.m[1][3] = py, view.m[2][3] = depth;
-        const float step = i >= fixed ? 200.f : 600.f;  // what each level of detail is for
+        const float step = (i >= fixed ? 200.f : 600.f) * gfx::detail();  // what each level of detail is for
         const s32 levels = get8(models + 0x18 * model + 0x14), level = std::clamp(s32(depth * (-1.f / step)), 0, levels - 1);
         const float edge = float(level) * -step;
         const float gone = level && depth > edge - 50.f ? (depth - (edge - 50.f)) / 50.f : 0.f;  // how much of this level the one before has taken over

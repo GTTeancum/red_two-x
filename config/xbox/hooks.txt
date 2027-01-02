@@ -29,6 +29,8 @@ hle     QuadNodeHit
 hle     LightsChoose
 hle     RockFieldDraw
 hle     TerrainPrepare
+hle     HeightGroundDraw
+hle     ModelDetailBits
 hle     RockNodeTrace
 # (thp_xbox.cpp)
 hle     ThpUnpack512
@@ -42,6 +44,8 @@ hle     ObjBlokeDraw
 hle     BlokePicturesDraw
 hle     GXBegin
 hle     GXLoadTexObj
+# (synth_xbox.cpp)
+hle     MidiControl
 # (pose_xbox.cpp)
 hle     PoseCodeRun
 # The title and the scenes of its level (the dancing troopers) are drawn whole instead of twice, an upper and a

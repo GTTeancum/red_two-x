@@ -341,7 +341,7 @@ void hle_ModelBodyDraw(Ctx& c) {
         }
         return part;
     };
-    const float offset = getf(body + 0x154);
+    const float offset = getf(body + 0x154), farther = 1.f / (gfx::detail() * gfx::detail());  // (to what chooses the meshes)
     u32 lateItems = 0, numLate = 0;
     bool faded = false, queued = false;
     for (; batch; batch = get32(batch)) {
@@ -369,7 +369,7 @@ void hle_ModelBodyDraw(Ctx& c) {
                         } else {
                             const simd::Mtx& m = placed(get16(range + 2)).place;
                             const float x = moved(m, range + 4, 0), y = moved(m, range + 4, 1), z = moved(m, range + 4, 2);
-                            square = std::clamp(offset * std::fabs(offset) + (x * x + y * y + z * z), 0.f, 1e37f);
+                            square = std::clamp(offset * std::fabs(offset) + farther * (x * x + y * y + z * z), 0.f, 1e37f);
                         }
                         const u32 nearest = get8(mesh + 7), farthest = get8(mesh + 8), distances = get32(range + 0x10);
                         const float from = nearest ? getf(distances + 4 * (nearest - 1)) : 0.f, to = farthest != 0xFF ? getf(distances + 4 * (farthest - 1)) : 1e15f;
@@ -419,6 +419,12 @@ void hle_ModelBodyDraw(Ctx& c) {
         meshesDraw(c, late.items, late.count, look);
     }
     if (faded && alpha == 255) call(c, 0x7FD34414, state, 0), call(c, 0x7FD33D10, state, 3);
+}
+
+// ModelDetailBits (depth, radius): what of a material is too far to see
+void hle_ModelDetailBits(Ctx& c) {
+    putArg(c, 1, c.f[1] / double(gfx::detail()));
+    ORIG(ModelDetailBits)(c);
 }
 
 // fn_7FD276CC (model, place, second, flags, detail): decomp/src/Engine/StaticModel.cpp

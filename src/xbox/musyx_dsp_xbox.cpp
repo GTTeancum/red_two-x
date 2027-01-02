@@ -40,6 +40,7 @@ alignas(16) s16 s_poly[128][4];
 // What the voices of a list add up to, by bus, in halves; into the buses above when all are through
 alignas(16) s16 s_sum[9][kN];
 u16 s_mixes[9];  // each has lost half of the last place on average
+bool s_silent[9];  // (wake)
 u64 s_lists = 0, s_voices = 0;
 
 u8* mem(u32 a, u32 len) { return physPtr(a & 0x01FFFFFF, len); }
@@ -369,6 +370,7 @@ u16 envelope(s16* smp, s32 vol, s32 change, int n) {
     return u16(to);
 }
 
+void wake(u32 first, u32 n);
 void processVoice(u32 pbAddr) {
     u8* const p = mem(pbAddr, PB_WORDS * 2);
     if (!p) return;
@@ -429,7 +431,7 @@ void processVoice(u32 pbAddr) {
             if (!enabled[b] || !(mv || md)) continue;
             const s32 to = mv + md * n;
             if (mv < 0x8000 && to >= 0 && to < 0x8000) w[bus[b].vol] = mixHalf(s_sum[b] + sf * kSub, smp, mv, md, n), s_mixes[b] += sf == 0;
-            else w[bus[b].vol] = mix(bus[b].dst + sf * kSub, smp, mv, md, n);
+            else wake(b, 1), w[bus[b].vol] = mix(bus[b].dst + sf * kSub, smp, mv, md, n);
         }
     }
     // what each bus last received from this voice (the CPU fades it out when it stops)
@@ -456,6 +458,19 @@ void addLRS(u32 addr, s32 (*dst)[kN]) {
     }
 }
 
+// The buses, and whether one is silent so far: then there is nothing yet where it lies
+s32* const s_bus[9] = {s_main[L], s_main[R], s_main[S], s_auxA[L], s_auxA[R], s_auxA[S], s_auxB[L], s_auxB[R], s_auxB[S]};
+void wake(u32 first, u32 n) {
+    for (u32 b = first; b < first + n; b++)
+        if (s_silent[b]) s_silent[b] = false, memset(s_bus[b], 0, 4 * kN);
+}
+void uploadBuses(u32 addr, u32 first, u32 n) {
+    for (u32 b = first; b < first + n; b++, addr += 4 * kN) {
+        if (!s_silent[b]) upload(addr, s_bus[b], kN);
+        else if (u8* p = mem(addr, 4 * kN)) memset(p, 0, 4 * kN);
+    }
+}
+
 void runList(u32 addr) {
     s_lists++;
     for (int guard = 0; guard < 100000; guard++) {
@@ -467,13 +482,12 @@ void runList(u32 addr) {
         switch (cmd) {
         case 0: {  // SETUP: the studio's buses start from its depop ramps
             const u8* spb = mem(arg32(0), 0x36);
-            s32* const dst[9] = {s_main[L], s_main[R], s_main[S], s_auxA[L], s_auxA[R], s_auxA[S], s_auxB[L], s_auxB[R], s_auxB[S]};
             for (int b = 0; b < 9; b++) {
                 s32 start = spb ? s32(be32(spb + b * 6)) : 0;
                 const s32 delta = spb ? s16(be16(spb + b * 6 + 4)) : 0;
-                if (!start && !delta) memset(dst[b], 0, 4 * kN);
-                else
-                    for (int i = 0; i < kN; i++, start += delta) dst[b][i] = start;
+                s_silent[b] = !start && !delta;
+                if (!s_silent[b])
+                    for (int i = 0; i < kN; i++, start += delta) s_bus[b][i] = start;
             }
             addr += 2 * 3;
             break;
@@ -481,6 +495,7 @@ void runList(u32 addr) {
         case 1: {  // DL_AND_VOL_MIX: another studio's output into main / aux A / aux B
             const u8* src = mem(arg32(0), 3 * kN * 4);
             s32* const dst[3] = {s_main[0], s_auxA[0], s_auxB[0]};
+            wake(0, 9);
             for (int k = 0; k < 3 && src; k++) {
                 const s32 vol = arg(2 + k);
                 if (vol == 0x8000)
@@ -508,10 +523,17 @@ void runList(u32 addr) {
                 pb = next;
             }
             __asm__ volatile("emms");
-            s32* const dst[9] = {s_main[L], s_main[R], s_main[S], s_auxA[L], s_auxA[R], s_auxA[S], s_auxB[L], s_auxB[R], s_auxB[S]};
-            for (int b = 0; b < 9; b++)
-                if (s_mixes[b])
-                    for (int i = 0; i < kN; i++) dst[b][i] += 2 * s_sum[b][i] + s_mixes[b];
+            for (int b = 0; b < 9; b++) {
+                if (!s_mixes[b]) continue;
+                s32* const to = s_bus[b];
+                const s16* const from = s_sum[b];
+                const s32 more = s_mixes[b];
+                if (s_silent[b])
+                    for (int i = 0; i < kN; i++) to[i] = 2 * from[i] + more;
+                else
+                    for (int i = 0; i < kN; i++) to[i] += 2 * from[i] + more;
+                s_silent[b] = false;
+            }
             break;
         }
         case 3:  // PROCESS without PB_ADDR: nothing to do
@@ -519,13 +541,15 @@ void runList(u32 addr) {
             break;
         case 4:  // MIX_AUXA: aux A out to the CPU's effect, its processed return into main
         case 5:  // MIX_AUXB
-            upload(arg32(0), cmd == 4 ? s_auxA[0] : s_auxB[0], 3 * kN);
+            uploadBuses(arg32(0), cmd == 4 ? 3 : 6, 3);
+            wake(0, 3);
             addLRS(arg32(2), s_main);
             addr += 2 * 5;
             break;
         case 16:  // MIX_AUXB_LR (DPL2 studios): the rear, aux B L/R, goes up, and what went up the
                   // list before comes back encoded into main L/R (rear right inverted)
-            upload(arg32(0), s_auxB[0], 2 * kN);
+            uploadBuses(arg32(0), 6, 2);
+            wake(0, 2);
             if (const u8* q = mem(arg32(2), 2 * kN * 4))
                 for (int i = 0; i < kN; i++) {
                     s_main[L][i] += s32(be32(q + 4 * i));
@@ -534,7 +558,7 @@ void runList(u32 addr) {
             addr += 2 * 5;
             break;
         case 6:  // UPLOAD_LRS: the studio's main buses to main memory
-            upload(arg32(0), s_main[0], 3 * kN);
+            uploadBuses(arg32(0), 0, 3);
             addr += 2 * 3;
             break;
         case 17: {  // SET_OPPOSITE_LR: the final mix starts with the last surround folded in

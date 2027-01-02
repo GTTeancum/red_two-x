@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "ground_xbox.h"
+#include "mesh_xbox.h"
 #include "hw/gx_fifo.h"
 #include "gen.h"
 #include "runtime.h"
@@ -466,6 +467,31 @@ void hle_HeightShades(Ctx& c) {
         rows--;
         one = two, two = three, three += rows == 0 ? wrap : on;
     }
+}
+
+// HeightGroundDraw (camera): how far each level of detail but the last goes, by gfx::detail(), as HeightTerrainLevels
+// works it out. (The squares of corners kept around the camera are made for the full way.)
+void hle_HeightGroundDraw(Ctx& c) {
+    if (const s32 count = s32(state(0)); count > 0) {
+        static float s_of = 1.f, s_end = 0.f;
+        const float k = gfx::detail();
+        const u32 ends = kTerrains + 0x38, starts = kTerrains + 0x4C, scales = kTerrains + 0x5C, reach = kTerrains + 0x28, terrain = state(4);
+        const auto f = [](u32 at) { return bflt(rd32(at)); };
+        if (const float end = f(ends + 4); k != s_of ? true : k != 1.f && end != s_end) {
+            s_of = k;
+            const float cell = 16.f / f(terrain + 0x24), half = float(rd16(terrain + 0x44)) * f(terrain + 0x24) * .70710678f;
+            const s32 last = s32(state(0x18));
+            for (s32 i = 0; i < last; i++) {
+                const float from = i ? f(reach + 4 * i - 4) * k + half : 0.f, start = i ? cell * (half + from) : 0.f, to = cell * f(reach + 4 * i) * k;
+                if (i) wr32(ends + 4 * i, fbits(from * from * cell * cell));
+                wr32(starts + 4 * i, fbits(start * start)), wr32(scales + 4 * i, fbits(1.f / (to * to - start * start)));
+            }
+            const float from = cell * (f(reach + 4 * last - 4) * k + half);
+            wr32(ends + 4 * last, fbits(from * from));
+            s_end = f(ends + 4);
+        }
+    }
+    ORIG(HeightGroundDraw)(c);
 }
 
 void hle_HeightTerrainSetup(Ctx& c) {

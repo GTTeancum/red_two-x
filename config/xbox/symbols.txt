@@ -35,3 +35,6 @@
 80035284 GXLoadTexObj
 8000A3D4 PoseCodeRun             # (code, size, PoseArguments; seconds, frames, frames a second) (pose_xbox.cpp)
 7FCBBDBC TerrainPrepare          # the frame's matrices and distances of the tiles (scene_xbox.cpp)
+7FCC163C HeightGroundDraw        # (camera) the ground of heights (height_xbox.cpp)
+7FC13E18 ModelDetailBits         # (depth, radius) a bit for each kind of part too small to see (mesh_xbox.cpp)
+80023524 MidiControl             # (control, midi, song, value) (synth_xbox.cpp)
