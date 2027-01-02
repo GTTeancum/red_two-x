@@ -3126,6 +3126,10 @@ void meshNormals(u32 row, const float* from, float scale) {
         s_nrmDirty |= 1u << (row + r), s_dirty |= kDMtx;
     }
 }
+void konst(u32 number, u32 rgba) {
+    bp(0xE0000000 | number << 25 | 0x800000 | (rgba & 255) << 12 | rgba >> 24);
+    bp(0xE1000000 | number << 25 | 0x800000 | (rgba >> 16 & 255) << 12 | (rgba >> 8 & 255));
+}
 // A list with the state of the draw before but for its place (a field's rocks, the ground's tiles, a fleet's
 // hulls). False: it is not that simple
 static bool drawAgain(u32 addr, u32 size) {

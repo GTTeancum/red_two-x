@@ -483,6 +483,69 @@ void hle_StaticModelBodyDraw(Ctx& c) {
     }
 }
 
+// That for many places of one model, with kNow and no detail left out (flags 0x20080 of StaticModelDraw), both of its parts
+void staticModelsDraw(Ctx& c, u32 model, const StaticPlace* const* places, u32 count) {
+    constexpr u32 kColorsNow = 0x7FE05E50;  // gTevColors: what the game believes the chip has
+    if (!count || !get32(model + 8)) return;
+    const u32 geometry = get32(get32(model + 8)), gx = get32(c.r[13] - 21056);
+    if (!get16(geometry + 0x26)) return;
+    const Frame frame(c);
+    call(c, 0x7FD34A78);
+    {
+        const u32 sphere = get32(geometry + 0x10), center = frame.room();
+        const simd::Mtx& place = places[0]->place;
+        const float x = getf(sphere), y = getf(sphere + 4), z = getf(sphere + 8);
+        for (int i = 0; i < 3; i++) putf(center + 4 * i, place.m[i][0] * x + place.m[i][1] * y + place.m[i][2] * z + place.m[i][3]);
+        putArg(c, 1, getf(sphere + 12));
+        call(c, 0x7FD2F26C, center);
+    }
+    const u32 color = frame.room() + 16, materials = get32(model) + 8;
+    u32 last = 0;
+    for (const u32 part : {4u, 8u})  // solid, see-through
+        for (u32 batch = get32(geometry + part); batch; batch = get32(batch)) {
+            call(c, 0x7FD28640, kDraw, batch);  // MeshSetFormats
+            for (u32 piece = get32(batch + 4); piece; piece = get32(piece))
+                for (u32 ref = get32(piece + 8); ref; ref = get32(ref)) {
+                    const u32 mesh = get32(ref + 4), f = get16(mesh + 4), list = get32(mesh + 0x24), size = get32(mesh + 0x28);
+                    descriptors(c, f);
+                    put32(color, last = places[0]->color);
+                    putArg(c, 1, 0.);
+                    call(c, 0x7FD34F94, materials + 0x110 * get16(piece + 4), color, f & kColors ? 1 : 0, 0, 0, 0);
+                    const float scale = float(c.f[1]);
+                    if (get32(gx + 0x80) & 0x3F) call(c, 0x8003785C, 0);  // which matrix
+                    const bool direct = settle(gx, c);
+                    gfx::MeshArrays arrays{};
+                    arraysOf(arrays, mesh);
+                    direct ? gfx::meshArrays(arrays) : sendArrays(arrays);
+                    for (u32 i = 0; i < count; i++) {
+                        const StaticPlace& p = *places[i];
+                        if (i + 1 < count) simd::ahead(places[i + 1]), simd::ahead(&places[i + 1]->color);
+                        if (p.color != last) {
+                            last = p.color;
+                            if (direct) {
+                                gfx::konst(0, last);
+                            } else {
+                                gp8(0x61), gp32(0xE0800000 | (last & 255) << 12 | last >> 24);
+                                gp8(0x61), gp32(0xE1800000 | (last >> 16 & 255) << 12 | (last >> 8 & 255));
+                            }
+                        }
+                        const auto& m = p.place.m;
+                        const float unit = scale * simd::rootEstimate(m[0][0] * m[0][0] + m[1][0] * m[1][0] + m[2][0] * m[2][0]);
+                        alignas(16) const float turn[12] = {m[0][0], m[0][1], m[0][2], 0.f, m[1][0], m[1][1], m[1][2], 0.f, m[2][0], m[2][1], m[2][2], 0.f};
+                        const float normals[9] = {m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2]};
+                        if (direct) {
+                            gfx::meshRows(0, m[0], 12), gfx::meshRows(120, turn, 12), gfx::meshNormals(0, normals, unit);
+                            gfx::meshList(list, size);
+                        } else {
+                            sendRows(0, m[0]), sendRows(120, turn), sendNormals(normals, 0, unit);
+                            gp8(0x40), gp32(list), gp32(size);
+                        }
+                    }
+                    put32(kColorsNow, last);
+                }
+        }
+}
+
 // TilesDraw, TilesDrawFading (detail): decomp/src/Engine/TileQueue.cpp. The ground of the Death Stars, some seven
 // hundred tiles a frame, by material; from one to the next mostly only the place differs.
 static void tilesDraw(Ctx& c, u32 lists, bool fading) {

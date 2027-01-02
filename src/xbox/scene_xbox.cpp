@@ -76,54 +76,130 @@ void hle_DecorationTreeHit(Ctx& c) {
     ray.node(c.r[10], getf(center), getf(center + 8), float(c.f[2]));
 }
 
-// DecorationTreeDraw (tree, camera): those that lie outside the picture are nearly all. The others in the game's own
-// function, as many at a time as follow each other
+// DecorationTreeDraw (tree, camera): hundreds in sight, of a few models. The solid ones of a model go together, the
+// see-through ones by how far away they are; what a lamp or a shot lights goes the long way.
+namespace {
+constexpr u32 kTrees = 512;
+StaticPlace s_trees[kTrees];
+u32 s_treeKeys[kTrees];  // see-through, nearness of the level, model, its level, tinted; the tree
+u32 s_treeCount = 0;
+
+struct Lamp {
+    float x, y, z, reach;
+};
+u32 lampsIn(Lamp* lamps, u32 most) {  // those of LightsChoose that have a place
+    const s32 count = s32(get32(0x800961D0));
+    const u32 sets = get32(0x8009619C);
+    u32 n = 0;
+    for (s32 i = 0; i < count; i++) {
+        const u32 light = 0x7FE06004 + 0x50 * get8(0x7FE0B004 + i), kind = get32(light);
+        if (!(get32(light + 8) & sets) || (kind != 2 && kind != 3) || n >= most) continue;
+        lamps[n++] = {getf(light + 0x1C), getf(light + 0x20), getf(light + 0x24), 3.5f * getf(light + 0x40)};
+    }
+    return n;
+}
+
+void treesDraw(Ctx& c, u32 models) {
+    std::sort(s_treeKeys, s_treeKeys + s_treeCount);
+    Lamp lamps[64];
+    const u32 numLamps = lampsIn(lamps, 64);
+    const StaticPlace* now[kTrees];
+    for (u32 i = 0; i < s_treeCount;) {
+        const u32 kind = s_treeKeys[i] >> 9, model = get32(models + 0x18 * (kind >> 3 & 255) + 4 * (kind >> 1 & 3));
+        u32 n = 0;
+        const u32 sphere = get32(model + 8) ? get32(get32(get32(model + 8)) + 0x10) : 0;
+        const float sx = sphere ? getf(sphere) : 0.f, sy = sphere ? getf(sphere + 4) : 0.f, sz = sphere ? getf(sphere + 8) : 0.f, sr = sphere ? getf(sphere + 12) : 0.f;
+        for (; i < s_treeCount && s_treeKeys[i] >> 9 == kind; i++) {
+            const StaticPlace& p = s_trees[s_treeKeys[i] & 511];
+            const auto& m = p.place.m;
+            bool lit = false;
+            if (numLamps) {
+                float at[3];
+                for (int k = 0; k < 3; k++) at[k] = m[k][0] * sx + m[k][1] * sy + m[k][2] * sz + m[k][3];
+                for (u32 k = 0; k < numLamps && !lit; k++) {
+                    const float dx = at[0] - lamps[k].x, dy = at[1] - lamps[k].y, dz = at[2] - lamps[k].z, reach = sr + lamps[k].reach;
+                    lit = dx * dx + dy * dy + dz * dz < reach * reach;
+                }
+            }
+            if (!lit) {
+                now[n++] = &p;
+                continue;
+            }
+            const Frame frame(c, 0x40);
+            const u32 view = frame.room();
+            for (int k = 0; k < 12; k++) putf(view + 4 * k, m[k / 4][k % 4]);
+            put32(model + 0x0C, p.color);
+            for (u32 pass = 0; pass < 2; pass++) call(c, 0x7FC12164, model, view, pass, 0x20080);
+        }
+        staticModelsDraw(c, model, now, n);
+    }
+    s_treeCount = 0;
+}
+}  // namespace
+
 void hle_DecorationTreeDraw(Ctx& c) {
     const u32 tree = c.r[3], camera = c.r[4];
     if (get16(tree + 0x26)) call(c, 0x7FCA46CC, tree, camera + 0x24);  // DecorationTreeFollow
     const float tanX = getf(0x7FDF8088 + 8), tanY = getf(0x7FDF8088 + 12);
-    float m[3][4];
-    for (int i = 0; i < 12; i++) m[i / 4][i % 4] = getf(camera + 0x74 + 4 * i);
+    const float solid = get32(0x7FDE822C) == 6 ? 230.f : 200.f;  // (Kothlis)
+    float w[3][4];
+    for (int i = 0; i < 12; i++) w[i / 4][i % 4] = getf(camera + 0x74 + 4 * i);
     const s32 count = gets16(tree + 0x20), fixed = gets16(tree + 0x22);
     const u32 items = get32(tree + 0x18), models = get32(tree + 0x1C);
     float radii[256];
     const u32 numModels = std::min(get8(tree + 0x30), 255u);
     for (u32 i = 0; i < numModels; i++) radii[i] = getf(models + 0x18 * i + 0x10);
-    const Frame frame(c, 0x40);
-    const u32 part = frame.room();  // a tree of some of them
-    for (u32 i = 0; i < 0x40; i += 4) put32(part + i, get32(tree + i));
-    put32(part + 0x24, 0);  // (without the square around the camera: that has moved)
-    s32 first = -1;
-    const auto draw = [&](s32 end) {
-        if (first < 0) return;
-        for (; first < end;) {
-            const s32 stop = first < fixed && end > fixed ? fixed : end;
-            put32(part + 0x18, items + 0x1C * first);
-            put32(part + 0x20, u32(stop - first) << 16 | (first < fixed ? 0x7FFF : 0));
-            c.r[3] = part, c.r[4] = camera;
-            ORIG(DecorationTreeDraw)(c);
-            first = stop;
-        }
-        first = -1;
-    };
     for (s32 i = 0; i < count; i++) {
         const u32 item = items + 0x1C * i;
         simd::near(at(item + 128));
-        const bool seen = [&] {
-            if (!get8(item + 0x17)) return false;
-            const float x = getf(item), y = getf(item + 4), z = getf(item + 8);
-            const float depth = m[2][0] * x + m[2][1] * y + m[2][2] * z + m[2][3];
-            // (a little more than the game takes: it looks again)
-            const float radius = 1.001f * 0.0078125f * float(get8(item + 0x15)) * radii[get8(item + 0x16)] + .01f;
-            if (depth >= radius || depth < (get8(item + 0x18) & 1 ? -1000.f : -4000.f) - radius) return false;
-            const float side = std::fabs(m[0][0] * x + m[0][1] * y + m[0][2] * z + m[0][3]) - radius, far = std::fabs(depth);
-            if (side > 1.001f * tanX * far) return false;
-            return std::fabs(m[1][0] * x + m[1][1] * y + m[1][2] * z + m[1][3]) - radius <= 1.001f * tanY * far;
-        }();
-        if (!seen) draw(i);
-        else if (first < 0) first = i;
+        if (!get8(item + 0x17)) continue;
+        const float x = getf(item), y = getf(item + 4), z = getf(item + 8);
+        const float depth = w[2][0] * x + w[2][1] * y + w[2][2] * z + w[2][3];
+        const bool around = get8(item + 0x18) & 1;  // one of those around the camera
+        const u32 model = get8(item + 0x16);
+        const float last = around ? -1000.f : -4000.f, scale = 0.0078125f * float(get8(item + 0x15)), radius = scale * radii[model];
+        if (depth >= radius || depth <= last) continue;
+        const float px = w[0][0] * x + w[0][1] * y + w[0][2] * z + w[0][3], far = std::fabs(depth);
+        if (std::fabs(px) - radius > tanX * far) continue;
+        const float py = w[1][0] * x + w[1][1] * y + w[1][2] * z + w[1][3];
+        if (std::fabs(py) - radius > tanY * far) continue;
+        u32 alpha = 255;
+        float high = scale;
+        if (around) {  // they grow as they come closer
+            const float near = (depth - last) / -last;
+            alpha = u32(solid * near) & 255;
+            high *= std::min(2.5f * near, 1.f);
+        } else if (depth <= 600.f + last) {
+            alpha = u32(255.f * (depth - last) / 600.f) & 255;
+        }
+        const float wide = 0.007874016f * scale;
+        high *= 0.007874016f;
+        alignas(16) simd::Mtx view;
+        float axes[3][3];
+        for (int a = 0; a < 3; a++)
+            for (int k = 0; k < 3; k++) axes[a][k] = (a == 1 ? high : wide) * float(s8(get8(item + 0x0C + 3 * a + k)));
+        for (int r = 0; r < 3; r++)
+            for (int a = 0; a < 3; a++) view.m[r][a] = w[r][0] * axes[a][0] + w[r][1] * axes[a][1] + w[r][2] * axes[a][2];
+        view.m[0][3] = px, view.m[1][3] = py, view.m[2][3] = depth;
+        const float step = i >= fixed ? 200.f : 600.f;  // what each level of detail is for
+        const s32 levels = get8(models + 0x18 * model + 0x14), level = std::clamp(s32(depth * (-1.f / step)), 0, levels - 1);
+        const float edge = float(level) * -step;
+        const float gone = level && depth > edge - 50.f ? (depth - (edge - 50.f)) / 50.f : 0.f;  // how much of this level the one before has taken over
+        const float older = level && depth > edge - 100.f ? std::min((depth - (edge - 100.f)) / 50.f, 1.f) : 0.f;
+        const u32 rgb = get32(item + 0x18) << 8;
+        const auto draw = [&](s32 of, float part) {
+            const u32 a = u32(float(alpha) * part) & 255;
+            if (!a) return;
+            if (s_treeCount == kTrees) treesDraw(c, models);
+            StaticPlace& p = s_trees[s_treeCount];
+            p.place = view, p.color = rgb | a;
+            s_treeKeys[s_treeCount] = (a < 255) << 23 | (a < 255 ? 3 - of : 0) << 21 | model << 12 | u32(of) << 10 | (rgb != 0xFFFFFF00) << 9 | s_treeCount;
+            s_treeCount++;
+        };
+        draw(level, 1.f - gone);
+        if (older != 0.f) draw(level - 1, older);
     }
-    draw(count);
+    treesDraw(c, models);
 }
 
 // --- the large asteroids (decomp/src/Game/RocksDraw.cpp) ----------------------------------------------
