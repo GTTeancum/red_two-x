@@ -2586,6 +2586,21 @@ struct {
     u32 work = 0, wait = 0, rest = 0, worst = 0, frames = 0, gpu = 0, gpuWorst = 0;  // us, since the last report
     u32 length[7] = {};  // frames by how many retraces long they were
 } s_time;
+// How far the finer models of the ground reach, as a part of what the game asks for: a little less than all of it while
+// frames take longer than 1/30 of a second, and all of it again once they do not
+float s_detail = 1.f;
+void chooseDetail(u32 work) {
+    constexpr float kLeast = .7f;
+#ifdef R2_DETAIL
+    s_detail = R2_DETAIL;
+    return;
+#endif
+    static float s_mean = 0.f;  // of the last frames, ms
+    s_mean += (std::min(float(work) * .001f, 60.f) - s_mean) * .1f;
+    if (s_mean > 32.f) s_detail = std::max(kLeast, s_detail - .01f);
+    else if (s_mean < 29.f) s_detail = std::min(1.f, s_detail + .004f);
+}
+
 void timeFrame() {
     const u64 now = tbNow();
     const u32 all = u32((now - s_time.last) * 10 / 405), rest = u32((g_idleTb - s_time.idle) * 10 / 405), wait = u32(r2gpu_waitTsc * 3 / 2200);
@@ -2598,6 +2613,7 @@ void timeFrame() {
     s_time.gpu += gpu, s_time.gpuWorst = std::max(s_time.gpuWorst, gpu);
     s_time.length[std::min(6u, (all + 8000) / 16683)]++;
     s_time.frames++;
+    chooseDetail(work);
 }
 
 void endFrame() {
@@ -3169,6 +3185,7 @@ void groundRoom(u32 guest, u32 vertices) {
     logf("gfx", "the ground: room for %u vertices, twice", vertices);
 }
 
+float detail() { return s_detail; }
 bool groundReady() { return s_ground.mapped; }
 
 GroundVertex* groundStart(u32 guest) {

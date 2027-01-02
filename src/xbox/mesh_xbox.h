@@ -12,4 +12,7 @@ void meshRows(u32 at, const float* from, u32 n);              // whole rows to w
 void meshNormals(u32 row, const float* from, float scale);    // nine numbers
 void meshList(u32 addr, u32 size);                        // a display list
 
+// How far the finer models of the ground reach, as a part of what the game asks for (gfx_xbox.cpp chooseDetail)
+float detail();
+
 }  // namespace rt::gfx

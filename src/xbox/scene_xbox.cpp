@@ -6,6 +6,7 @@
 
 #include "gen.h"
 #include "guest_xbox.h"
+#include "mesh_xbox.h"
 #include "simd_xbox.h"
 
 namespace rt {
@@ -327,6 +328,26 @@ void hle_LightsChoose(Ctx& c) {
     }
     put32(0x800961A8, lights), put32(0x800961AC, points);
     call(c, 0x7FD2A4A0);
+}
+
+// --- the Death Stars' ground (decomp/src/Engine/TileTerrain.cpp) --------------------------------------
+// TerrainPrepare (camera, patch, light, place, normal, near squared, scale): where tiles become squares and towers
+// take simpler models, by gfx::detail()
+void hle_TerrainPrepare(Ctx& c) {
+    const u32 nearAt = c.r[8], scaleAt = c.r[9];
+    ORIG(TerrainPrepare)(c);
+    const float k = gfx::detail(), square = k * k;
+    if (square != 1.f) putf(nearAt, getf(nearAt) * square), putf(scaleAt, getf(scaleAt) / square);
+    constexpr u32 kFades = 0x7FDF5D38, kWords = 18;
+    static float own[kWords], now[kWords];
+    static float s_of = 1.f;
+    bool mine = true;
+    for (u32 i = 0; i < kWords; i++) mine = mine && getf(kFades + 4 * i) == now[i];
+    if (mine && s_of == k) return;
+    if (!mine)
+        for (u32 i = 0; i < kWords; i++) own[i] = getf(kFades + 4 * i);
+    s_of = k;
+    for (u32 i = 0; i < kWords; i++) putf(kFades + 4 * i, now[i] = i % 3 == 2 ? own[i] / square : own[i] * square);
 }
 
 }  // namespace rt

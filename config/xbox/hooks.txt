@@ -28,6 +28,7 @@ hle     DecorationTreeDraw
 hle     QuadNodeHit
 hle     LightsChoose
 hle     RockFieldDraw
+hle     TerrainPrepare
 hle     RockNodeTrace
 # (thp_xbox.cpp)
 hle     ThpUnpack512
