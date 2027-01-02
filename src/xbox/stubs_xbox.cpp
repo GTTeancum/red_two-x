@@ -77,7 +77,6 @@ void hle_HitObject(Ctx& c) { ORIG(HitObject)(c); }
 void hle_HitObjectId(Ctx& c) { ORIG(HitObjectId)(c); }
 void hle_StatsObjectDestroyed(Ctx& c) { ORIG(StatsObjectDestroyed)(c); }
 void hle_MuzzleFlash(Ctx& c) { ORIG(MuzzleFlash)(c); }
-void hle_MissionLoop(Ctx& c) { ORIG(MissionLoop)(c); }
 void hle_StatsTick(Ctx& c) { ORIG(StatsTick)(c); }
 void hle_TitleSetup(Ctx& c) { ORIG(TitleSetup)(c); }
 void hle_TitleInput(Ctx& c) { ORIG(TitleInput)(c); }

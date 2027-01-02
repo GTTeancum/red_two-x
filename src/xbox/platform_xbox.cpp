@@ -83,6 +83,10 @@ std::string saveDir() {
     return dir;
 }
 
+void sleepForever() {
+    for (;;) Sleep(1000);
+}
+
 }  // namespace rt::xbox
 
 namespace rt {

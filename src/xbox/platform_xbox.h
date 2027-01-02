@@ -6,6 +6,9 @@
 
 namespace rt::xbox {
 extern bool g_traceFrame;  // log the next frame's draws (gfx_xbox.cpp)
+// Test builds: a mission flown the same way each time, for measuring (settings_xbox.cpp; D:\bench.txt: "<first frame> <frames>")
+extern int g_benchFrom, g_benchFrames, g_benchFrame, g_benchHold;  // (g_benchFrame: -1 until the mission's loop starts; hold: the last picture stays)
+[[noreturn]] void sleepForever();
 extern int g_testMission;  // the mission a test build starts with (hle_xbox.cpp), -1: none
 
 struct Video {

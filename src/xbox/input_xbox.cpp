@@ -201,7 +201,7 @@ void loadScript() {
 }
 
 void applyScript(PadState& p) {
-    s_tick++;
+    s_tick = xbox::g_benchFrames && xbox::g_benchFrame >= 0 ? 100000 + 2 * u32(xbox::g_benchFrame) : s_tick + 1;  // (by the game's frames)
     for (const Poke& e : s_pokes)
         if (s_tick >= e.start && s_tick < e.start + e.frames) {
             if (e.addr == 1) s_resetTest = true;

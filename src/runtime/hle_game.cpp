@@ -22,6 +22,12 @@
 
 namespace rt {
 
+#ifdef R2_XBOX
+namespace xbox {
+bool benchStep();  // (hle_xbox.cpp)
+}
+#endif
+
 // GameFrameDelta (0x7FD46244): the seconds the frame advances the game by, stored at 0x7FDE8288
 // by the per-frame update (0x7FC02CF0) of every main loop. The game computes
 // 1 / (59.94 - lost) with `lost` the frames per second it measured missing (0x7FE0C6A4,
@@ -30,6 +36,12 @@ namespace rt {
 // so there the delta is the real time since the previous frame.
 static void frameDelta(Ctx& c) {
     ORIG(GameFrameDelta)(c);
+#ifdef R2_XBOX
+    if (xbox::benchStep()) {  // measuring: each frame the same step, however long it takes
+        c.f[1] = c.ps1[1] = rsingle(1.0 / 29.97);
+        return;
+    }
+#endif
     const double hz = viRate();
     if (hz < 60.5) return;  // 59.94 Hz: the game's own measure
     // Real time rather than retraces: those can fire late when the host is busy, which would

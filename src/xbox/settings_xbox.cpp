@@ -10,6 +10,7 @@
 
 namespace rt::xbox {
 int g_testMission = -1;
+int g_benchFrom = 0, g_benchFrames = 0, g_benchFrame = -1, g_benchHold = 0;
 }
 
 namespace rt::settings {
@@ -39,6 +40,11 @@ Settings& get() {
             char text[16] = {};
             if (fread(text, 1, sizeof text - 1, f) && text[0] >= '0' && text[0] <= '9') xbox::g_testMission = atoi(text);
             if (text[0] == 'n') d.skipLogos = d.skipCutscenes = false;  // (no: everything from the start)
+            fclose(f);
+        }
+        if (FILE* f = fopen("D:\\bench.txt", "rb")) {
+            char text[32] = {};
+            if (fread(text, 1, sizeof text - 1, f)) sscanf(text, "%d %d %d", &xbox::g_benchFrom, &xbox::g_benchFrames, &xbox::g_benchHold);
             fclose(f);
         }
 #endif
