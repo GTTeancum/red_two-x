@@ -35,3 +35,9 @@ hle     ThpUnpack640
 hle     ThpUnpack
 # (buttons_xbox.cpp)
 hle     TextLoaded
+# (bloke_xbox.cpp)
+hle     ObjBlokeUpdateAsleep
+hle     ObjBlokeDraw
+hle     BlokePicturesDraw
+hle     GXBegin
+hle     GXLoadTexObj
