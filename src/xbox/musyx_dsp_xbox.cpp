@@ -41,6 +41,7 @@ alignas(16) s16 s_poly[128][4];
 alignas(16) s16 s_sum[9][kN];
 u16 s_mixes[9];  // each has lost half of the last place on average
 bool s_silent[9];  // (wake)
+u32 s_loudest = 0, s_drowned = 0;  // the volume of this list's loudest voice; what nobody hears beside the last one's
 u64 s_lists = 0, s_voices = 0;
 
 u8* mem(u32 a, u32 len) { return physPtr(a & 0x01FFFFFF, len); }
@@ -411,9 +412,12 @@ void processVoice(u32 pbAddr) {
         const int n = run * kSub;
         s32 vol = w[PB_VE_VOL];  // (0x8000: as it is)
         const s32 change = s16(w[PB_VE_DELTA]);
-        bool heard = false;
-        for (int b = 0; b < 9; b++) heard |= enabled[b] && (w[bus[b].vol] || w[bus[b].vol + 1]);
-        if (!heard || (!vol && change <= 0)) {  // (half of them, in flight)
+        u32 top = 0;
+        for (int b = 0; b < 9; b++)
+            if (enabled[b] && (w[bus[b].vol] || w[bus[b].vol + 1])) top = std::max({top, u32(w[bus[b].vol]), u32(std::clamp(w[bus[b].vol] + s16(w[bus[b].vol + 1]) * n, 0, 0xFFFF))});
+        top = u32(u64(top) * u32(std::max(vol, std::clamp(vol + change * n, 0, 0xFFFF))) >> 15);
+        s_loudest = std::max(s_loudest, top);
+        if (top <= s_drowned) {  // (more than half of them, in flight)
             pass(w, n);
             w[PB_VE_VOL] = u16(std::clamp(vol + change * n, 0, 0xFFFF));
             for (int b = 0; b < 9; b++)
@@ -513,6 +517,7 @@ void runList(u32 addr) {
             if (q && be16(q) == 3) addr += 2;
             memset(s_sum, 0, sizeof s_sum);
             memset(s_mixes, 0, sizeof s_mixes);
+            s_drowned = s_loudest >> 5, s_loudest = 0;  // (30 dB below)
             for (int n = 0; pb && n < 256; n++) {
                 const u8* h = mem(pb, 4);
                 if (!h) break;
