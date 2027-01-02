@@ -3207,7 +3207,7 @@ struct Look {
     s16 next;
     bool good;        // false: more passes than one, drawn the long way
     bool lasting;     // for other frames as well
-    u8 vat, posts;
+    u8 vat, posts, bucket;
     u16 part, wanted;
     u8 post[8][2];    // rows of matrices after the coordinates' that the game sets for a frame: to which constant, from which row
     u32 at, count;    // s_lookWords
@@ -3218,22 +3218,79 @@ struct Look {
     u32 frame, drops;  // when its textures were looked at
     u32 rows[2];       // matrix rows in it
     u32 tev[4][2], konst[2][2], weather[2][2];  // the registers its constants were made from
-    u32 color;        // konst 0
+    u32 color, alpha1;  // konst 0, and what konst 1 has for alpha where that differs from the material's
     float scale;
     Tex copy[4];
     Bound bound[4];
     u32 hole[4];
+    u8 palettes;      // units with one
+    Tlut palette[4];
 };
 constexpr u32 kLooks = 320, kLookWords = 40 * 1024, kLookMost = 640;
 Look s_looks[kLooks];
 u32 s_lookWords[kLookWords];
 s16 s_lookBuckets[256];
-u32 s_lookCount = kLooks, s_lookNext = 0;
-u32 s_lookColor = 0, s_lookWeather[2][2];  // the constants that the chip has with s_lookSet
+u32 s_lookCount = 0, s_lookNext = 0;
+u32 s_lookColor = 0, s_lookAlpha1 = 0, s_lookWeather[2][2];  // the constants that the chip has with s_lookSet
 
-void looksForget() {
-    s_lookCount = s_lookNext = 0, s_lookSet = nullptr;
+s16 s_lookOrder[kLooks], s_lookFree = -1;  // from the oldest to the newest, in a ring, as their words lie; those not in use, by next
+u32 s_lookOldest = 0;
+
+void lookNewest(int i) { s_lookOrder[(s_lookOldest + s_lookCount++) % kLooks] = s16(i); }
+int lookOldest() {  // takes it out of the ring
+    const int i = s_lookOrder[s_lookOldest];
+    s_lookOldest = (s_lookOldest + 1) % kLooks, s_lookCount--;
+    return i;
+}
+void lookDrop(int i) {
+    s16* p = &s_lookBuckets[s_looks[i].bucket];
+    while (*p != i) p = &s_looks[*p].next;
+    *p = s_looks[i].next;
+    if (s_lookSet == &s_looks[i]) s_lookSet = nullptr;
+    s_looks[i].key = 0, s_looks[i].next = s_lookFree, s_lookFree = s16(i);
+}
+bool lookPlace(u32 n, u32& at) {  // behind the newest, without reaching the oldest
+    if (!s_lookCount) s_lookNext = 0;
+    const u32 tail = s_lookCount ? s_looks[s_lookOrder[s_lookOldest]].at : 0;
+    if (s_lookCount && s_lookNext <= tail) {
+        if (s_lookNext + n >= tail) return false;
+    } else if (s_lookNext + n > kLookWords) {
+        if (n >= tail) return false;
+        s_lookNext = 0;
+    }
+    at = s_lookNext, s_lookNext += n;
+    return true;
+}
+// The oldest goes, or, while it is in use, on as the newest (moved: how many have so far)
+void lookAway(u32& moved) {
+    static u32 words[kLookMost];
+    const int i = lookOldest();
+    Look& l = s_looks[i];
+    if (l.good && l.key && u32(s_frames) - l.frame <= 1 && moved < 24) {
+        moved++;
+        memcpy(words, s_lookWords + l.at, 4 * l.count);
+        if (lookPlace(l.count, l.at)) {
+            memcpy(s_lookWords + l.at, words, 4 * l.count);
+            return lookNewest(i);
+        }
+    }
+    lookDrop(i);
+}
+u32 lookRoom(u32 n) {
+    u32 at = 0;
+    for (u32 moved = 0; !lookPlace(n, at);) lookAway(moved);
+    return at;
+}
+int lookSlot() {
+    for (u32 moved = 0; s_lookFree < 0;) lookAway(moved);
+    const int i = s_lookFree;
+    s_lookFree = s_looks[i].next;
+    return i;
+}
+void looksInit() {
     memset(s_lookBuckets, 0xFF, sizeof s_lookBuckets);
+    for (u32 i = 0; i < kLooks; i++) s_looks[i].next = i + 1 < kLooks ? s16(i + 1) : s16(-1);
+    s_lookFree = 0;
 }
 // Whether its textures are still what and where they were (and this frame uses them)
 bool lookTextures(Look& l) {
@@ -3241,9 +3298,9 @@ bool lookTextures(Look& l) {
     for (u32 u = 0; u < l.rc->units; u++) {
         const u32* r = l.bound[u].regs;
         const u32 levels = bits(r[0], 5, 2) && bits(r[1], 8, 8) > 0 ? (bits(r[1], 8, 8) + 15) / 16 + 1 : 1;
-        const Tex *t = texGet(r[2], r[3], r[4], levels), &c = l.copy[u];
+        const Tex *t = l.palettes >> u & 1 ? texGetWith(l.palette[u], r[2], r[3], r[4], levels) : texGet(r[2], r[3], r[4], levels), &c = l.copy[u];
         if (!t) t = texWhite();
-        if (!t || t->offset != c.offset || t->format != c.format || t->pitchReg != c.pitchReg || t->rect != c.rect || t->hole != c.hole) return false;
+        if (!t || t->offset != c.offset || t->format != c.format || t->pitchReg != c.pitchReg || t->rect != c.rect || t->hole != c.hole || t->palette != c.palette) return false;
     }
     l.frame = u32(s_frames), l.drops = g_texDrops;
     return true;
@@ -3261,8 +3318,8 @@ u64 lookAmbient(u64 h, u32 vat, u32 lights) {
     mix(s_sizer.vcdLo), mix(s_sizer.vcdHi), mix(s_sizer.vatA[vat]), mix(s_sizer.vatB[vat]), mix(s_sizer.vatC[vat] ^ vat);
     return h;
 }
-bool lookStart(u64 key, float& scale, u32& wanted, u32 color, const Shine& shine, u32 shadow) {
-    if (s_lookCount >= kLooks || s_lookNext + kLookMost > kLookWords) looksForget();
+bool lookStart(u64 key, float& scale, u32& wanted, u32 color, const Shine& shine, u32 shadow, u32 alpha1) {
+    if (s_lookFree < 0 && !s_lookCount) looksInit();
     int i = s_lookBuckets[u32(key >> 40) & 255];
     while (i >= 0 && s_looks[i].key != key) i = s_looks[i].next;
     if (i < 0) return false;
@@ -3281,19 +3338,20 @@ bool lookStart(u64 key, float& scale, u32& wanted, u32 color, const Shine& shine
         sendList(s_lookWords + l.at, l.count);
         if (l.vp->at != s16(l.vpAt)) uploadVp(l.vp);
         s_lookSet = &l;
-        s_lookColor = l.color, memcpy(s_lookWeather, l.weather, sizeof s_lookWeather);
+        s_lookColor = l.color, s_lookAlpha1 = l.alpha1, memcpy(s_lookWeather, l.weather, sizeof s_lookWeather);
     }
     s_rc = l.rc;
     l.rc->used = l.vp->used = l.load->used = true;
     memcpy(s_hole, l.hole, sizeof s_hole);
-    if (color != s_lookColor || !sameWords(s_lookWeather, reinterpret_cast<const u32(&)[2][2]>(s_konst[2]))) {  // what differs from mesh to mesh and by and by
+    if (color != s_lookColor || alpha1 != s_lookAlpha1 || !sameWords(s_lookWeather, reinterpret_cast<const u32(&)[2][2]>(s_konst[2]))) {  // what differs from mesh to mesh and by and by
         static u32 tev[4][2], konst[4][2];
         memcpy(tev, s_tevReg, sizeof tev), memcpy(konst, s_konst, sizeof konst);
         memcpy(s_tevReg, l.tev, sizeof tev), memcpy(s_konst, l.konst, sizeof l.konst);
         s_konst[0][0] = (color & 255) << 12 | color >> 24, s_konst[0][1] = (color >> 16 & 255) << 12 | (color >> 8 & 255);
+        if (alpha1 < 256) s_konst[1][0] = (s_konst[1][0] & ~0xFF000u) | alpha1 << 12;
         tevConstants();
         memcpy(s_tevReg, tev, sizeof tev), memcpy(s_konst, konst, sizeof konst);
-        s_lookColor = color, memcpy(s_lookWeather, s_konst[2], sizeof s_lookWeather);
+        s_lookColor = color, s_lookAlpha1 = alpha1, memcpy(s_lookWeather, s_konst[2], sizeof s_lookWeather);
     }
     for (u32 k = 0; k < l.posts; k++) {
         if (l.post[k][1] == 15) {  // (of fn_7FD3CBEC's, how far from the sun)
@@ -3334,15 +3392,21 @@ bool lookStart(u64 key, float& scale, u32& wanted, u32 color, const Shine& shine
 void lookEnd() {
     if (!s_look) return;
     s_dirty |= s_lookLater;
+    for (u32 u = 0, m = s_look->palettes; m; u++, m >>= 1)
+        if (m & 1) s_bound[u].regs[0] = ~0u;  // (what the game has loaded there may be another)
     if (s_look->rows[0] | s_look->rows[1]) s_mtxDirty[0] |= s_look->rows[0], s_mtxDirty[1] |= s_look->rows[1], s_dirty |= kDMtx;
     s_look = nullptr;
 }
 // After a material was set up the long way, before its first mesh (list: its commands) is drawn
-void lookMake(u64 key, float scale, u32 wanted, u32 color, u32 list) {
-    if (s_look || s_skipDraws || s_tracing || s_lookCount >= kLooks || s_lookNext + kLookMost > kLookWords) return;
+void lookMake(u64 key, float scale, u32 wanted, u32 color, u32 list, u32 alpha1) {
+    if (s_look || s_skipDraws || s_tracing) return;
     const u8* p = physPtr(list, 1);
     if (!p || *p < 0x80 || *p >= 0xC0) return;
-    Look& l = s_looks[s_lookCount];
+    for (int i = s_lookBuckets[u32(key >> 40) & 255]; i >= 0; i = s_looks[i].next)
+        if (s_looks[i].key == key && !s_looks[i].good) return;  // (that one cannot be kept)
+    const int slot = lookSlot();
+    Look& l = s_looks[slot];
+    l.at = l.count = 0, l.frame = u32(s_frames);
     l.key = key, l.good = l.lasting = false, l.scale = scale, l.wanted = u16(wanted), l.vat = *p & 7;
     if (s_passFresh) choosePlace();
     if (s_running) runEnd();
@@ -3350,8 +3414,15 @@ void lookMake(u64 key, float scale, u32 wanted, u32 color, u32 list) {
     toPass(0);
     if (s_vatIndex != l.vat) s_vatIndex = l.vat, s_dirty |= kDFormat;
     flushAll();
-    const int b = int(key >> 40) & 255;
-    l.next = s_lookBuckets[b], s_lookBuckets[b] = s16(s_lookCount++);
+    l.bucket = u8(key >> 40);
+    l.next = s_lookBuckets[l.bucket], s_lookBuckets[l.bucket] = s16(slot);
+    struct Newest {  // (in the end: its words are to lie where the ring says)
+        int slot;
+        ~Newest() {
+            if (!s_looks[slot].count) s_looks[slot].at = s_lookNext;
+            lookNewest(slot);
+        }
+    } newest{slot};
     if (s_passes != 1 || s_dirty || s_load->ground || s_bp[0] & 0x80000) return;
     // once more, all of it
     static u32 words[2048];
@@ -3363,7 +3434,7 @@ void lookMake(u64 key, float scale, u32 wanted, u32 color, u32 list) {
     memset(s_lastFormat, 0xFF, sizeof s_lastFormat);
     s_dirty = kDLook;
     flushAll();
-    l.rows[0] = l.rows[1] = 0, l.posts = 0;
+    l.rows[0] = l.rows[1] = 0, l.posts = l.palettes = 0;
     l.lasting = true;
     u32* q = s_capture;
     s_capture = nullptr;
@@ -3392,29 +3463,28 @@ void lookMake(u64 key, float scale, u32 wanted, u32 color, u32 list) {
             if (z != kFarShadow) rows(matrixRow(z - 1));
         }
         const u32 image0 = s_bound[u].regs[2], fmt = image0 >> 20 & 15;
-        if (fmt >= 8 && fmt <= 10) l.lasting = false;  // (its palette is known by where it was loaded last)
+        if (fmt >= 8 && fmt <= 10) l.palettes |= 1u << u, l.palette[u] = texPalette(s_bound[u].regs[4]);
     }
-    l.count = u32(q - words);
-    if (s_rc != rc || s_vp != vp || s_passes != 1 || l.count > kLookMost) {
+    const u32 n = u32(q - words);
+    if (s_rc != rc || s_vp != vp || s_passes != 1 || n > kLookMost) {
         s_dirty |= kDLook;  // (something has gone for it: as if nothing was known)
         s_rc = nullptr, s_vp = nullptr;
         unbind();
         return;
     }
     s_dirty = 0;
-    l.at = s_lookNext;
-    memcpy(s_lookWords + l.at, words, 4 * l.count);
-    s_lookNext += l.count;
+    l.at = lookRoom(n), l.count = n;
+    memcpy(s_lookWords + l.at, words, 4 * n);
     l.rc = s_rc, l.vp = s_vp, l.load = s_load, l.loader = s_load->id, l.vpAt = u32(s_vp->at), l.part = s_part;
     l.rcs = s_rc->serial, l.vps = s_vp->serial, l.frame = u32(s_frames), l.drops = g_texDrops;
     memcpy(l.copy, s_boundCopy, sizeof s_boundCopy);
     memcpy(l.bound, s_bound, sizeof s_bound);
     memcpy(l.hole, s_hole, sizeof s_hole);
     memcpy(l.tev, s_tevReg, sizeof l.tev), memcpy(l.konst, s_konst, sizeof l.konst), memcpy(l.weather, s_konst[2], sizeof l.weather);
-    l.color = color;
+    l.color = color, l.alpha1 = alpha1;
     l.good = true;
     s_lookSet = &l;
-    s_lookColor = l.color, memcpy(s_lookWeather, l.weather, sizeof s_lookWeather);
+    s_lookColor = l.color, s_lookAlpha1 = l.alpha1, memcpy(s_lookWeather, l.weather, sizeof s_lookWeather);
 }
 
 void groundRoom(u32 guest, u32 vertices) {

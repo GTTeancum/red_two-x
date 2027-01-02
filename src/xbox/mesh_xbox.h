@@ -21,9 +21,9 @@ u64 lookAmbient(u64 key, u32 format, u32 lights);
 struct Shine {
     float turn[9], scale, texel;
 };
-bool lookStart(u64 key, float& scale, u32& wanted, u32 color, const Shine& shine, u32 shadow);  // true: meshes are drawn with it, until lookEnd
+bool lookStart(u64 key, float& scale, u32& wanted, u32 color, const Shine& shine, u32 shadow, u32 alpha1 = 256);  // true: meshes are drawn with it, until lookEnd
 void lookEnd();
-void lookMake(u64 key, float scale, u32 wanted, u32 color, u32 list);  // (of its first mesh) after the game has set it up
+void lookMake(u64 key, float scale, u32 wanted, u32 color, u32 list, u32 alpha1 = 256);  // (of its first mesh) after the game has set it up
 
 void konst(u32 number, u32 rgba);                         // a color constant of the combiners
 

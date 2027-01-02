@@ -23,6 +23,12 @@ bool texInit(u32 poolBytes);
 // The texture for a GX texture map's registers: image0 (size, format), image3 (address), the
 // palette register, the number of levels. nullptr if there is none in memory.
 const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels);
+// The palette that is loaded where a palette register points, and texGet as if a certain one was
+struct Tlut {
+    u32 tmem = ~0u, addr = 0, entries = 0, sum = 0;
+};
+Tlut texPalette(u32 tlutReg);
+const Tex* texGetWith(const Tlut& palette, u32 image0, u32 image3, u32 tlutReg, u32 levels);
 bool texStays(const Tex& t);  // it lies in the game's memory and does not make room for others
 const Tex* texWhite();  // for a map whose texture is not in memory
 void texTlutLoad(u32 tmem, u32 addr, u32 entries);  // BP 0x65

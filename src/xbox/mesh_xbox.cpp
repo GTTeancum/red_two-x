@@ -106,6 +106,9 @@ bool settle(u32 gx, Ctx& c) {
     return gxDirect();
 }
 
+// How long the game wants a material's normals: what its function comes to
+float scaleOf(u32 material) { return getf(material + 0x28) * getf(get32(0x80096200) + 0x1E0); }
+
 // Everything the game's own function for a material (fn_7FD34F94) looks at; 0: one that is not kept
 u64 lookKey(const Look& l, u32 colors, bool fog, u32 meshFlags, u32 format) {
     const u32 kind = get32(l.material + 0x10), textures = get32(l.material + 0x30);
@@ -124,7 +127,7 @@ u64 lookKey(const Look& l, u32 colors, bool fog, u32 meshFlags, u32 format) {
     mix(m[0x41]), mix(m[0x42]), mix(m[0x43]);
     const u32 color = get32(l.color);
     mix(u32((color & 255) < 255) | u32(color >> 8 != 0xFFFFFF) << 1), mix(shadow), mix(fbits(float(l.fade))), mix(l.detail | colors << 8 | u32(fog) << 9 | u32(l.boned) << 10 | mainLight << 11), mix(meshFlags);
-    mix(get32(renderer + 0x6C)), mix(get32(renderer + 0x1E0)), mix(get8(renderer + 0x74) | get8(renderer + 0x1D4) << 8);
+    mix(get32(renderer + 0x6C)), mix(get8(renderer + 0x74) | get8(renderer + 0x1D4) << 8);
     const u32 weather = get32(0x80096180), lights = get32(0x800961A0);
     mix(get32(weather)), mix(get32(weather + 4)), mix(getf(weather + 0xAC) > 0.f), mix(lights), mix(get32(lights + 8));
     mix(get32(0x800961A8)), mix(get32(0x800961AC)), mix(get32(0x800961B0)), mix(get32(0x8009619C));
@@ -189,6 +192,7 @@ void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
             const u32 wants = get32(0x80096208) + 4;  // RenderState::mWanted
             if (kept) {
                 look = 0, settled = true;
+                scale = scaleOf(l.material);
                 if (wanted) wr16(wants, u16(get16(wants) | wanted));
             } else {
                 const u32 before = get16(wants);
@@ -666,24 +670,29 @@ static void tilesDraw(Ctx& c, u32 lists, bool fading) {
     call(c, 0x7FD34A78);
     putArg(c, 1, detail);
     call(c, 0x7FD341D0, get32(renderer));
+    const u32 color = frame.room();
     u32 vertexFlags = 0xFFFF;
     bool lit = true;
     gfx::MeshArrays arrays{};
     for (u32 i = 0; i < count; i++) {
-        u32 piece = get32(lists + 4 * i);
-        if (!piece) continue;
-        call(c, 0x7FD27B00, materials + 12 * i, fading);
-        const float by = getf(0x80096108);
-        const u32 writesDepth = get8(get32(0x80096208) + 0x4C);
-        u32 test = ~0u, alpha0 = ~0u, alpha1 = ~0u;
-        bool settled = false, direct = false;
-        for (; piece; piece = get32(piece + 0x14)) {
+        const u32 first = get32(lists + 4 * i), part = materials + 12 * i;  // TilePart
+        if (!first) continue;
+        bool set = false, settled = false, direct = false;  // the game has set up the material; nothing waits; the chip takes what comes
+        float by = 1.f, sentBy = 0.f, setBy = 1.f;
+        u32 setWanted = 0;
+        u32 writesDepth = 0, test = ~0u, alpha0 = ~0u, alpha1 = ~0u;  // what the game has set up with it
+        u32 wantTest = ~0u, want0 = ~0u, want1 = ~0u;
+        put32(color, fading ? 0xFFFFFF00 : 0xFFFFFFFF);
+        const Look look{color, get32(get32(part)) + 8 + 0x110 * get16(get32(part + 8) + 4), 0, 0, 0, 0., false, 0, nullptr};
+        for (u32 pass = 0; pass < (fading ? 1u : 2u); pass++)  // (those that lamps shine on last, where the order does not matter)
+        for (u32 piece = first; piece; piece = get32(piece + 0x14)) {
             const u32 number = get16(piece), sphere = spheres + 16 * number;
             if (const u32 next = get32(piece + 0x14)) {  // (they lie in any order)
                 const u32 n = get16(next);
                 simd::ahead(at(places + 48 * n)), simd::ahead(at(places + 48 * n + 32)), simd::ahead(at(spheres + 16 * n));
             }
             const float radius = getf(sphere + 12);
+            if (!fading && (radius > 0.f) != bool(pass)) continue;
             if (radius > 0.f) {
                 putArg(c, 1, radius);
                 call(c, 0x7FD2F26C, sphere);
@@ -693,13 +702,11 @@ static void tilesDraw(Ctx& c, u32 lists, bool fading) {
                 lit = false, settled = false;
             }
             const u32 t = fading ? get32(piece + 4) : 3, a0 = fading ? get8(piece + 2) : 255, a1 = get8(piece + 3);
-            if (t != test) call(c, 0x7FD34F20, test = t, writesDepth), settled = false;
-            if (a0 != alpha0) call(c, 0x7FD2CA50, 0, alpha0 = a0), settled = false;
-            if (a1 != alpha1) call(c, 0x7FD2CA50, 1, alpha1 = a1), settled = false;
+            if (((t ^ wantTest) | (a0 ^ want0) | (a1 ^ want1)) != 0) wantTest = t, want0 = a0, want1 = a1, settled = false;
             alignas(16) simd::Mtx place, turn;
             simd::load(place, at(places + 48 * number));
             simd::done();
-            const float unit = simd::rootEstimate(place.m[0][0] * place.m[0][0] + place.m[1][0] * place.m[1][0] + place.m[2][0] * place.m[2][0]) * (by != 0.f ? by : 1.f);
+            const float unit = simd::rootEstimate(place.m[0][0] * place.m[0][0] + place.m[1][0] * place.m[1][0] + place.m[2][0] * place.m[2][0]);
             float normals[9];
             for (u32 r = 0; r < 3; r++) {
                 for (u32 k = 0; k < 3; k++) turn.m[r][k] = normals[3 * r + k] = place.m[r][k];
@@ -707,23 +714,54 @@ static void tilesDraw(Ctx& c, u32 lists, bool fading) {
             }
             bool placed = false;
             for (u32 ref = get32(get32(piece + 0x10) + 8); ref; ref = get32(ref)) {
-                const u32 mesh = get32(ref + 4), f = get16(mesh + 4);
-                if (f != vertexFlags) descriptors(c, vertexFlags = f), settled = false;
-                if (!settled) {
-                    call(c, 0x80037BB4, 0);
-                    direct = settle(gx, c), settled = true;
-                }
-                if (!placed) {
-                    placed = true;
-                    if (direct) gfx::meshRows(0, place.m[0], 12), gfx::meshRows(120, turn.m[0], 12), gfx::meshNormals(0, normals, unit);
-                    else sendRows(0, place.m[0]), sendRows(120, turn.m[0]), sendNormals(normals, 0, unit);
+                const u32 mesh = get32(ref + 4), f = get16(mesh + 4), list = get32(mesh + 0x24), size = get32(mesh + 0x28);
+                u64 kept = 0;
+                u32 wanted = 0;
+                if (f != vertexFlags || !settled) {
+                    gfx::lookEnd();
+                    descriptors(c, vertexFlags = f);
+                    formats(c, get32(part + 4));
+                    direct = settle(gx, c);
+                    if (direct) kept = lookKey(look, 0, false, f | t << 16 | 1u << 24, get8(list) & 7);
+                    const u32 wants = get32(0x80096208) + 4;  // RenderState::mWanted
+                    if (kept && gfx::lookStart(kept, by, wanted, 0xFFFFFF00 | a0, shineOf(c, look.material), 0, a1)) {
+                        if (wanted) wr16(wants, u16(get16(wants) | wanted));
+                        kept = 0, by = scaleOf(look.material);
+                    } else {
+                        if (!set) {
+                            set = true;
+                            const u32 before = get16(wants);
+                            wr16(wants, 0);
+                            call(c, 0x7FD27B00, part, fading);
+                            wanted = get16(wants);
+                            wr16(wants, u16(before | wanted));
+                            setBy = getf(0x80096108), setWanted = wanted;
+                            writesDepth = get8(get32(0x80096208) + 0x4C);
+                            test = alpha0 = alpha1 = ~0u;
+                        }
+                        by = setBy, wanted = setWanted;
+                        if (t != test) call(c, 0x7FD34F20, test = t, writesDepth);
+                        if (a0 != alpha0) call(c, 0x7FD2CA50, 0, alpha0 = a0);
+                        if (a1 != alpha1) call(c, 0x7FD2CA50, 1, alpha1 = a1);
+                        call(c, 0x80037BB4, 0);
+                        direct = settle(gx, c);
+                    }
+                    settled = true;
                 }
                 arraysOf(arrays, mesh);
-                const u32 list = get32(mesh + 0x24), size = get32(mesh + 0x28);
-                if (direct) gfx::meshArrays(arrays), gfx::meshList(list, size);
-                else sendArrays(arrays), gp8(0x40), gp32(list), gp32(size);
+                direct ? gfx::meshArrays(arrays) : sendArrays(arrays);
+                if (kept && direct) gfx::lookMake(kept, by, wanted, 0xFFFFFF00 | a0, list, a1);
+                if (!placed || by != sentBy) {
+                    placed = true, sentBy = by;
+                    const float scale = unit * (by != 0.f ? by : 1.f);
+                    if (direct) gfx::meshRows(0, place.m[0], 12), gfx::meshRows(120, turn.m[0], 12), gfx::meshNormals(0, normals, scale);
+                    else sendRows(0, place.m[0]), sendRows(120, turn.m[0]), sendNormals(normals, 0, scale);
+                }
+                if (direct) gfx::meshList(list, size);
+                else gp8(0x40), gp32(list), gp32(size);
             }
         }
+        gfx::lookEnd();
     }
     put32(0x8009610C, vertexFlags);
     putArg(c, 1, 1.);

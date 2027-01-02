@@ -76,9 +76,6 @@ u32 s_changes = 0;  // of which entries are kCopy
 u32 s_fences[4] = {};  // of the last frames, by frame & 3
 u32 s_uploads = 0, s_uploadBytes = 0, s_evictions = 0;
 
-struct Tlut {
-    u32 tmem = ~0u, addr = 0, entries = 0, sum = 0;
-};
 Tlut s_tluts[64];
 u32 s_tlutNext = 0;
 
@@ -956,6 +953,19 @@ bool texGiveBack(bool anyway) {
     return true;
 }
 
+Tlut texPalette(u32 tlutReg) {
+    const Tlut* t = tlutOf(tlutReg);
+    return t ? *t : Tlut{};
+}
+const Tex* texGetWith(const Tlut& palette, u32 image0, u32 image3, u32 tlutReg, u32 levels) {
+    Tlut* const t = const_cast<Tlut*>(tlutOf(tlutReg));
+    if (!t || palette.tmem != t->tmem) return nullptr;
+    const Tlut was = *t;
+    *t = palette;
+    const Tex* const x = texGet(image0, image3, tlutReg, levels);
+    *t = was;
+    return x;
+}
 bool texStays(const Tex& t) {
     const u32 at = u32(reinterpret_cast<const u8*>(&t) - reinterpret_cast<const u8*>(s_entries));
     return at < sizeof s_entries && s_entries[at / sizeof(Entry)].kind == kInPlace;
