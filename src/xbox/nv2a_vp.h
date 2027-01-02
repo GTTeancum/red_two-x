@@ -58,6 +58,8 @@ struct VpProgram {
     u16 length = 0;       // instructions
     s16 at = -1;          // where it is in the GPU's program memory, -1: not
     u32 code[136 * 4];
+    u32 serial = 0;       // never the same for two
+    bool used = true;     // lately
 };
 
 void vpGenerate(VpProgram& p);  // code from key

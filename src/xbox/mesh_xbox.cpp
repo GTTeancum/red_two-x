@@ -112,6 +112,8 @@ u64 lookKey(const Look& l, u32 colors, bool fog, u32 meshFlags, u32 format) {
     const u32 renderer = get32(0x80096200), state = get32(0x80096208), mainLight = get8(0x80096191);
     if (kind > 27 || textures > 4 || get32(state + 0xE4)) return 0;  // (mReflection)
     if (kind >= 24 && mainLight && get8(renderer + 0x190)) return 0;  // (it would send that light first)
+    const u32 shadow = l.shadow && get8(l.shadow + 0xF0) ? l.shadow : 0;
+    if (shadow && get8(shadow + 0xF1) < 254) return 0;  // (its strength: a constant of its own)
     u64 h = l.material;
     const auto mix = [&](u32 v) { h = (h << 5 | h >> 59) * 0x85EBCA77C2B2AE3Dull + v; };
     const u32* const m = reinterpret_cast<const u32*>(at(l.material));
@@ -120,12 +122,33 @@ u64 lookKey(const Look& l, u32 colors, bool fog, u32 meshFlags, u32 format) {
         for (u32 i = 13 + 13 * t, k = 0; k < 13; k++)
             if (k != 9) mix(m[i + k]);  // (that one is when it was used last, for the cache of textures)
     mix(m[0x41]), mix(m[0x42]), mix(m[0x43]);
-    mix(get32(l.color)), mix(l.shadow), mix(fbits(float(l.fade))), mix(l.detail | colors << 8 | u32(fog) << 9 | u32(l.boned) << 10 | mainLight << 11), mix(meshFlags);
+    const u32 color = get32(l.color);
+    mix(u32((color & 255) < 255) | u32(color >> 8 != 0xFFFFFF) << 1), mix(shadow), mix(fbits(float(l.fade))), mix(l.detail | colors << 8 | u32(fog) << 9 | u32(l.boned) << 10 | mainLight << 11), mix(meshFlags);
     mix(get32(renderer + 0x6C)), mix(get32(renderer + 0x1E0)), mix(get8(renderer + 0x74) | get8(renderer + 0x1D4) << 8);
     const u32 weather = get32(0x80096180), lights = get32(0x800961A0);
     mix(get32(weather)), mix(get32(weather + 4)), mix(getf(weather + 0xAC) > 0.f), mix(lights), mix(get32(lights + 8));
     mix(get32(0x800961A8)), mix(get32(0x800961AC)), mix(get32(0x800961B0)), mix(get32(0x8009619C));
     return gfx::lookAmbient(h, format, get32(0x800961A8) | 0x80) | 1;
+}
+
+// The matrix of highlights (fn_7FD2F7F0) turns the way halfway to the sun toward the camera: that part is the same for
+// all materials of a frame, which only have it larger or smaller
+const gfx::Shine& shineOf(Ctx& c, u32 material) {
+    static gfx::Shine s;
+    static u32 sun[3] = {~0u, ~0u, ~0u};
+    const u32 from = get32(0x800961A0) + 0x1C;
+    if (sun[0] != get32(from) || sun[1] != get32(from + 4) || sun[2] != get32(from + 8)) {
+        for (u32 i = 0; i < 3; i++) sun[i] = get32(from + 4 * i);
+        const Frame frame(c);
+        c.f[1] = c.ps1[1] = 0.5;
+        call(c, 0x7FD2F7F0, frame.room(), from);
+        constexpr float kThen = 1.5f + 2.f * (-.65f + 1.9f * .5f);
+        for (u32 r = 0; r < 3; r++)
+            for (u32 k = 0; k < 3; k++) s.turn[3 * r + k] = getf(frame.room() + 16 * r + 4 * k) * (1.f / kThen);
+    }
+    s.scale = 1.5f + 2.f * (-.65f + 1.9f * std::clamp(getf(material + 0x20), 0.f, 1.f));
+    s.texel = getf(get32(0x80096208) + 0xE0);
+    return s;
 }
 
 void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
@@ -162,7 +185,7 @@ void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
             direct = settle(gx, c);
             format = get8(list) & 7;
             if (direct) look = lookKey(l, colors, fog, f, format);
-            kept = look && gfx::lookStart(look, scale, wanted);
+            kept = look && gfx::lookStart(look, scale, wanted, get32(l.color), shineOf(c, l.material), l.shadow);
             const u32 wants = get32(0x80096208) + 4;  // RenderState::mWanted
             if (kept) {
                 look = 0, settled = true;
@@ -185,7 +208,7 @@ void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
         }
         arraysOf(arrays, mesh);
         direct ? gfx::meshArrays(arrays) : sendArrays(arrays);
-        if (look && direct) gfx::lookMake(look, scale, wanted, list);
+        if (look && direct) gfx::lookMake(look, scale, wanted, get32(l.color), list);
         look = 0;
         // the matrices
         if (l.boned) {
@@ -350,7 +373,7 @@ void hle_ModelBodyDraw(Ctx& c) {
     enum : u32 { kFlat = 1, kNoLights = 2, kX4 = 4, kNoMaterial = 8, kFarthest = 0x10, kNearest = 0x20, kAllMeshes = 0x40, kNow = 0x80, kFixedDetail = 0x200, kOnlyFading = 0x400 };
     const u32 body = c.r[3], placeAt = c.r[4], shadow = c.r[7], detail = c.r[8], pass = c.r[9];
     const bool clear = c.r[5] & 0xFF;
-    const double depth = c.f[1], fade = c.f[2];
+    const double depth = c.f[1], fade = float(s32(c.f[2] * 16. + .5)) / 16.f;  // (in steps: more meshes then share their looks)
     u32 flags = c.r[6];
     if (!get32(body + 0x150)) return;
     const u32 geometry = get32(get32(body + 0x150));

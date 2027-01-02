@@ -44,6 +44,8 @@ enum : u8 {
 
 struct RcProgram {
     RcKey key;
+    u32 serial = 0;  // never the same for two
+    bool used = true;  // lately
     u8 count;        // combiner stages
     u8 units;        // textures
     bool ras1;       // uses color channel 1

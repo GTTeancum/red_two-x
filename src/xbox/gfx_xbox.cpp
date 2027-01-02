@@ -217,19 +217,18 @@ template <class T, int Max> struct Programs {
     T* list[Max];
     int count = 0;
     u32 generation = 0;  // (changes whenever one is made: another may have gone for it)
-    u32 lost = 0;        // how often one has
 
     // the program for the key (hash: of it); null: to be generated, made says where
     template <class K> T* find(const K& k, u32 hash, T*& made) {
         s16* p = &bucket[(hash ^ hash >> 9 ^ hash >> 18) & 255];
         for (int i = *p - 1; i >= 0; i = next[i] - 1)
-            if (hashes[i] == hash && !memcmp(&list[i]->key, &k, sizeof k)) return list[i];
+            if (hashes[i] == hash && !memcmp(&list[i]->key, &k, sizeof k)) return list[i]->used = true, list[i];
         int i;
         if (count < Max) {
             list[i = count++] = new T;
-        } else {  // full: they go round
+        } else {  // full: one that was not used for a while goes
+            while (list[clock % Max]->used) list[clock++ % Max]->used = false;
             i = int(clock++ % Max);
-            lost++;
             for (s16& b : bucket)
                 for (s16* q = &b; *q; q = &next[*q - 1])
                     if (*q == i + 1) {
@@ -244,13 +243,14 @@ template <class T, int Max> struct Programs {
         *p = s16(i + 1);
         made = list[i];
         made->key = k;
+        made->serial = ++serials;
         return nullptr;
     }
 
 private:
     u32 hashes[Max];
     s16 next[Max], bucket[256] = {};  // + 1; 0: none
-    u32 clock = 0;
+    u32 clock = 0, serials = 0;
 };
 inline u32 hashOf(const void* p, u32 bytes, u32 h = 0) {
     const u32* w = static_cast<const u32*>(p);
@@ -383,10 +383,12 @@ struct Loader {
     int texInCount = 0;
     u16 arrays = 0;        // the CP arrays it indexes, a bit each
     u32 id = 0;            // never the same for two loaders
+    bool used = true;      // lately
     u32 key[8] = {};       // what it was made for (selectLoader)
     const u8* (__cdecl* code)(const u8* s, u32 n, u32* out) = nullptr;  // the steps as machine code
 };
-Loader s_loaders[64];
+constexpr int kLoaders = 96;
+Loader s_loaders[kLoaders];
 int s_loaderCount = 0;
 Loader s_noLoader;
 Loader* s_load = &s_noLoader;
@@ -420,7 +422,7 @@ constexpr u32 kBreakVertexCache = 0x1710, kArrayElement16 = 0x1800, kArrayElemen
 float fracScale(u32 frac) { return 1.f / float(1u << frac); }
 
 constexpr u32 kCodeBytes = 768;
-u8 s_loaderCode[64][kCodeBytes];  // (nothing on this machine keeps data from being run)
+u8 s_loaderCode[kLoaders][kCodeBytes];  // (nothing on this machine keeps data from being run)
 void compileLoader(Loader& L, u8* at);
 
 void buildLoader(Loader& L, u32 lo, u32 hi, u32 A, u32 B, u32 C, u8 wanted, const u8* texIdx) {
@@ -543,20 +545,23 @@ void selectLoader(u32 vat) {
     memcpy(&key[6], texIdx, 4);
     if (sameWords(s_load->key, key)) return;
     const u32 hash = (key[0] ^ key[1] * 5 ^ key[2] * 9 ^ key[3] * 17 ^ key[4] * 33 ^ key[5] << 24 ^ key[6]) * 0x9E3779B1u;
-    static u32 hashes[64];
+    static u32 hashes[kLoaders];
     static u8 lately[64];  // by the hash's top: where one was found
     u8& guess = lately[hash >> 26];
     if (hashes[guess] == hash && guess < s_loaderCount && sameWords(s_loaders[guess].key, key)) {
-        s_load = &s_loaders[guess];
+        s_load = &s_loaders[guess], s_load->used = true;
         return;
     }
     for (int i = 0; i < s_loaderCount; i++)
         if (hashes[i] == hash && sameWords(s_loaders[i].key, key)) {
-            s_load = &s_loaders[guess = u8(i)];
+            s_load = &s_loaders[guess = u8(i)], s_load->used = true;
             return;
         }
-    static u32 made = 0;
-    Loader& L = s_loaders[s_loaderCount < 64 ? s_loaderCount++ : made % 64];
+    static u32 made = 0, clock = 0;
+    if (s_loaderCount == kLoaders)
+        while (s_loaders[clock % kLoaders].used) s_loaders[clock++ % kLoaders].used = false;
+    Loader& L = s_loaders[s_loaderCount < kLoaders ? s_loaderCount++ : clock++ % kLoaders];
+    L.used = true;
     if (ground) {
         groundLoader(L, lo, key[2], texIdx);
     } else {
@@ -3204,7 +3209,7 @@ struct Look {
     bool lasting;     // for other frames as well
     u8 vat, posts;
     u16 part, wanted;
-    u8 post[4][2];    // rows of matrices after the coordinates' that the game sets for a frame: to which constant, from which row
+    u8 post[8][2];    // rows of matrices after the coordinates' that the game sets for a frame: to which constant, from which row
     u32 at, count;    // s_lookWords
     RcProgram* rc;
     VpProgram* vp;
@@ -3213,6 +3218,7 @@ struct Look {
     u32 frame, drops;  // when its textures were looked at
     u32 rows[2];       // matrix rows in it
     u32 tev[4][2], konst[2][2], weather[2][2];  // the registers its constants were made from
+    u32 color;        // konst 0
     float scale;
     Tex copy[4];
     Bound bound[4];
@@ -3223,7 +3229,7 @@ Look s_looks[kLooks];
 u32 s_lookWords[kLookWords];
 s16 s_lookBuckets[256];
 u32 s_lookCount = kLooks, s_lookNext = 0;
-u32 s_lookHits = 0, s_lookMade = 0;
+u32 s_lookColor = 0, s_lookWeather[2][2];  // the constants that the chip has with s_lookSet
 
 void looksForget() {
     s_lookCount = s_lookNext = 0, s_lookSet = nullptr;
@@ -3255,14 +3261,14 @@ u64 lookAmbient(u64 h, u32 vat, u32 lights) {
     mix(s_sizer.vcdLo), mix(s_sizer.vcdHi), mix(s_sizer.vatA[vat]), mix(s_sizer.vatB[vat]), mix(s_sizer.vatC[vat] ^ vat);
     return h;
 }
-bool lookStart(u64 key, float& scale, u32& wanted) {
+bool lookStart(u64 key, float& scale, u32& wanted, u32 color, const Shine& shine, u32 shadow) {
     if (s_lookCount >= kLooks || s_lookNext + kLookMost > kLookWords) looksForget();
     int i = s_lookBuckets[u32(key >> 40) & 255];
     while (i >= 0 && s_looks[i].key != key) i = s_looks[i].next;
     if (i < 0) return false;
     Look& l = s_looks[i];
     if (!l.good || s_dirty & kDFog || s_passFresh || s_skipDraws || s_tracing || s_bp[0] & 0x80000) return false;
-    if (l.rcs != s_rcs.lost || l.vps != s_vps.lost || l.loader != l.load->id || ((l.frame != u32(s_frames) || l.drops != g_texDrops) && !lookTextures(l))) {
+    if (l.rcs != l.rc->serial || l.vps != l.vp->serial || l.loader != l.load->id || ((l.frame != u32(s_frames) || l.drops != g_texDrops) && !lookTextures(l))) {
         l.key = 0;
         return false;
     }
@@ -3275,19 +3281,45 @@ bool lookStart(u64 key, float& scale, u32& wanted) {
         sendList(s_lookWords + l.at, l.count);
         if (l.vp->at != s16(l.vpAt)) uploadVp(l.vp);
         s_lookSet = &l;
+        s_lookColor = l.color, memcpy(s_lookWeather, l.weather, sizeof s_lookWeather);
     }
     s_rc = l.rc;
+    l.rc->used = l.vp->used = l.load->used = true;
     memcpy(s_hole, l.hole, sizeof s_hole);
-    if (!sameWords(l.weather, reinterpret_cast<const u32(&)[2][2]>(s_konst[2]))) {  // it changes by and by: this part anew
+    if (color != s_lookColor || !sameWords(s_lookWeather, reinterpret_cast<const u32(&)[2][2]>(s_konst[2]))) {  // what differs from mesh to mesh and by and by
         static u32 tev[4][2], konst[4][2];
         memcpy(tev, s_tevReg, sizeof tev), memcpy(konst, s_konst, sizeof konst);
         memcpy(s_tevReg, l.tev, sizeof tev), memcpy(s_konst, l.konst, sizeof l.konst);
+        s_konst[0][0] = (color & 255) << 12 | color >> 24, s_konst[0][1] = (color >> 16 & 255) << 12 | (color >> 8 & 255);
         tevConstants();
         memcpy(s_tevReg, tev, sizeof tev), memcpy(s_konst, konst, sizeof konst);
-        s_lookSet = nullptr;
+        s_lookColor = color, memcpy(s_lookWeather, s_konst[2], sizeof s_lookWeather);
     }
     for (u32 k = 0; k < l.posts; k++) {
+        if (l.post[k][1] == 15) {  // (of fn_7FD3CBEC's, how far from the sun)
+            const u8* const from = g_base + shadow + 0x90;
+            u32* p = constants(reserve(3 + 8), l.post[k][0], 2);
+            for (u32 i = 0; i < 12; i++)
+                if (i < 4 || i > 7) *p++ = gxBe32(from + 4 * i);
+            commit(p);
+            continue;
+        }
         u32* p = constants(reserve(3 + 12), l.post[k][0], 3);
+        if (const u32 row = l.post[k][1]; row == 0 || row == 9) {  // (fn_7FD3C470)
+            const float half = row ? .5f * shine.texel : 0.f;
+            const float* const t = shine.turn;
+            const float m[12] = {t[0] * shine.scale - half, t[1] * shine.scale, t[2] * shine.scale, .5f - half,
+                                 t[3] * shine.scale, t[4] * shine.scale + half, t[5] * shine.scale, .5f - half, 0.f, 0.f, 0.f, 1.f};
+            memcpy(p, m, sizeof m);
+            commit(p + 12);
+            continue;
+        }
+        if (l.post[k][1] == 18) {  // (fn_7FD3CBEC)
+            const u8* const from = g_base + shadow + 0x30;
+            for (u32 i = 0; i < 12; i++) *p++ = gxBe32(from + 4 * i);
+            commit(p);
+            continue;
+        }
         for (u32 r = 0; r < 3; r++, p += 4) memcpy(p, &s_xf[0x500 + 4 * ((l.post[k][1] + r) & 63)], 16);
         commit(p);
     }
@@ -3297,7 +3329,6 @@ bool lookStart(u64 key, float& scale, u32& wanted) {
     memcpy(s_lastFormat, l.load->fmt, sizeof s_lastFormat);
     scale = l.scale, wanted = l.wanted;
     s_look = &l;
-    s_lookHits++;
     return true;
 }
 void lookEnd() {
@@ -3307,7 +3338,7 @@ void lookEnd() {
     s_look = nullptr;
 }
 // After a material was set up the long way, before its first mesh (list: its commands) is drawn
-void lookMake(u64 key, float scale, u32 wanted, u32 list) {
+void lookMake(u64 key, float scale, u32 wanted, u32 color, u32 list) {
     if (s_look || s_skipDraws || s_tracing || s_lookCount >= kLooks || s_lookNext + kLookMost > kLookWords) return;
     const u8* p = physPtr(list, 1);
     if (!p || *p < 0x80 || *p >= 0xC0) return;
@@ -3338,7 +3369,7 @@ void lookMake(u64 key, float scale, u32 wanted, u32 list) {
     s_capture = nullptr;
     const auto rows = [&](u32 row) {
         if (row == 60) return;
-        l.lasting &= row >= 30 && row < 33;  // (that one is the mesh's own; the others may be anything)
+        l.lasting &= row < 33;  // (those are the mesh's own; the others may be anything)
         if (row < 33 || row > 57) return;
         q = constants(q, kCMtx + row, 3);
         for (u32 i = 0; i < 12; i++) *q++ = s_xf[4 * row + i].u;
@@ -3349,11 +3380,15 @@ void lookMake(u64 key, float scale, u32 wanted, u32 list) {
         if (k.type != 4) rows(matrixRow(s_rc->unit[u].coord));
         if (k.post) {
             const u32 row = s_xr[0x50 + s_rc->unit[u].coord].u & 63;
-            if (row == 27 || row == 30) l.post[l.posts][0] = u8(kCPost + 3 * u), l.post[l.posts++][1] = u8(row);  // (the weather's)
-            else if (row != 3 && row != 6) l.lasting = false;                                                     // (those never change)
+            if (row == 27 || row == 30 || row == 0 || row == 9 || row == 18) l.post[l.posts][0] = u8(kCPost + 3 * u), l.post[l.posts++][1] = u8(row);  // (the weather's, the highlights', the shadow's)
+            else if (row != 3 && row != 6) l.lasting = false;  // (those never change)
         }
         if (const u32 z = s_rc->unit[u].shadow) {
-            l.lasting = false;
+            const u32 row = s_xr[0x50 + z - 1].u & 63;
+            if (z == kFarShadow) l.lasting = false;
+            else if (!s_vp->key.depth[u].post) l.lasting = false;
+            else if (row != 15) l.lasting = false;
+            else l.post[l.posts][0] = u8(kCShadowPost + 2 * u), l.post[l.posts++][1] = u8(row);
             if (z != kFarShadow) rows(matrixRow(z - 1));
         }
         const u32 image0 = s_bound[u].regs[2], fmt = image0 >> 20 & 15;
@@ -3371,14 +3406,15 @@ void lookMake(u64 key, float scale, u32 wanted, u32 list) {
     memcpy(s_lookWords + l.at, words, 4 * l.count);
     s_lookNext += l.count;
     l.rc = s_rc, l.vp = s_vp, l.load = s_load, l.loader = s_load->id, l.vpAt = u32(s_vp->at), l.part = s_part;
-    l.rcs = s_rcs.lost, l.vps = s_vps.lost, l.frame = u32(s_frames), l.drops = g_texDrops;
+    l.rcs = s_rc->serial, l.vps = s_vp->serial, l.frame = u32(s_frames), l.drops = g_texDrops;
     memcpy(l.copy, s_boundCopy, sizeof s_boundCopy);
     memcpy(l.bound, s_bound, sizeof s_bound);
     memcpy(l.hole, s_hole, sizeof s_hole);
     memcpy(l.tev, s_tevReg, sizeof l.tev), memcpy(l.konst, s_konst, sizeof l.konst), memcpy(l.weather, s_konst[2], sizeof l.weather);
+    l.color = color;
     l.good = true;
     s_lookSet = &l;
-    s_lookMade++;
+    s_lookColor = l.color, memcpy(s_lookWeather, l.weather, sizeof s_lookWeather);
 }
 
 void groundRoom(u32 guest, u32 vertices) {
@@ -3419,6 +3455,14 @@ GroundVertex* groundStart(u32 guest) {
     commit(put(p, kBreakVertexCache, 0));
     return s_ground.buffer[s_ground.now];
 }
+
+// Where the textures of the ground's squares are, next to each other: looked up in earnest every fourth time
+namespace {
+struct Square {
+    u32 image, like, offset, format, until, drops;  // like: size and palette
+};
+Square s_squares[512];
+}  // namespace
 
 bool groundDraw(GroundPiece* piece, u32 count, int matrix) {
     if (!count || s_skipDraws || bits(s_bp[0], 14, 2) == 3) return true;
@@ -3479,9 +3523,16 @@ bool groundDraw(GroundPiece* piece, u32 count, int matrix) {
                 if (g.image != image && own.count) {
                     s_bp[0x94] = image = g.image;
                     if (!(alike && g.offset)) {
-                        const Tex* t = texGet(s_bp[0x88], s_bp[0x94], s_bp[0x98], levels);
-                        g.offset = t && own.take(*t) ? t->offset : 0;
-                        if (g.offset) g.format = t->format;
+                        const u32 like = s_bp[0x88] ^ s_bp[0x98] << 7 ^ levels << 28;
+                        Square& q = s_squares[(image ^ image >> 9) & 511];
+                        if (q.image == image && q.like == like && q.drops == g_texDrops && q.until > u32(s_frames)) {
+                            g.offset = q.offset, g.format = q.format;
+                        } else {
+                            const Tex* t = texGet(s_bp[0x88], image, s_bp[0x98], levels);
+                            g.offset = t && own.take(*t) ? t->offset : 0;
+                            if (g.offset) g.format = t->format;
+                            if (g.offset && texStays(*t)) q = {image, like, t->offset, t->format, u32(s_frames) + 4, g_texDrops};
+                        }
                         if (!g.offset) {
                             s_dirty |= kDTex | kDTev, s_tevTex = true;
                             flushState();

@@ -17,9 +17,13 @@ void meshList(u32 addr, u32 size);                        // a display list
 // up; lookAmbient adds what the chip's registers have to do with it. What is pending has gone to the renderer. wanted: the
 // pictures that material asked the game to make for the next frame (RenderState::mWanted).
 u64 lookAmbient(u64 key, u32 format, u32 lights);
-bool lookStart(u64 key, float& scale, u32& wanted);  // true: meshes are drawn with it, until lookEnd
+// shine: the turn of the matrix of highlights (coordinates' matrices 64 and 73 here), and how large these two are now
+struct Shine {
+    float turn[9], scale, texel;
+};
+bool lookStart(u64 key, float& scale, u32& wanted, u32 color, const Shine& shine, u32 shadow);  // true: meshes are drawn with it, until lookEnd
 void lookEnd();
-void lookMake(u64 key, float scale, u32 wanted, u32 list);  // (of its first mesh) after the game has set it up
+void lookMake(u64 key, float scale, u32 wanted, u32 color, u32 list);  // (of its first mesh) after the game has set it up
 
 void konst(u32 number, u32 rgba);                         // a color constant of the combiners
 

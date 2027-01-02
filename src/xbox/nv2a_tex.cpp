@@ -956,6 +956,10 @@ bool texGiveBack(bool anyway) {
     return true;
 }
 
+bool texStays(const Tex& t) {
+    const u32 at = u32(reinterpret_cast<const u8*>(&t) - reinterpret_cast<const u8*>(s_entries));
+    return at < sizeof s_entries && s_entries[at / sizeof(Entry)].kind == kInPlace;
+}
 const Tex* texGet(u32 image0, u32 image3, u32 tlutReg, u32 levels) {
     const u32 addr = (image3 & 0x1FFFFF) << 5, fmt = (image0 >> 20) & 15;
     const u32 w = (image0 & 0x3FF) + 1, h = ((image0 >> 10) & 0x3FF) + 1;
