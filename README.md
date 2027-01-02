@@ -1,5 +1,7 @@
 # Red Two
 
+[![Original Xbox sleeve fan artwork](docs/artwork/xbox-full-sleeve.jpg)](docs/artwork/)
+
 [![release](https://img.shields.io/github/v/release/gminustwo/red_two?filter=v%2A&sort=semver&display_name=tag&label=release&color=orange)](https://github.com/gminustwo/red_two/releases/latest)
 [![downloads](https://img.shields.io/github/downloads/gminustwo/red_two/total?label=downloads&color=brightgreen)](https://github.com/gminustwo/red_two/releases)
 [![Discord](https://img.shields.io/discord/1574134109800894704?label=Discord&logo=discord&logoColor=white&color=5865F2)](https://discord.gg/cc65jQwbqG)
