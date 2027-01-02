@@ -49,13 +49,47 @@ struct Look {  // what the meshes of a call have in common
 
 constexpr u32 kDraw = 0x7FE05C18;  // lbl_7FE05C18, the MeshDraw all use
 
+// The next two set up for the chip how vertices are sent, and mostly as it is already. What they came to is kept, to see that
+struct Sent {  // what the game believes it has sent
+    u32 low, high, type, has;
+    void read(u32 gx) { low = get32(gx + 0x14), high = get32(gx + 0x18), type = get32(gx + 0x418), has = get16(gx + 0x41C); }
+    bool operator==(const Sent& s) const { return !((low ^ s.low) | (high ^ s.high) | (type ^ s.type) | (has ^ s.has)); }
+};
 void descriptors(Ctx& c, u32 f) {  // MeshSetDescriptors
+    static struct {
+        u32 flags;
+        Sent is;
+    } s_known[32] = {};
+    const u32 gx = get32(c.r[13] - 21056);
+    auto& k = s_known[(f ^ f >> 11) & 31];
+    Sent now;
+    now.read(gx);
+    if (k.flags == (f | 1u << 16) && k.is == now) return;
     call(c, 0x800322F4);
     if (f & kMatrices) call(c, 0x80031E54, 0, 1);
     call(c, 0x80031E54, 9, f & kPos16 ? 3 : 2);
     call(c, 0x80031E54, f & kTangents ? 25 : 10, f & kNormal16 ? 3 : 2);
     if (f & kColors) call(c, 0x80031E54, 11, f & kColor16 ? 3 : 2);
     if (f & kTexCoords) call(c, 0x80031E54, 13, f & kTex16 ? 3 : 2);
+    k.flags = f | 1u << 16, k.is.read(gx);
+}
+void formats(Ctx& c, u32 batch) {  // MeshSetFormats
+    static struct {
+        u32 bits, a, b, c;
+        u8 strides[3], of;
+    } s_known[64] = {};
+    const u32 gx = get32(c.r[13] - 21056), count = get8(batch + 0x0B);
+    const auto slot = [&](u32 i) -> auto& { return s_known[((get32(batch + 0x0C + 4 * i) ^ i << 27) * 0x9E3779B1u) >> 26]; };
+    bool same = true;
+    for (u32 i = 0; i < count && same; i++) {
+        const auto& k = slot(i);
+        same = k.of == i + 1 && k.bits == get32(batch + 0x0C + 4 * i) && k.a == get32(gx + 0x1C + 4 * i) && k.b == get32(gx + 0x3C + 4 * i) && k.c == get32(gx + 0x5C + 4 * i) &&
+               k.strides[0] == get8(kDraw + i) && k.strides[1] == get8(kDraw + 8 + i) && k.strides[2] == get8(kDraw + 16 + i);
+    }
+    if (same) return;
+    call(c, 0x7FD28640, kDraw, batch);
+    for (u32 i = 0; i < count; i++)
+        slot(i) = {get32(batch + 0x0C + 4 * i), get32(gx + 0x1C + 4 * i), get32(gx + 0x3C + 4 * i), get32(gx + 0x5C + 4 * i), {u8(get8(kDraw + i)), u8(get8(kDraw + 8 + i)), u8(get8(kDraw + 16 + i))}, u8(i + 1)};
 }
 void arraysOf(gfx::MeshArrays& arrays, u32 mesh) {  // where a mesh's vertices are
     const u32 list = get32(mesh + 0x24), format = get8(list) & 7;
@@ -72,12 +106,38 @@ bool settle(u32 gx, Ctx& c) {
     return gxDirect();
 }
 
+// Everything the game's own function for a material (fn_7FD34F94) looks at; 0: one that is not kept
+u64 lookKey(const Look& l, u32 colors, bool fog, u32 meshFlags, u32 format) {
+    const u32 kind = get32(l.material + 0x10), textures = get32(l.material + 0x30);
+    const u32 renderer = get32(0x80096200), state = get32(0x80096208), mainLight = get8(0x80096191);
+    if (kind > 27 || textures > 4 || get32(state + 0xE4)) return 0;  // (mReflection)
+    if (kind >= 24 && mainLight && get8(renderer + 0x190)) return 0;  // (it would send that light first)
+    u64 h = l.material;
+    const auto mix = [&](u32 v) { h = (h << 5 | h >> 59) * 0x85EBCA77C2B2AE3Dull + v; };
+    const u32* const m = reinterpret_cast<const u32*>(at(l.material));
+    for (u32 i = 4; i < 13; i++) mix(m[i]);
+    for (u32 t = 0; t < textures; t++)
+        for (u32 i = 13 + 13 * t, k = 0; k < 13; k++)
+            if (k != 9) mix(m[i + k]);  // (that one is when it was used last, for the cache of textures)
+    mix(m[0x41]), mix(m[0x42]), mix(m[0x43]);
+    mix(get32(l.color)), mix(l.shadow), mix(fbits(float(l.fade))), mix(l.detail | colors << 8 | u32(fog) << 9 | u32(l.boned) << 10 | mainLight << 11), mix(meshFlags);
+    mix(get32(renderer + 0x6C)), mix(get32(renderer + 0x1E0)), mix(get8(renderer + 0x74) | get8(renderer + 0x1D4) << 8);
+    const u32 weather = get32(0x80096180), lights = get32(0x800961A0);
+    mix(get32(weather)), mix(get32(weather + 4)), mix(getf(weather + 0xAC) > 0.f), mix(lights), mix(get32(lights + 8));
+    mix(get32(0x800961A8)), mix(get32(0x800961AC)), mix(get32(0x800961B0)), mix(get32(0x8009619C));
+    return gfx::lookAmbient(h, format, get32(0x800961A8) | 0x80) | 1;
+}
+
 void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
     const u32 gx = get32(c.r[13] - 21056);
     const bool fog = l.flags & 0x100 && get32(get32(0x80096180)) == 1;
     u32 vertexFlags = 0xFFFF, lastAlpha = ~0u, lastColors = ~0u;
     float scale = 0.f, sentScale = 0.f;
     bool settled = false, direct = false;  // (nothing of the game's is on its way; and the chip takes what comes)
+    u64 look = 0;                          // to be kept
+    u32 wanted = 0;
+    u32 format = 0;
+    bool kept = false;                     // drawn with one that was: the game has not set anything up
     gfx::MeshArrays arrays{};
     for (const Item* const end = item + count; item < end; item++) {
         const u32 mesh = get32(item->ref + 4), f = get16(mesh + 4);
@@ -85,6 +145,8 @@ void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
             const u32 next = get32(item[1].ref + 4);
             simd::ahead(at(next)), simd::ahead(at(next + 32));
         }
+        const u32 list = get32(mesh + 0x24);
+        if (kept && (vertexFlags != f || format != (get8(list) & 7u))) lastAlpha = ~0u;
         if (vertexFlags != f) {
             vertexFlags = f;
             settled = false;
@@ -95,18 +157,36 @@ void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
             lastAlpha = item->alpha, lastColors = colors;
             settled = false;
             wr8(l.color + 3, item->alpha);
-            c.f[1] = l.fade, c.ps1[1] = l.fade;
-            call(c, 0x7FD34F94, l.material, l.color, colors, l.shadow, l.detail, fog);
-            scale = float(c.f[1]);
+            gfx::lookEnd();
+            look = 0;
+            direct = settle(gx, c);
+            format = get8(list) & 7;
+            if (direct) look = lookKey(l, colors, fog, f, format);
+            kept = look && gfx::lookStart(look, scale, wanted);
+            const u32 wants = get32(0x80096208) + 4;  // RenderState::mWanted
+            if (kept) {
+                look = 0, settled = true;
+                if (wanted) wr16(wants, u16(get16(wants) | wanted));
+            } else {
+                const u32 before = get16(wants);
+                wr16(wants, 0);
+                c.f[1] = l.fade, c.ps1[1] = l.fade;
+                call(c, 0x7FD34F94, l.material, l.color, colors, l.shadow, l.detail, fog);
+                scale = float(c.f[1]);
+                wanted = get16(wants);
+                wr16(wants, u16(before | wanted));
+            }
         }
         if (!settled) {
+            gfx::lookEnd();
             settled = true;
             if (l.boned && get32(gx + 0x80) & 0x3F) call(c, 0x8003785C, 0);  // which matrix (vertices with one of their own do not ask)
             direct = settle(gx, c);
         }
-        const u32 list = get32(mesh + 0x24);
         arraysOf(arrays, mesh);
         direct ? gfx::meshArrays(arrays) : sendArrays(arrays);
+        if (look && direct) gfx::lookMake(look, scale, wanted, list);
+        look = 0;
         // the matrices
         if (l.boned) {
             const u32 bones = get16(mesh), table = get32(mesh + 0x0C);
@@ -130,6 +210,7 @@ void meshesDraw(Ctx& c, const Item* item, u32 count, const Look& l) {
         if (direct) gfx::meshList(list, size);
         else gp8(0x40), gp32(list), gp32(size);
     }
+    gfx::lookEnd();
 }
 
 
@@ -402,7 +483,7 @@ void hle_ModelBodyDraw(Ctx& c) {
                 if (late.count && numLate < 128) numLate++;
             }
             if (!count) continue;
-            if (first) call(c, 0x7FD28640, kDraw, batch);  // MeshSetFormats
+            if (first) formats(c, batch);
             first = false;
             look.material = materials + 0x110 * get16(piece + 4);
             meshesDraw(c, s_items, count, look);
@@ -414,7 +495,7 @@ void hle_ModelBodyDraw(Ctx& c) {
     batch = 0;
     for (u32 i = 0; i < numLate; i++) {
         const Late& late = s_late[i];
-        if (batch != late.batch) call(c, 0x7FD28640, kDraw, batch = late.batch);
+        if (batch != late.batch) formats(c, batch = late.batch);
         look.material = materials + 0x110 * get16(late.piece + 4);
         meshesDraw(c, late.items, late.count, look);
     }
@@ -479,7 +560,7 @@ void hle_StaticModelBodyDraw(Ctx& c) {
     put32(color, get32(model + 0x0C));
     Look look{color, 0, flags, 0, detail, 0., false, 0, normals};
     for (; batch; batch = get32(batch)) {
-        call(c, 0x7FD28640, kDraw, batch);  // MeshSetFormats
+        formats(c, batch);
         for (u32 piece = get32(batch + 4); piece; piece = get32(piece)) {
             u32 count = 0;
             for (u32 ref = get32(piece + 8); ref && count < kItems; ref = get32(ref)) s_items[count++] = {ref, alpha};
@@ -509,7 +590,7 @@ void staticModelsDraw(Ctx& c, u32 model, const StaticPlace* const* places, u32 c
     u32 last = 0;
     for (const u32 part : {4u, 8u})  // solid, see-through
         for (u32 batch = get32(geometry + part); batch; batch = get32(batch)) {
-            call(c, 0x7FD28640, kDraw, batch);  // MeshSetFormats
+            formats(c, batch);
             for (u32 piece = get32(batch + 4); piece; piece = get32(piece))
                 for (u32 ref = get32(piece + 8); ref; ref = get32(ref)) {
                     const u32 mesh = get32(ref + 4), f = get16(mesh + 4), list = get32(mesh + 0x24), size = get32(mesh + 0x28);

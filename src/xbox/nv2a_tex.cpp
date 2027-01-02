@@ -84,6 +84,9 @@ u32 s_tlutNext = 0;
 
 inline u32 bucketOf(u64 key) { return (u32(key ^ (key >> 21) ^ (key >> 43)) * 0x9E3779B1u) >> 22; }
 
+}  // namespace
+u32 g_texDrops = 0;
+namespace {
 void unlink(int i) {
     s16* p = &s_buckets[bucketOf(s_entries[i].key)];
     while (*p >= 0 && *p != i) p = &s_entries[*p].next;
@@ -93,6 +96,7 @@ void unlink(int i) {
 void drop(int i) {
     Entry& e = s_entries[i];
     unlink(i);
+    g_texDrops++;
     for (u32 g = e.at; g < e.at + e.count; g++) s_bits[g >> 5] &= ~(1u << (g & 31));
     s_usedGranules -= e.count;
     if (e.kind == kCopy) s_changes++;

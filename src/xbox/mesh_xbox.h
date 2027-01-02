@@ -13,6 +13,14 @@ void meshRows(u32 at, const float* from, u32 n);              // whole rows to w
 void meshNormals(u32 row, const float* from, float scale);    // nine numbers
 void meshList(u32 addr, u32 size);                        // a display list
 
+// What a material came to, kept (gfx_xbox.cpp, looks): key stands for the material and all the game looks at when it sets it
+// up; lookAmbient adds what the chip's registers have to do with it. What is pending has gone to the renderer. wanted: the
+// pictures that material asked the game to make for the next frame (RenderState::mWanted).
+u64 lookAmbient(u64 key, u32 format, u32 lights);
+bool lookStart(u64 key, float& scale, u32& wanted);  // true: meshes are drawn with it, until lookEnd
+void lookEnd();
+void lookMake(u64 key, float scale, u32 wanted, u32 list);  // (of its first mesh) after the game has set it up
+
 void konst(u32 number, u32 rgba);                         // a color constant of the combiners
 
 // How far the finer models of the ground reach, as a part of what the game asks for (gfx_xbox.cpp chooseDetail)

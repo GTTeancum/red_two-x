@@ -28,6 +28,7 @@ void texTlutLoad(u32 tmem, u32 addr, u32 entries);  // BP 0x65
 // Whether the CMPR texture at an image3 register's address has a Tex::hole, and how often that changed
 bool texHoled(u32 image3);
 extern u32 g_texHoleGen;
+extern u32 g_texDrops;  // how often a texture has left its place
 extern void (*g_texBeforeWait)();  // called before it waits for the GPU to be done with this frame's textures
 void texFrameEnd(u32 fence);       // everything used since the last call is behind this mark
 void texInvalidate();              // BP 0x66: the game says textures in memory changed

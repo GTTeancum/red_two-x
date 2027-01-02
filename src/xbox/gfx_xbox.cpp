@@ -116,6 +116,12 @@ enum : u32 {
     kDAll = (1 << 16) - 1,
 };
 u32 s_dirty = kDAll;
+// What a material sets (the rest lies around it: where things are, lights, fog)
+constexpr u32 kDLook = kDVp | kDFormat | kDChan | kDTev | kDTevConst | kDTex | kDPixel | kDMisc | kDPost | kDPass;
+struct Look;
+const Look* s_look = nullptr;     // drawing goes on with what is kept in this one, not with the registers (lookStart)
+const Look* s_lookSet = nullptr;  // the one the chip is still set to
+u32 s_lookLater = 0;              // what of s_dirty waits for lookEnd
 bool s_tevTex = true;  // with kDTev: the kind of a texture, or something else that is in none of the registers, has changed
 u32 s_mtxDirty[2] = {~0u, ~0u};
 u32 s_nrmDirty = ~0u;
@@ -211,6 +217,7 @@ template <class T, int Max> struct Programs {
     T* list[Max];
     int count = 0;
     u32 generation = 0;  // (changes whenever one is made: another may have gone for it)
+    u32 lost = 0;        // how often one has
 
     // the program for the key (hash: of it); null: to be generated, made says where
     template <class K> T* find(const K& k, u32 hash, T*& made) {
@@ -222,6 +229,7 @@ template <class T, int Max> struct Programs {
             list[i = count++] = new T;
         } else {  // full: they go round
             i = int(clock++ % Max);
+            lost++;
             for (s16& b : bucket)
                 for (s16* q = &b; *q; q = &next[*q - 1])
                     if (*q == i + 1) {
@@ -276,7 +284,7 @@ void loadVp(VpProgram* v) {
         for (int i = 0; i < n; i += 8) {
             const int k = std::min(8, n - i);
             *p++ = R2_M(NV097_SET_TRANSFORM_PROGRAM, 4 * k);
-            memcpy(p, v->code + 4 * i, 16 * k);
+            simd::copyOut(p, v->code + 4 * i, 4 * k);
             p += 4 * k;
         }
         r2gpu_commit(p);
@@ -822,7 +830,8 @@ bool bindTextures(VpKey& k, bool look = false);
 void unbind();
 
 u8 s_lightFlags[8];  // VpKey::lightFlags of each light
-u32 s_lightNew = 255;  // a bit a light written since
+u32 s_lightNew = 255;   // a bit a light written since
+u32 s_lightSend = 255;  // those the chip does not have yet
 void lightsLook() {
     for (; s_lightNew; s_lightNew &= s_lightNew - 1) {
         const u32 l = u32(__builtin_ctz(s_lightNew));
@@ -979,21 +988,22 @@ void selectPrograms() {
             s_dirty |= kDVp | kDFormat | kDTex | kDTevConst;
             u32* p = reserve(64);
             const u32 n = r->count;
+            const auto put = [&](const u32* from) { for (u32 i = 0; i < n; i++) *p++ = from[i]; };
             *p++ = R2_M(NV097_SET_COMBINER_ALPHA_ICW, n);
-            memcpy(p, r->alphaIn, 4 * n), p += n;
+            put(r->alphaIn);
             *p++ = R2_M(NV097_SET_COMBINER_SPECULAR_FOG_CW0, 2);
             *p++ = r->final0;
             *p++ = r->final1;
             *p++ = R2_M(NV097_SET_COMBINER_ALPHA_OCW, n);
-            memcpy(p, r->alphaOut, 4 * n), p += n;
+            put(r->alphaOut);
             *p++ = R2_M(NV097_SET_COMBINER_COLOR_ICW, n);
-            memcpy(p, r->colorIn, 4 * n), p += n;
+            put(r->colorIn);
             *p++ = R2_M(NV097_SET_COMBINER_COLOR_OCW, n);
-            memcpy(p, r->colorOut, 4 * n), p += n;
-            p = put(p, NV097_SET_COMBINER_CONTROL, n | (1u << 8) | (1u << 12) | (1u << 16));
+            put(r->colorOut);
+            p = gfx::put(p, NV097_SET_COMBINER_CONTROL, n | (1u << 8) | (1u << 12) | (1u << 16));
             u32 modes = 0;
             for (u32 u = 0; u < r->units; u++) modes |= (r->unit[u].shadow ? 2u : 1u) << (5 * u);  // 2D, projective; with a third component, for a shadow map's comparison
-            p = put(p, NV097_SET_SHADER_STAGE_PROGRAM, modes);
+            p = gfx::put(p, NV097_SET_SHADER_STAGE_PROGRAM, modes);
             commit(p);
         }
         s_dirty &= ~(kDTev | kDPass);
@@ -1099,6 +1109,7 @@ struct Bound {
 };
 Bound s_bound[4];  // the registers the units' textures were bound for; the first is ~0 when they have to be again
 void unbind() {
+    s_lookSet = nullptr;
     for (Bound& b : s_bound) b.regs[0] = ~0u;
 }
 u32 s_hole[4];  // the units' Tex::hole
@@ -1239,7 +1250,19 @@ void tevConstants() {  // the combiners' factors
 
 u32 s_zControl = 1;
 
+void flushAll();
 void flushState() {
+    if (!(s_dirty & ~(kDMtx | kDTevConst)) && !s_lightNew && (s_load->normal || !s_vp->key.normal)) {  // (most often)
+        if (s_load->normal) s_setNormal = ~0u;
+        if (s_dirty & kDMtx) flushMatrices();
+        if (s_dirty & kDTevConst) tevConstants(), s_lookSet = nullptr;
+        s_dirty = 0;
+        return;
+    }
+    flushAll();
+}
+void flushAll() {
+    if (!s_look) s_lookSet = nullptr;
     selectPrograms();
     if (s_load->normal) s_setNormal = ~0u;
     else if (s_vp->key.normal && s_lastNormal != s_setNormal) {
@@ -1357,7 +1380,8 @@ void flushState() {
         commit(p);
     }
     if (d & kDLight) {
-        for (u32 l = 0; l < 8; l++) {
+        for (; s_lightSend; s_lightSend &= s_lightSend - 1) {
+            const u32 l = u32(__builtin_ctz(s_lightSend));
             const Word* w = &s_xf[0x600 + 16 * l];
             u32* p = reserve(3 + 20);
             p = constants(p, kCLight + 5 * l, 5);
@@ -1505,6 +1529,7 @@ void flushState() {
     }
     static u32 holeGen = 0;  // (a texture just converted: the next draw's combiners know about it)
     s_dirty = holeGen != g_texHoleGen ? kDTev : 0;
+    if (s_look) s_lookLater |= s_dirty, s_dirty = 0;
     s_tevTex |= s_dirty != 0;
     holeGen = g_texHoleGen;
 }
@@ -2963,7 +2988,7 @@ void xf(u32 at, const u8* d, u32 n) {
             if (at < 0x100) s_mtxDirty[at >> 7] |= 1u << (at >> 2 & 31), s_dirty |= kDMtx;
             else if (at >= 0x400 && at < 0x460) s_nrmDirty |= 1u << ((at - 0x400) / 3), s_dirty |= kDMtx;
             else if (at >= 0x500 && at < 0x600) s_dirty |= kDPost;
-            else if (at >= 0x600) s_dirty |= kDLight, s_lightNew |= 1u << (at >> 4 & 7);
+            else if (at >= 0x600) s_dirty |= kDLight, s_lightNew |= 1u << (at >> 4 & 7), s_lightSend |= 1u << (at >> 4 & 7);
         } else if (at >= 0x1000 && at < 0x1060) {
             const u32 r = at - 0x1000;
             if (!set(s_xr[r].u, v)) continue;
@@ -3165,6 +3190,197 @@ void meshList(u32 addr, u32 size) {
     if (p && size && !drawList(addr, p, size)) run(p, size, true);
 }
 
+
+// --- looks ----------------------------------------------------------------------------------------
+// Most models share their materials with others, and have them for many frames. What a material came to on the chip, words
+// and all, is kept; the next time neither the game sets it up (some thousand instructions and forty commands) nor is it
+// worked out here. The registers then are not what the chip is set to: they stay as the game left them, and after the
+// meshes everything a look touches counts as changed.
+namespace {
+struct Look {
+    u64 key;          // 0: gone
+    s16 next;
+    bool good;        // false: more passes than one, drawn the long way
+    bool lasting;     // for other frames as well
+    u8 vat, posts;
+    u16 part, wanted;
+    u8 post[4][2];    // rows of matrices after the coordinates' that the game sets for a frame: to which constant, from which row
+    u32 at, count;    // s_lookWords
+    RcProgram* rc;
+    VpProgram* vp;
+    Loader* load;
+    u32 loader, vpAt, rcs, vps;
+    u32 frame, drops;  // when its textures were looked at
+    u32 rows[2];       // matrix rows in it
+    u32 tev[4][2], konst[2][2], weather[2][2];  // the registers its constants were made from
+    float scale;
+    Tex copy[4];
+    Bound bound[4];
+    u32 hole[4];
+};
+constexpr u32 kLooks = 320, kLookWords = 40 * 1024, kLookMost = 640;
+Look s_looks[kLooks];
+u32 s_lookWords[kLookWords];
+s16 s_lookBuckets[256];
+u32 s_lookCount = kLooks, s_lookNext = 0;
+u32 s_lookHits = 0, s_lookMade = 0;
+
+void looksForget() {
+    s_lookCount = s_lookNext = 0, s_lookSet = nullptr;
+    memset(s_lookBuckets, 0xFF, sizeof s_lookBuckets);
+}
+// Whether its textures are still what and where they were (and this frame uses them)
+bool lookTextures(Look& l) {
+    if (!l.lasting) return false;
+    for (u32 u = 0; u < l.rc->units; u++) {
+        const u32* r = l.bound[u].regs;
+        const u32 levels = bits(r[0], 5, 2) && bits(r[1], 8, 8) > 0 ? (bits(r[1], 8, 8) + 15) / 16 + 1 : 1;
+        const Tex *t = texGet(r[2], r[3], r[4], levels), &c = l.copy[u];
+        if (!t) t = texWhite();
+        if (!t || t->offset != c.offset || t->format != c.format || t->pitchReg != c.pitchReg || t->rect != c.rect || t->hole != c.hole) return false;
+    }
+    l.frame = u32(s_frames), l.drops = g_texDrops;
+    return true;
+}
+}  // namespace
+
+u64 lookAmbient(u64 h, u32 vat, u32 lights) {
+    if (s_lightNew) lightsLook();
+    const auto mix = [&](u32 v) { h = (h << 5 | h >> 59) * 0x85EBCA77C2B2AE3Dull + v; };
+    u32 f = 0;
+    for (u32 l = 0; l < 8; l++)
+        if (lights >> l & 1) f |= u32(s_lightFlags[l]) << 2 * l;
+    mix(f);
+    mix((s_bp[0x43] & 7) | bits(s_bp[0xF1], 21, 3) << 3 | (s_bp[0x41] & 0x18) << 8 | (s_xr[0x12].u & 1) << 16 | u32(s_negative) << 20);
+    mix(s_sizer.vcdLo), mix(s_sizer.vcdHi), mix(s_sizer.vatA[vat]), mix(s_sizer.vatB[vat]), mix(s_sizer.vatC[vat] ^ vat);
+    return h;
+}
+bool lookStart(u64 key, float& scale, u32& wanted) {
+    if (s_lookCount >= kLooks || s_lookNext + kLookMost > kLookWords) looksForget();
+    int i = s_lookBuckets[u32(key >> 40) & 255];
+    while (i >= 0 && s_looks[i].key != key) i = s_looks[i].next;
+    if (i < 0) return false;
+    Look& l = s_looks[i];
+    if (!l.good || s_dirty & kDFog || s_passFresh || s_skipDraws || s_tracing || s_bp[0] & 0x80000) return false;
+    if (l.rcs != s_rcs.lost || l.vps != s_vps.lost || l.loader != l.load->id || ((l.frame != u32(s_frames) || l.drops != g_texDrops) && !lookTextures(l))) {
+        l.key = 0;
+        return false;
+    }
+    if (s_running) runEnd();
+    endBatch();
+    if (s_dirty & kDMtx && ((s_mtxDirty[0] & l.rows[0]) | (s_mtxDirty[1] & l.rows[1]))) flushMatrices();
+    s_lookLater = (s_dirty & kDLook) | kDLook;
+    s_dirty &= ~kDLook;
+    if (s_lookSet != &l) {
+        sendList(s_lookWords + l.at, l.count);
+        if (l.vp->at != s16(l.vpAt)) uploadVp(l.vp);
+        s_lookSet = &l;
+    }
+    s_rc = l.rc;
+    memcpy(s_hole, l.hole, sizeof s_hole);
+    if (!sameWords(l.weather, reinterpret_cast<const u32(&)[2][2]>(s_konst[2]))) {  // it changes by and by: this part anew
+        static u32 tev[4][2], konst[4][2];
+        memcpy(tev, s_tevReg, sizeof tev), memcpy(konst, s_konst, sizeof konst);
+        memcpy(s_tevReg, l.tev, sizeof tev), memcpy(s_konst, l.konst, sizeof l.konst);
+        tevConstants();
+        memcpy(s_tevReg, tev, sizeof tev), memcpy(s_konst, konst, sizeof konst);
+        s_lookSet = nullptr;
+    }
+    for (u32 k = 0; k < l.posts; k++) {
+        u32* p = constants(reserve(3 + 12), l.post[k][0], 3);
+        for (u32 r = 0; r < 3; r++, p += 4) memcpy(p, &s_xf[0x500 + 4 * ((l.post[k][1] + r) & 63)], 16);
+        commit(p);
+    }
+    s_vp = l.vp, s_load = l.load, s_part = l.part, s_pass = 0, s_passes = 1, s_vatIndex = l.vat;
+    memcpy(s_boundCopy, l.copy, sizeof s_boundCopy);
+    memcpy(s_bound, l.bound, sizeof s_bound);
+    memcpy(s_lastFormat, l.load->fmt, sizeof s_lastFormat);
+    scale = l.scale, wanted = l.wanted;
+    s_look = &l;
+    s_lookHits++;
+    return true;
+}
+void lookEnd() {
+    if (!s_look) return;
+    s_dirty |= s_lookLater;
+    if (s_look->rows[0] | s_look->rows[1]) s_mtxDirty[0] |= s_look->rows[0], s_mtxDirty[1] |= s_look->rows[1], s_dirty |= kDMtx;
+    s_look = nullptr;
+}
+// After a material was set up the long way, before its first mesh (list: its commands) is drawn
+void lookMake(u64 key, float scale, u32 wanted, u32 list) {
+    if (s_look || s_skipDraws || s_tracing || s_lookCount >= kLooks || s_lookNext + kLookMost > kLookWords) return;
+    const u8* p = physPtr(list, 1);
+    if (!p || *p < 0x80 || *p >= 0xC0) return;
+    Look& l = s_looks[s_lookCount];
+    l.key = key, l.good = l.lasting = false, l.scale = scale, l.wanted = u16(wanted), l.vat = *p & 7;
+    if (s_passFresh) choosePlace();
+    if (s_running) runEnd();
+    endBatch();
+    toPass(0);
+    if (s_vatIndex != l.vat) s_vatIndex = l.vat, s_dirty |= kDFormat;
+    flushAll();
+    const int b = int(key >> 40) & 255;
+    l.next = s_lookBuckets[b], s_lookBuckets[b] = s16(s_lookCount++);
+    if (s_passes != 1 || s_dirty || s_load->ground || s_bp[0] & 0x80000) return;
+    // once more, all of it
+    static u32 words[2048];
+    RcProgram* const rc = s_rc;
+    VpProgram* const vp = s_vp;
+    s_capture = words;
+    s_rc = nullptr, s_vp = nullptr;
+    unbind();
+    memset(s_lastFormat, 0xFF, sizeof s_lastFormat);
+    s_dirty = kDLook;
+    flushAll();
+    l.rows[0] = l.rows[1] = 0, l.posts = 0;
+    l.lasting = true;
+    u32* q = s_capture;
+    s_capture = nullptr;
+    const auto rows = [&](u32 row) {
+        if (row == 60) return;
+        l.lasting &= row >= 30 && row < 33;  // (that one is the mesh's own; the others may be anything)
+        if (row < 33 || row > 57) return;
+        q = constants(q, kCMtx + row, 3);
+        for (u32 i = 0; i < 12; i++) *q++ = s_xf[4 * row + i].u;
+        for (u32 r = row; r < row + 3; r++) l.rows[r >> 5] |= 1u << (r & 31);
+    };
+    for (u32 u = 0; u < s_rc->units; u++) {
+        const VpKey::Unit& k = s_vp->key.unit[u];
+        if (k.type != 4) rows(matrixRow(s_rc->unit[u].coord));
+        if (k.post) {
+            const u32 row = s_xr[0x50 + s_rc->unit[u].coord].u & 63;
+            if (row == 27 || row == 30) l.post[l.posts][0] = u8(kCPost + 3 * u), l.post[l.posts++][1] = u8(row);  // (the weather's)
+            else if (row != 3 && row != 6) l.lasting = false;                                                     // (those never change)
+        }
+        if (const u32 z = s_rc->unit[u].shadow) {
+            l.lasting = false;
+            if (z != kFarShadow) rows(matrixRow(z - 1));
+        }
+        const u32 image0 = s_bound[u].regs[2], fmt = image0 >> 20 & 15;
+        if (fmt >= 8 && fmt <= 10) l.lasting = false;  // (its palette is known by where it was loaded last)
+    }
+    l.count = u32(q - words);
+    if (s_rc != rc || s_vp != vp || s_passes != 1 || l.count > kLookMost) {
+        s_dirty |= kDLook;  // (something has gone for it: as if nothing was known)
+        s_rc = nullptr, s_vp = nullptr;
+        unbind();
+        return;
+    }
+    s_dirty = 0;
+    l.at = s_lookNext;
+    memcpy(s_lookWords + l.at, words, 4 * l.count);
+    s_lookNext += l.count;
+    l.rc = s_rc, l.vp = s_vp, l.load = s_load, l.loader = s_load->id, l.vpAt = u32(s_vp->at), l.part = s_part;
+    l.rcs = s_rcs.lost, l.vps = s_vps.lost, l.frame = u32(s_frames), l.drops = g_texDrops;
+    memcpy(l.copy, s_boundCopy, sizeof s_boundCopy);
+    memcpy(l.bound, s_bound, sizeof s_bound);
+    memcpy(l.hole, s_hole, sizeof s_hole);
+    memcpy(l.tev, s_tevReg, sizeof l.tev), memcpy(l.konst, s_konst, sizeof l.konst), memcpy(l.weather, s_konst[2], sizeof l.weather);
+    l.good = true;
+    s_lookSet = &l;
+    s_lookMade++;
+}
+
 void groundRoom(u32 guest, u32 vertices) {
     runEnd(), endBatch();
     if (s_ground.mapped) {
@@ -3294,7 +3510,8 @@ bool groundDraw(GroundPiece* piece, u32 count, int matrix) {
                     const bool both = g.row != row;
                     if (both) row = g.row, m[7].f = move(row);
                     p = constants(p, kCMtx + u32(matrix), both ? 2 : 1);
-                    memcpy(p, m, both ? 32 : 16);
+                    _mm_storeu_ps(reinterpret_cast<float*>(p), _mm_loadu_ps(&m[0].f));
+                    if (both) _mm_storeu_ps(reinterpret_cast<float*>(p + 4), _mm_loadu_ps(&m[4].f));
                     p += both ? 8 : 4;
                 }
                 p = put(p, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END_OP_TRIANGLE_STRIP);
